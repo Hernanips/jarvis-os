@@ -756,40 +756,68 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     }
 
     if (accion === 'borrar_tarea' || accion === 'borrar_tareas_lote') {
+      const catGlobal = args.category || args.lista || null;
+      const listaGlobal = catGlobal ? buscarListaPorNombre(catGlobal) : null;
+
+      // Si el usuario especificó una lista y no existe, abortamos antes de tocar otra lista
+      if (catGlobal && !listaGlobal) {
+        return {
+          ok: false,
+          error: 'No existe la lista "' + catGlobal + '". No se ha borrado nada.'
+        };
+      }
+
+      const listasAConsultar = listaGlobal ? [listaGlobal] : todasLasListas;
+
       const cargasListas = await Promise.all(
-        todasLasListas.map(async (lista) => {
+        listasAConsultar.map(async (lista) => {
           const resT = await gFetch(
-            `${TASKS_BASE}/lists/${encodeURIComponent(lista.id)}/tasks?showCompleted=false&maxResults=100`
+            TASKS_BASE + '/lists/' + encodeURIComponent(lista.id) + '/tasks?showCompleted=false&maxResults=100'
           );
           return (resT.items || []).map(t => ({
             tarea: t,
             listaId: lista.id,
             listaNombre: lista.title,
             norm: normalizar(t.title),
+            palabras: ' ' + normalizar(t.title).replace(/[^a-z0-9]+/g, ' ').trim() + ' ',
             fecha: t.due ? t.due.substring(0, 10) : null
           }));
         })
       );
       const catalogo = cargasListas.flat();
 
-      const elegirCoincidenciaUnica = (tituloBuscado, fechaBuscada, usados) => {
+      const coincideSeguro = (cand, q) => {
+        if (!q) return false;
+        const qPalabra = ' ' + q.replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
+        // Palabras/siglas cortas (< 4 letras como "te", "ta4") SOLO por palabra completa
+        if (q.length < 4) return cand.palabras.includes(qPalabra);
+        return cand.norm.includes(q) || (cand.norm.length >= 4 && q.includes(cand.norm));
+      };
+
+      const elegirCoincidenciaUnica = (tituloBuscado, fechaBuscada, catItem, usados) => {
         const q = normalizar(tituloBuscado);
         if (!q) return null;
         const f = fechaBuscada ? String(fechaBuscada).substring(0, 10) : null;
-        const disponibles = catalogo.filter(c => !usados.has(c.tarea.id));
+        const listaItem = catItem ? buscarListaPorNombre(catItem) : null;
+
+        const disponibles = catalogo.filter(c => {
+          if (usados.has(c.tarea.id)) return false;
+          if (listaItem && c.listaId !== listaItem.id) return false;
+          return true;
+        });
 
         // 1. Título exacto + fecha exacta
         if (f) {
           const exactoFecha = disponibles.find(c => c.norm === q && c.fecha === f);
           if (exactoFecha) return exactoFecha;
-          const parcialFecha = disponibles.find(c => (c.norm.includes(q) || q.includes(c.norm)) && c.fecha === f);
+          const parcialFecha = disponibles.find(c => coincideSeguro(c, q) && c.fecha === f);
           if (parcialFecha) return parcialFecha;
         }
         // 2. Título exacto sin fecha
         const exacto = disponibles.find(c => c.norm === q);
         if (exacto) return exacto;
-        // 3. Coincidencia parcial
-        return disponibles.find(c => c.norm.includes(q) || (c.norm.length >= 4 && q.includes(c.norm))) || null;
+        // 3. Coincidencia segura (nunca "te" dentro de "vinted")
+        return disponibles.find(c => coincideSeguro(c, q)) || null;
       };
 
       const objetivos = [];
@@ -801,14 +829,14 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
 
         if (args.delete_all_matches) {
           const coincidencias = catalogo.filter(c =>
-            c.norm.includes(q) && (!f || c.fecha === f)
+            coincideSeguro(c, q) && (!f || c.fecha === f)
           );
           for (const c of coincidencias) {
             usados.add(c.tarea.id);
             objetivos.push(c);
           }
         } else {
-          const match = elegirCoincidenciaUnica(args.title, args.due_date, usados);
+          const match = elegirCoincidenciaUnica(args.title, args.due_date, catGlobal, usados);
           if (match) {
             usados.add(match.tarea.id);
             objetivos.push(match);
@@ -817,7 +845,12 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       } else {
         const listaPedida = Array.isArray(args.tareas) ? args.tareas : [];
         for (const item of listaPedida) {
-          const match = elegirCoincidenciaUnica(item?.title || item?.titulo, item?.due_date || item?.fecha, usados);
+          const match = elegirCoincidenciaUnica(
+            item?.title || item?.titulo,
+            item?.due_date || item?.fecha,
+            item?.category || item?.lista || catGlobal,
+            usados
+          );
           if (match) {
             usados.add(match.tarea.id);
             objetivos.push(match);
@@ -828,7 +861,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       if (objetivos.length === 0) {
         return {
           ok: false,
-          error: `No se encontró ninguna tarea pendiente que coincida para borrar.`
+          error: 'No se encontró ninguna tarea pendiente que coincida para borrar.'
         };
       }
 
@@ -839,7 +872,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         objetivosFinales.map(async (obj) => {
           try {
             await gFetch(
-              `${TASKS_BASE}/lists/${encodeURIComponent(obj.listaId)}/tasks/${encodeURIComponent(obj.tarea.id)}`,
+              TASKS_BASE + '/lists/' + encodeURIComponent(obj.listaId) + '/tasks/' + encodeURIComponent(obj.tarea.id),
               { method: 'DELETE' }
             );
             return {
@@ -860,7 +893,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         tareas_borradas: resultados
       };
     }
-
+    
     if (accion === 'leer_tareas') {
       const hace48h = Date.now() - 48 * 3600 * 1000;
       const resumenPorCajon = {};

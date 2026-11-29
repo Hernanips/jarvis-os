@@ -9,6 +9,7 @@ import { cargarConfigYAuth, obtenerSesionActiva } from './auth.js';
 import { estaGrabando, finalizarAudioYTranscribir } from './voice.js';
 import { abrirModalMemorias } from './memory.js';
 import { leerSiActivo, hablarTexto, detenerVoz } from './tts.js';
+import { adjuntarDocCards } from './docsViewer.js';
 
 export function ajustarAlturaInput() {
   const userInput = document.getElementById('userInput');
@@ -240,6 +241,7 @@ export async function enviarMensaje() {
 
     vibrar(10);
     const msgEl = agregarMensajeChat(formatearTexto(reply) + recibosHtml);
+    adjuntarDocCards(msgEl, data.docs);
     const btnVoz = adjuntarBotonVozMensaje(msgEl, reply);
     leerSiActivo(reply, btnVoz);
 

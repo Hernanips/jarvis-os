@@ -49,7 +49,7 @@ export const assistantTools = [
           type: Type.OBJECT,
           properties: {
             title: { type: Type.STRING, description: 'Título del evento' },
-            calendar_name: { type: Type.STRING, description: 'Nombre exacto del calendario de destino según la temática del evento (ej. estudios/exámenes en el académico, ejercicio en deporte, etc.). Si aún no sabes qué calendarios tiene el usuario, consulta antes consultar_estado_dia.' },
+            calendar_name: { type: Type.STRING, description: 'Nombre exacto del calendario de destino según la temática del evento.' },
             start_time: { type: Type.STRING, description: 'Inicio en formato YYYY-MM-DDTHH:mm (o YYYY-MM-DD si es todo el día)' },
             end_time: { type: Type.STRING, description: 'Fin en formato YYYY-MM-DDTHH:mm' },
             description: { type: Type.STRING, description: 'Descripción, notas o detalles del evento' },
@@ -152,12 +152,12 @@ export const assistantTools = [
       },
       {
         name: 'crear_tarea',
-        description: 'Crea una tarea (o subtarea) en Google Tasks asignándola a la lista que mejor encaje semánticamente de las que tenga el usuario.',
+        description: 'Crea una tarea independiente en Google Tasks asignándola a la lista que mejor encaje.',
         parameters: {
           type: Type.OBJECT,
           properties: {
-            title: { type: Type.STRING, description: 'Título claro de la tarea o subtarea' },
-            category: { type: Type.STRING, description: 'Nombre exacto de la lista de destino donde mejor encaje según las listas del usuario.' },
+            title: { type: Type.STRING, description: 'Título claro y concreto de la tarea' },
+            category: { type: Type.STRING, description: 'Nombre exacto de la lista de destino.' },
             description: { type: Type.STRING, description: 'Descripción, notas o detalles adicionales de la tarea' },
             due_date: { type: Type.STRING, description: 'Fecha de vencimiento en formato YYYY-MM-DD' }
           },
@@ -166,7 +166,7 @@ export const assistantTools = [
       },
       {
         name: 'editar_tarea',
-        description: 'Modifica una tarea existente en Google Tasks: cambia título, añade o cambia su descripción (description), cambia fecha (due_date), la mueve a otra lista (new_category) o cambia su estado (completed). Cuando el usuario pida reorganizar o repartir varias tareas, llama a esta herramienta tantas veces seguidas como sea necesario en el mismo turno de forma autónoma sin pedir confirmación.',
+        description: 'Modifica una tarea existente en Google Tasks: cambia título, descripción, fecha, lista o estado (completed).',
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -182,7 +182,7 @@ export const assistantTools = [
       },
       {
         name: 'reorganizar_tareas_lote',
-        description: 'Cambia la fecha (y opcionalmente el título) de MÚLTIPLES tareas existentes a la vez en paralelo. Si varias tareas comparten el mismo título en días distintos, pasa siempre current_due_date para distinguirlas.',
+        description: 'Cambia la fecha (y opcionalmente el título) de MÚLTIPLES tareas existentes a la vez en paralelo.',
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -193,7 +193,7 @@ export const assistantTools = [
                 type: Type.OBJECT,
                 properties: {
                   search_title: { type: Type.STRING, description: 'Título actual de la tarea a mover' },
-                  current_due_date: { type: Type.STRING, description: 'Fecha actual YYYY-MM-DD de la tarea (muy recomendable si hay títulos repetidos)' },
+                  current_due_date: { type: Type.STRING, description: 'Fecha actual YYYY-MM-DD de la tarea' },
                   due_date: { type: Type.STRING, description: 'Nueva fecha en formato YYYY-MM-DD' },
                   new_title: { type: Type.STRING, description: 'Opcional: nuevo título si también cambia la cantidad o contenido' }
                 },
@@ -206,20 +206,20 @@ export const assistantTools = [
       },
       {
         name: 'crear_tareas_lote',
-        description: 'Crea MÚLTIPLES tareas a la vez en Google Tasks en paralelo. Úsala siempre que haya que crear 2 o más tareas (por ejemplo, dividir un trabajo o páginas en varios días). Ejemplo exacto de parámetro: { "tareas": [ { "title": "Sketchbook: 7 páginas", "category": "UPV", "due_date": "2026-11-25" }, { "title": "Sketchbook: 7 páginas", "category": "UPV", "due_date": "2026-11-26" } ] }.',
+        description: 'Crea MÚLTIPLES tareas independientes a la vez en Google Tasks en paralelo.',
         parameters: {
           type: Type.OBJECT,
           properties: {
             tareas: {
               type: Type.ARRAY,
-              description: 'Array de objetos. Cada objeto DEBE tener title (string), category (nombre exacto de la lista del usuario) y opcionalmente due_date (YYYY-MM-DD).',
+              description: 'Array de objetos { title, category, due_date, description }.',
               items: {
                 type: Type.OBJECT,
                 properties: {
                   title: { type: Type.STRING, description: 'Título descriptivo de la tarea (obligatorio, nunca vacío)' },
                   category: { type: Type.STRING, description: 'Nombre exacto de la lista de Google Tasks del usuario (ej: "UPV")' },
-                  due_date: { type: Type.STRING, description: 'Fecha opcional en formato YYYY-MM-DD. Omítela o déjala vacía si la tarea todavía no tiene fecha definida.' },
-                  description: { type: Type.STRING, description: 'Detalles o notas opcionales' },
+                  due_date: { type: Type.STRING, description: 'Fecha opcional en formato YYYY-MM-DD.' },
+                  description: { type: Type.STRING, description: 'Detalles o notas opcionales' }
                 },
                 required: ['title', 'category']
               }
@@ -230,30 +230,33 @@ export const assistantTools = [
       },
       {
         name: 'borrar_tarea',
-        description: 'Elimina una o varias tareas de Google Tasks. Si el usuario pide borrar TODAS las tareas que coincidan con un tema o título repetido (ej: "borra todas las tareas del sketchbook"), pon delete_all_matches: true.',
+        description: 'Elimina una o varias tareas de Google Tasks. Pasa SIEMPRE category con el nombre de la lista si el usuario la menciona para no tocar otras listas.',
         parameters: {
           type: Type.OBJECT,
           properties: {
             title: { type: Type.STRING, description: 'Título o texto clave de la tarea a borrar' },
-            due_date: { type: Type.STRING, description: 'Opcional: fecha concreta YYYY-MM-DD si hay varias tareas con el mismo título y solo quieres borrar la de un día' },
-            delete_all_matches: { type: Type.BOOLEAN, description: 'Pon true para borrar TODAS las tareas pendientes que contengan ese texto/título' }
+            category: { type: Type.STRING, description: 'Nombre exacto de la lista donde buscar (ej: "UPV"). Muy recomendado para evitar borrar en otras listas.' },
+            due_date: { type: Type.STRING, description: 'Opcional: fecha concreta YYYY-MM-DD' },
+            delete_all_matches: { type: Type.BOOLEAN, description: 'Pon true para borrar TODAS las tareas pendientes que coincidan dentro de esa lista' }
           },
           required: ['title']
         }
       },
       {
         name: 'borrar_tareas_lote',
-        description: 'Borra MÚLTIPLES tareas concretas en una sola llamada de forma segura (incluso si tienen el mismo título en distintas fechas).',
+        description: 'Borra MÚLTIPLES tareas concretas en una sola llamada de forma segura. Pasa SIEMPRE category para restringir el borrado a esa lista.',
         parameters: {
           type: Type.OBJECT,
           properties: {
+            category: { type: Type.STRING, description: 'Nombre exacto de la lista a la que restringir todos los borrados (ej: "UPV")' },
             tareas: {
               type: Type.ARRAY,
               description: 'Lista de tareas a eliminar',
               items: {
                 type: Type.OBJECT,
                 properties: {
-                  title: { type: Type.STRING, description: 'Título de la tarea' },
+                  title: { type: Type.STRING, description: 'Título exacto de la tarea' },
+                  category: { type: Type.STRING, description: 'Lista opcional específica de esta tarea' },
                   due_date: { type: Type.STRING, description: 'Fecha YYYY-MM-DD opcional para distinguir títulos repetidos' }
                 },
                 required: ['title']
@@ -264,7 +267,83 @@ export const assistantTools = [
         }
       },
 
-      // --- NUTRICIÓN Y COMIDAS (Supabase) ---
+      // --- NOTAS Y DOCUMENTOS EN GOOGLE DRIVE (Carpeta raíz "Jarvis") ---
+      {
+        name: 'listar_notas_drive',
+        description: 'Lista todas las carpetas y Google Docs guardados dentro de la carpeta raíz "Jarvis" en Google Drive. Úsala para saber qué carpetas y notas existen antes de leer, crear o reorganizar.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            carpeta: { type: Type.STRING, description: 'Opcional: filtrar por el nombre de una subcarpeta (ej: "Recetas", "Académico")' }
+          }
+        }
+      },
+      {
+        name: 'leer_nota_drive',
+        description: 'Abre y lee el contenido exacto de un Google Doc de la carpeta Jarvis/ y lo muestra automáticamente al usuario en un visor interactivo dentro del chat.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            titulo: { type: Type.STRING, description: 'Título o palabras clave del documento a abrir (ej: "Salmón con pesto")' },
+            carpeta: { type: Type.STRING, description: 'Opcional: subcarpeta donde buscar primero (ej: "Recetas")' }
+          },
+          required: ['titulo']
+        }
+      },
+      {
+        name: 'crear_nota_drive',
+        description: 'Crea un nuevo Google Doc con formato Markdown limpio dentro de Jarvis/<carpeta> (crea la subcarpeta automáticamente si no existe) y lo muestra en el visor del chat.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            titulo: { type: Type.STRING, description: 'Título limpio del documento (ej: "Salmón con pesto y soja")' },
+            carpeta: { type: Type.STRING, description: 'Subcarpeta temática dentro de Jarvis (ej: "Recetas", "Académico", "Proyectos", "Personal"). Elige la más lógica o crea una nueva si hace falta.' },
+            contenido: { type: Type.STRING, description: 'Contenido completo del documento en Markdown (# Títulos, ## Subtítulos, listas - o 1., **negritas**).' }
+          },
+          required: ['titulo', 'contenido']
+        }
+      },
+      {
+        name: 'editar_nota_drive',
+        description: 'Actualiza el contenido (reemplazándolo o añadiendo al final) y opcionalmente el título de un Google Doc existente en Jarvis/, mostrando el resultado en el visor.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            titulo: { type: Type.STRING, description: 'Título actual de la nota a editar' },
+            carpeta: { type: Type.STRING, description: 'Opcional: carpeta donde está la nota' },
+            contenido: { type: Type.STRING, description: 'Nuevo contenido Markdown completo (si modo="reemplazar") o bloque a añadir al final (si modo="anadir")' },
+            modo: { type: Type.STRING, description: '"reemplazar" (por defecto) o "anadir" para agregar al final sin borrar lo anterior' },
+            nuevo_titulo: { type: Type.STRING, description: 'Opcional: nuevo nombre para el documento' }
+          },
+          required: ['titulo', 'contenido']
+        }
+      },
+      {
+        name: 'organizar_nota_drive',
+        description: 'Mueve una nota existente a otra subcarpeta dentro de Jarvis/ (creándola automáticamente si no existe) y/o la renombra. Úsala también de forma proactiva si ves que una nota encaja mejor en otra carpeta temática.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            titulo: { type: Type.STRING, description: 'Título actual de la nota a mover' },
+            nueva_carpeta: { type: Type.STRING, description: 'Nombre de la subcarpeta de destino dentro de Jarvis/' },
+            nuevo_titulo: { type: Type.STRING, description: 'Opcional: nuevo título más limpio' }
+          },
+          required: ['titulo', 'nueva_carpeta']
+        }
+      },
+      {
+        name: 'borrar_nota_drive',
+        description: 'Envía una nota de Jarvis/ a la papelera de Google Drive.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            titulo: { type: Type.STRING, description: 'Título de la nota a eliminar' },
+            carpeta: { type: Type.STRING, description: 'Opcional: carpeta donde está la nota' }
+          },
+          required: ['titulo']
+        }
+      },
+
       // --- NUTRICIÓN, MACROS Y PESO CORPORAL (Supabase) ---
       {
         name: 'registrar_comida',
@@ -346,40 +425,27 @@ export const assistantTools = [
       // --- ESTADO GLOBAL ---
       {
         name: 'consultar_estado_dia',
-        description: 'Lee en tiempo real los nombres de TODAS las listas de Google Tasks y sus tareas, TODOS los calendarios del usuario y sus eventos, y las comidas registradas hoy. Úsala también antes de crear un evento o tarea si no conoces qué listas o calendarios tiene el usuario.',
+        description: 'Lee en tiempo real los nombres de TODAS las listas de Google Tasks y sus tareas, TODOS los calendarios del usuario y sus eventos, y las comidas registradas hoy.',
         parameters: {
           type: Type.OBJECT,
           properties: {}
         }
       },
 
-      // --- MEMORIA VIVA POR TEMAS (MULTIUSUARIO ESTILO CLAUDE) ---
-      // --- MEMORIA VIVA ESTRUCTURADA ESTILO CLAUDE (TEMAS Y ÁREAS) ---
+      // --- MEMORIA VIVA ESTRUCTURADA ESTILO CLAUDE ---
       {
         name: 'actualizar_bloque_memoria',
-        description: 'Crea o actualiza por completo una tarjeta de memoria viva estilo Claude. Usa kind="tema" para ámbitos continuos de la vida del usuario (ej: Gimnasio, Salud, Estudios, Trabajo, Preferencias) y kind="area" para proyectos, entregas o metas concretas con horizonte temporal (ej: Carrera 8K, Media Maratón Valencia, Proyecto X). Pasa siempre el contenido COMPLETO y CONSOLIDADO fusionando lo vigente con lo nuevo y eliminando fechas o planes ya obsoletos.',
+        description: 'Crea o actualiza por completo una tarjeta de memoria viva estilo Claude (kind="tema" o "area") pasando el contenido consolidado.',
         parameters: {
           type: Type.OBJECT,
           properties: {
-            topic: {
-              type: Type.STRING,
-              description: 'Identificador slug estable en minúsculas y guiones (ej: "gimnasio", "carrera-8k", "media-maraton-valencia", "estudios-upv")'
-            },
-            kind: {
-              type: Type.STRING,
-              description: '"tema" (categoría continua) o "area" (meta, evento o proyecto concreto)'
-            },
-            title: {
-              type: Type.STRING,
-              description: 'Título limpio para mostrar en la interfaz (ej: "Gimnasio", "Carrera 8K", "Media Maratón Valencia")'
-            },
-            summary: {
-              type: Type.STRING,
-              description: 'Resumen breve de 1 frase que describe de qué trata este bloque'
-            },
+            topic: { type: Type.STRING, description: 'Identificador slug en minúsculas y guiones (ej: "estudios-upv")' },
+            kind: { type: Type.STRING, description: '"tema" (categoría continua) o "area" (meta, evento o proyecto concreto)' },
+            title: { type: Type.STRING, description: 'Título limpio para mostrar en la interfaz' },
+            summary: { type: Type.STRING, description: 'Resumen breve de 1 frase' },
             details: {
               type: Type.ARRAY,
-              description: 'Lista de viñetas concretas con fechas absolutas cuando aplique. Puedes referenciar otros bloques por su slug (ej: "ver carrera-8k").',
+              description: 'Lista de viñetas concretas con fechas absolutas cuando aplique.',
               items: { type: Type.STRING }
             }
           },
@@ -388,14 +454,11 @@ export const assistantTools = [
       },
       {
         name: 'olvidar_bloque_memoria',
-        description: 'Elimina por completo un bloque temático de la memoria si el usuario pide olvidarlo o deja de tener relevancia.',
+        description: 'Elimina por completo un bloque temático de la memoria.',
         parameters: {
           type: Type.OBJECT,
           properties: {
-            topic: {
-              type: Type.STRING,
-              description: 'Nombre del tema o palabra clave del bloque a eliminar'
-            }
+            topic: { type: Type.STRING, description: 'Nombre del tema o palabra clave del bloque a eliminar' }
           },
           required: ['topic']
         }
@@ -404,22 +467,13 @@ export const assistantTools = [
       // --- ENTRENAMIENTOS Y RENDIMIENTO COMPLETO (STRAVA) ---
       {
         name: 'consultar_entrenos_strava',
-        description: 'Descarga el historial completo de entrenamientos del usuario en Strava (hasta 200 actividades), estadísticas históricas, comparativa de evolución de pulsaciones medias/máximas, ritmos, cadencia, parciales por kilómetro (splits), mejores esfuerzos y notas de gimnasio. Si el usuario pregunta por todas sus carreras, su evolución de pulsaciones o su historial completo, pon limit: 150 y sport_filter: "Run" (o "ALL").',
+        description: 'Descarga el historial completo de entrenamientos del usuario en Strava, evolución de pulsaciones, ritmos, splits y notas.',
         parameters: {
           type: Type.OBJECT,
           properties: {
-            limit: {
-              type: Type.NUMBER,
-              description: 'Cantidad de actividades a analizar (usa 60 por defecto, o hasta 200 si pregunta por todo su historial o evolución histórica)'
-            },
-            sport_filter: {
-              type: Type.STRING,
-              description: 'Filtro opcional de deporte: "ALL" (todos), "Run" (solo carreras), "Ride" (solo ciclismo/MTB) o "WeightTraining" (solo gimnasio/pesas)'
-            },
-            include_latest_details: {
-              type: Type.BOOLEAN,
-              description: 'Pon true para incluir los parciales kilómetro a kilómetro (splits), mejores marcas y notas completas de los últimos entrenos'
-            }
+            limit: { type: Type.NUMBER, description: 'Cantidad de actividades a analizar (60 por defecto, hasta 200)' },
+            sport_filter: { type: Type.STRING, description: '"ALL", "Run", "Ride" o "WeightTraining"' },
+            include_latest_details: { type: Type.BOOLEAN, description: 'true para incluir parciales y detalles de los últimos entrenos' }
           }
         }
       }

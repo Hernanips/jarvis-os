@@ -1,6 +1,7 @@
 import { supabase } from '../config/clients.js';
 import { ejecutarAccionGoogle } from './googleApi.js';
 import { consultarEntrenosStrava } from './stravaApi.js';
+import { ejecutarAccionDrive } from './driveApi.js';
 
 // Calcula el inicio y fin del día en hora exacta de España (Europe/Madrid)
 function obtenerRangoDiaMadrid(fechaStr) {
@@ -32,6 +33,15 @@ export async function ejecutarHerramienta(nombre, args, userId, googleToken, goo
 
   if (accionesDirectas.includes(nombre)) {
     return await ejecutarAccionGoogle(nombre, args, googleToken, userId, googleRefreshToken);
+  }
+
+  const accionesDrive = [
+    'listar_notas_drive', 'leer_nota_drive', 'crear_nota_drive',
+    'editar_nota_drive', 'organizar_nota_drive', 'borrar_nota_drive'
+  ];
+
+  if (accionesDrive.includes(nombre)) {
+    return await ejecutarAccionDrive(nombre, args, googleToken, userId, googleRefreshToken);
   }
 
   // 2. REGISTRAR COMIDA EN SUPABASE

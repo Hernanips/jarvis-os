@@ -177,7 +177,7 @@ export async function loginGoogle() {
       provider: 'google',
       options: {
         redirectTo: window.location.origin,
-        scopes: 'https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/calendar',
+        scopes: 'https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/drive',
         queryParams: {
           access_type: 'offline',
           prompt: 'consent'

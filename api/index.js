@@ -17,18 +17,17 @@ const MODELOS_RAPIDOS = [
   'gemini-3.8-flash'
 ];
 
-// Detecta si la petición requiere razonamiento complejo (planificar, analizar Strava, lotes grandes)
 function elegirCadenaModelos(mensaje = '') {
-  const esComplejo = /reorgani|repart|distribuy|planific|organ[ií]z|strava|entreno|carrera|marat[oó]n|\b5k\b|\b10k\b|\b21k\b|sub\s*\d+|ritmo|pulsacion|cronograma|corrig|equivoc|subtarea/i.test(mensaje);
+  const esComplejo = /reorgani|repart|distribuy|planific|organ[ií]z|strava|entreno|carrera|marat[oó]n|\b5k\b|\b10k\b|\b21k\b|sub\s*\d+|ritmo|pulsacion|cronograma|corrig|equivoc/i.test(mensaje);
   return esComplejo ? MODELOS_POTENTES : MODELOS_RAPIDOS;
 }
 
-const modelosEnPausa = new Map(); // modelo -> timestamp hasta cuándo saltarlo
+const modelosEnPausa = new Map();
 
 function conTimeout(promesa, ms) {
   return Promise.race([
     promesa,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`TIMEOUT_${ms}ms`)), ms))
+    new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_' + ms + 'ms')), ms))
   ]);
 }
 
@@ -41,19 +40,19 @@ async function llamarGeminiConReintento(params, cadenaModelos = MODELOS_RAPIDOS)
     }
 
     const t0 = Date.now();
-    const timeoutMs = /lite/i.test(modelo) ? 10000 : 10000;
+    const timeoutMs = 10000;
 
     try {
       const res = await conTimeout(
-        ai.models.generateContent({ ...params, model: modelo }),
+        ai.models.generateContent(Object.assign({}, params, { model: modelo })),
         timeoutMs
       );
-      console.log(`⚡ [${modelo}] OK en ${Date.now() - t0}ms`);
+      console.log('⚡ [' + modelo + '] OK en ' + (Date.now() - t0) + 'ms');
       return res;
     } catch (err) {
       ultimoError = err;
-      const msg = String(err?.message || err || '');
-      console.warn(`⚠️ [${modelo}] fallo en ${Date.now() - t0}ms: ${msg.slice(0, 120)}`);
+      const msg = String((err && err.message) || err || '');
+      console.warn('⚠️ [' + modelo + '] fallo en ' + (Date.now() - t0) + 'ms: ' + msg.slice(0, 120));
 
       const esCuotaDiaria = /per day|free_tier_requests|daily/i.test(msg);
       const esNoEncontrado = /404|not found/i.test(msg);
@@ -64,18 +63,14 @@ async function llamarGeminiConReintento(params, cadenaModelos = MODELOS_RAPIDOS)
         modelosEnPausa.set(modelo, Date.now() + 15 * 60 * 1000);
         continue;
       }
-
       if (esTimeout) {
         modelosEnPausa.set(modelo, Date.now() + 10 * 60 * 1000);
         continue;
       }
-
-      // En picos 503 saltamos directamente al siguiente modelo en vez de esperar
       if (esTemporal) {
         modelosEnPausa.set(modelo, Date.now() + 2 * 60 * 1000);
         continue;
       }
-
       throw err;
     }
   }
@@ -84,9 +79,9 @@ async function llamarGeminiConReintento(params, cadenaModelos = MODELOS_RAPIDOS)
 }
 
 function formatearErrorAmigable(error) {
-  const msg = String(error?.message || error || '');
+  const msg = String((error && error.message) || error || '');
   if (/429|resource_exhausted|quota/i.test(msg)) {
-    return 'Se ha agotado la cuota gratuita de los modelos configurados por hoy. Vuelve a intentarlo más tarde o añade otro modelo de respaldo en api/index.js.';
+    return 'Se ha agotado la cuota gratuita de los modelos configurados por hoy. Vuelve a intentarlo más tarde.';
   }
   if (/503|unavailable|high demand|overloaded/i.test(msg)) {
     return 'Los servidores de Gemini están saturados en este momento (503). Inténtalo de nuevo en unos segundos.';
@@ -94,75 +89,83 @@ function formatearErrorAmigable(error) {
   return msg;
 }
 
-// Construye recibos verificados únicamente cuando la herramienta devolvió éxito real
 function extraerRecibos(nombre, args, res) {
   if (!res || res.ok === false || res.error) return [];
 
   if (nombre === 'crear_evento') {
-    return [{ type: 'CALENDAR', label: `${args.title} · ${args.start_time}` }];
+    return [{ type: 'CALENDAR', label: args.title + ' · ' + args.start_time }];
   }
   if (nombre === 'editar_evento') {
-    return [{ type: 'CALENDAR', label: `Editado: ${args.new_title || args.search_title}` }];
+    return [{ type: 'CALENDAR', label: 'Editado: ' + (args.new_title || args.search_title) }];
   }
   if (nombre === 'borrar_evento') {
-    return [{ type: 'CALENDAR', label: `Borrado: ${args.title}` }];
+    return [{ type: 'CALENDAR', label: 'Borrado: ' + args.title }];
   }
   if (nombre === 'crear_tarea') {
-    const lista = res.lista ? `[${res.lista}] ` : '';
-    const f = res.fecha ? ` · ${res.fecha}` : (args.due_date ? ` · ${args.due_date}` : '');
-    const subTxt = Array.isArray(res.subtareas) && res.subtareas.length > 0 ? ` (+${res.subtareas.length} subtareas)` : '';
-    return [{ type: 'TASKS', label: `${lista}${res.tarea || args.title}${f}${subTxt}` }];
+    const lista = res.lista ? '[' + res.lista + '] ' : '';
+    const f = res.fecha ? ' · ' + res.fecha : (args.due_date ? ' · ' + args.due_date : '');
+    return [{ type: 'TASKS', label: lista + (res.tarea || args.title) + f }];
   }
   if (nombre === 'crear_tareas_lote' && Array.isArray(res.tareas_creadas)) {
     return res.tareas_creadas
       .filter(t => t.ok)
       .map(t => ({
         type: 'TASKS',
-        label: `[${t.lista}] ${t.tarea}${t.fecha ? ' · ' + t.fecha : ''}${Array.isArray(t.subtareas) && t.subtareas.length > 0 ? ` (+${t.subtareas.length} sub)` : ''}`
+        label: '[' + t.lista + '] ' + t.tarea + (t.fecha ? ' · ' + t.fecha : '')
       }));
   }
   if (nombre === 'editar_tarea') {
-    const extra = args.completed ? ' (Hecha)' : (args.due_date ? ` → ${args.due_date}` : '');
-    return [{ type: 'TASKS', label: `${args.new_title || args.search_title}${extra}` }];
+    const extra = args.completed ? ' (Hecha)' : (args.due_date ? ' → ' + args.due_date : '');
+    return [{ type: 'TASKS', label: (args.new_title || args.search_title) + extra }];
   }
   if (nombre === 'reorganizar_tareas_lote' && Array.isArray(res.tareas_reorganizadas)) {
     return res.tareas_reorganizadas
       .filter(t => t.ok)
-      .map(t => ({ type: 'TASKS', label: `${t.tarea} → ${t.nueva_fecha}` }));
+      .map(t => ({ type: 'TASKS', label: t.tarea + ' → ' + t.nueva_fecha }));
   }
   if ((nombre === 'borrar_tarea' || nombre === 'borrar_tareas_lote') && Array.isArray(res.tareas_borradas)) {
     return res.tareas_borradas
       .filter(t => t.ok)
       .map(t => ({
         type: 'TASKS',
-        label: `Borrada: [${t.lista}] ${t.tarea}${t.fecha ? ' · ' + t.fecha : ''}`
-    }));
+        label: 'Borrada: [' + t.lista + '] ' + t.tarea + (t.fecha ? ' · ' + t.fecha : '')
+      }));
+  }
+  if (nombre === 'crear_nota_drive') {
+    return [{ type: 'DRIVE', label: 'Creada: ' + (res.titulo || args.titulo) + ' [' + (res.carpeta || 'General') + ']' }];
+  }
+  if (nombre === 'editar_nota_drive') {
+    return [{ type: 'DRIVE', label: 'Editada: ' + (res.titulo || args.titulo) }];
+  }
+  if (nombre === 'organizar_nota_drive') {
+    return [{ type: 'DRIVE', label: (res.titulo || args.titulo) + ' → ' + (res.carpeta_nueva || args.nueva_carpeta) }];
+  }
+  if (nombre === 'borrar_nota_drive') {
+    return [{ type: 'DRIVE', label: 'Papelera: ' + (res.titulo || args.titulo) }];
   }
   if (nombre === 'actualizar_bloque_memoria') {
     return [{ type: 'MEMORIA', label: args.title || args.topic || 'Actualizada' }];
   }
   if (nombre === 'registrar_comida') {
-    return [{ type: 'NUTRICIÓN', label: `${args.description} (${args.calories} kcal)` }];
+    return [{ type: 'NUTRICIÓN', label: args.description + ' (' + args.calories + ' kcal)' }];
   }
   if (nombre === 'registrar_peso') {
-    return [{ type: 'PESO', label: `${args.weight_kg} kg` }];
+    return [{ type: 'PESO', label: args.weight_kg + ' kg' }];
   }
   return [];
 }
 
-// Asegura alternancia estricta user -> model exigida por Gemini
 function sanitizarHistorial(mensajes) {
   const limpio = [];
   for (const m of mensajes) {
     if (!m.content || !m.content.trim()) continue;
     if (limpio.length === 0 && m.role !== 'user') continue;
     if (limpio.length > 0 && limpio[limpio.length - 1].role === m.role) {
-      limpio[limpio.length - 1].parts[0].text += `\n${m.content}`;
+      limpio[limpio.length - 1].parts[0].text += '\n' + m.content;
     } else {
       limpio.push({ role: m.role, parts: [{ text: m.content }] });
     }
   }
-  // Si el último guardado era 'user' (por un corte previo), lo descartamos para evitar doble 'user'
   if (limpio.length > 0 && limpio[limpio.length - 1].role === 'user') {
     limpio.pop();
   }
@@ -211,7 +214,6 @@ export default async function handler(req, res) {
 
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
 
-      // 1. Ping exclusivo para sincronizar refresh_token y estado de Strava
       if (body.syncTokenOnly) {
         const { data: st } = await supabase
           .from('user_strava_tokens')
@@ -221,13 +223,11 @@ export default async function handler(req, res) {
         return res.status(200).json({ ok: true, stravaConnected: Boolean(st) });
       }
 
-      // 1b. Canjear código OAuth de Strava
       if (body.mode === 'strava_exchange' && body.code) {
         await intercambiarCodigoStrava(userId, body.code);
         return res.status(200).json({ ok: true, stravaConnected: true });
       }
 
-      // 2. Gestión directa del panel visual de Memorias estilo Claude
       if (body.mode === 'list_memories') {
         const { data: mems } = await supabase
           .from('user_memories')
@@ -255,14 +255,14 @@ export default async function handler(req, res) {
 
         const contextoMems = (actuales || []).map(m => {
           const det = Array.isArray(m.details) && m.details.length > 0
-            ? m.details.map(d => `  - ${d}`).join('\n')
-            : `  - ${m.fact || ''}`;
-          return `[${(m.kind || 'tema').toUpperCase()}] slug="${m.category}" | título="${m.title || m.category}"\nResumen: ${m.summary || ''}\nDetalles:\n${det}`;
+            ? m.details.map(d => '  - ' + d).join('\n')
+            : '  - ' + (m.fact || '');
+          return '[' + (m.kind || 'tema').toUpperCase() + '] slug="' + m.category + '" | título="' + (m.title || m.category) + '"\nResumen: ' + (m.summary || '') + '\nDetalles:\n' + det;
         }).join('\n\n');
 
         const enfoque = body.activeTopic
-          ? `El usuario está viendo ahora mismo el bloque con slug "${body.activeTopic}". Aplica el cambio sobre ese bloque salvo que pida explícitamente crear, mover o borrar otro.`
-          : 'El usuario está en la vista general de memoria. Crea, consolida, actualiza o elimina los bloques necesarios (puedes borrar slugs antiguos redundantes con olvidar_bloque_memoria tras consolidarlos).';
+          ? 'El usuario está viendo ahora mismo el bloque con slug "' + body.activeTopic + '". Aplica el cambio sobre ese bloque salvo que pida explícitamente crear, mover o borrar otro.'
+          : 'El usuario está en la vista general de memoria. Crea, consolida, actualiza o elimina los bloques necesarios.';
 
         const memoryToolsOnly = [{
           functionDeclarations: assistantTools[0].functionDeclarations.filter(
@@ -274,18 +274,18 @@ export default async function handler(req, res) {
           timeZone: 'Europe/Madrid', year: 'numeric', month: 'long', day: 'numeric'
         });
 
-        const promptSistemaMem = `
-          Eres el gestor de memoria estructurada de Jarvis. Hoy es ${ahoraMem}.
-          ${enfoque}
-
-          MEMORIA ACTUAL DEL USUARIO:
-          ${contextoMems || 'Sin bloques todavía.'}
-
-          REGLAS:
-          - Clasifica categorías continuas en kind="tema" y metas/proyectos/eventos concretos en kind="area".
-          - Ejecuta los cambios llamando a 'actualizar_bloque_memoria' (con topic, kind, title, summary y el array completo de details) y/o 'olvidar_bloque_memoria'.
-          - Elimina fechas pasadas que ya no aporten valor y conserva hitos o resultados importantes.
-        `;
+        const promptSistemaMem = [
+          'Eres el gestor de memoria estructurada de Jarvis. Hoy es ' + ahoraMem + '.',
+          enfoque,
+          '',
+          'MEMORIA ACTUAL DEL USUARIO:',
+          contextoMems || 'Sin bloques todavía.',
+          '',
+          'REGLAS:',
+          '- Clasifica categorías continuas en kind="tema" y metas/proyectos/eventos concretos en kind="area".',
+          '- Ejecuta los cambios llamando a actualizar_bloque_memoria y/o olvidar_bloque_memoria.',
+          '- Elimina fechas pasadas que ya no aporten valor y conserva hitos importantes.'
+        ].join('\n');
 
         let memContents = [{ role: 'user', parts: [{ text: body.instruction }] }];
         let memResp = await llamarGeminiConReintento({
@@ -322,7 +322,6 @@ export default async function handler(req, res) {
         });
       }
 
-      // 3. Transcripción de voz con reintento automático
       if (body.mode === 'transcribe' && body.audioBase64) {
         const cleanMime = (body.mimeType || 'audio/webm').split(';')[0];
         const transResponse = await llamarGeminiConReintento({
@@ -337,7 +336,7 @@ export default async function handler(req, res) {
                   }
                 },
                 {
-                  text: 'Transcribe exactamente en español lo que dice este audio. Pon puntuación natural: comas, puntos y signos de interrogación (¿?) o exclamación (¡!) según la entonación. NO respondas a la pregunta ni añadas texto extra ni comillas: devuelve ÚNICAMENTE la transcripción limpia. Si solo hay silencio o ruido sin palabras, devuelve cadena vacía. Respeta nombres propios y localidades reales de España (ej. pueblos, ciudades y carreras) sin sustituirlos por otros países.'
+                  text: 'Transcribe exactamente en español lo que dice este audio. Pon puntuación natural: comas, puntos y signos de interrogación (¿?) o exclamación (¡!) según la entonación. NO respondas a la pregunta ni añadas texto extra ni comillas: devuelve ÚNICAMENTE la transcripción limpia. Si solo hay silencio o ruido sin palabras, devuelve cadena vacía. Respeta nombres propios y localidades reales de España sin sustituirlos por otros países.'
                 }
               ]
             }
@@ -349,7 +348,6 @@ export default async function handler(req, res) {
         });
       }
 
-      // 4. Cargamos en PARALELO la Memoria Viva y el contexto reciente invisible (últimas 14 horas)
       const hace3Horas = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
 
       const [memRes, ctxRes] = await Promise.all([
@@ -376,10 +374,10 @@ export default async function handler(req, res) {
             const titulo = m.title || m.category;
             const tipo = (m.kind || 'tema').toUpperCase();
             const detalles = Array.isArray(m.details) && m.details.length > 0
-              ? m.details.map(d => `- ${d}`).join('\n')
+              ? m.details.map(d => '- ' + d).join('\n')
               : (m.fact || '');
-            const resumen = m.summary ? `Resumen: ${m.summary}\n` : '';
-            return `### [${tipo}] ${titulo} (slug: ${m.category})\n${resumen}${detalles}`;
+            const resumen = m.summary ? 'Resumen: ' + m.summary + '\n' : '';
+            return '### [' + tipo + '] ' + titulo + ' (slug: ' + m.category + ')\n' + resumen + detalles;
           }).join('\n\n')
         : 'Todavía no hay bloques de memoria guardados para este usuario.';
 
@@ -400,73 +398,107 @@ export default async function handler(req, res) {
       });
 
       const systemInstruction = [
-        "Eres Jarvis, un asistente personal inteligente, adaptable y multiusuario.",
-        "Hoy es " + fechaLegible + " y son las " + horaLegible + ".",
-        "",
-        "=== MEMORIA VIVA DEL USUARIO (POR TEMAS) ===",
+        'Eres Jarvis, un asistente personal inteligente, adaptable y multiusuario.',
+        'Hoy es ' + fechaLegible + ' y son las ' + horaLegible + '.',
+        '',
+        '=== MEMORIA VIVA DEL USUARIO (POR TEMAS) ===',
         bloqueMemoriaTexto,
-        "============================================",
-        "",
-        "ESTILO Y CONSCIENCIA TEMPORAL:",
-        "- Tono natural, cercano, directo y resolutivo. Sin sermones ni relleno.",
-        "- Breve en acciones rápidas; claro y estructurado en planificaciones o análisis.",
-        "- Son las " + horaLegible + ". Al resumir hoy, céntrate en lo que queda pendiente a partir de esta hora; no recuerdes clases ni eventos ya terminados (o márcalos brevemente como pasados).",
-        "",
-        "REGLAS DE EJECUCIÓN (OBLIGATORIAS):",
-        "1. QUÉ HERRAMIENTA USAR SEGÚN EL MENSAJE:",
-        "   - Hito o fecha fija (examen, entrega, carrera, cita): guarda en Google Calendar con 'crear_evento' (recordatorios automáticos 24h y 1h) Y actualiza su bloque en memoria con 'actualizar_bloque_memoria' si es relevante a medio/largo plazo.",
-        "   - Trabajo accionable o reorganización: llama primero a 'consultar_estado_dia', aplica los cambios REALES en Google Tasks SIN pedir permiso previo y actualiza el bloque de memoria con el inventario restante y cualquier nueva restricción (días libres, disponibilidad, alcance de entregas).",
-        "   - Dato personal sin fecha (preferencias, molestias, compras): actualiza SOLO la memoria viva; no crees tareas ni eventos.",
-        "   - Peticiones múltiples: repasa mentalmente todo lo pedido y ejecuta herramienta para cada elemento. Si pide añadir algo a una lista llamada 'Jarvis' (o mejoras de la app), créalo literalmente como tarea en esa lista.",
-        "",
-        "2. REGLA ESTRICTA PARA GOOGLE TASKS (VISTA POR FECHA):",
-        "   - PROHIBIDO usar subtareas y PROHIBIDO mezclar bloques distintos en un solo título (nada de 'A + B + C').",
-        "   - 1 bloque/acción = 1 tarea independiente en esa fecha.",
-        "   - Títulos siempre concretos y autoexplicativos (ej: 'Sketchbook: 4 páginas de anatomía', 'Repaso Test Dibujo'). Jamás uses envoltorios vagos como 'Bloque 1' o '3 páginas'.",
-        "   - Si el usuario da detalles adicionales para una tarea o evento, guárdalos en 'description'.",
-        "",
-        "3. PLANIFICACIÓN, SUMAS Y RESTRICCIONES REALES:",
-        "   - Antes de llamar a 'crear_tareas_lote', comprueba que la SUMA exacta de unidades/páginas coincide con el total pendiente del usuario (ni una de más ni una de menos).",
-        "   - Distribuye la carga de forma equilibrada en todo el rango disponible hasta el día previo a la fecha límite, respetando clases, festivos, quedadas y disponibilidad.",
-        "   - Exámenes: coloca el estudio o repaso en los días PREVIOS al examen (reduciendo otra carga esos días), nunca el mismo día del examen salvo que el usuario lo pida.",
-        "   - Si el usuario adelanta o retrasa solo un bloque (ej: solo anatomía), borra o mueve ÚNICAMENTE las tareas antiguas de ese bloque para no dejar duplicados ni borrar por error tareas de otros bloques o asignaturas.",
-        "",
-        "4. AVANCES PARCIALES Y COMPLETADO:",
-        "   - Marca una tarea como 'completed: true' solo si el 100% de su título está hecho.",
-        "   - Ante avances parciales o fuera de orden: consulta el estado actual, marca las realmente terminadas, recalcula el resto exacto, ajusta Google Tasks (limpiando las obsoletas del bloque afectado) y actualiza la memoria.",
-        "",
-        "5. CONTINUIDAD Y CORRECCIONES:",
-        "   - Atiende SIEMPRE y ÚNICAMENTE al ÚLTIMO mensaje del usuario; usa el historial previo solo como contexto y jamás re-ejecutes acciones de turnos pasados.",
-        "   - Si el usuario corrige un dato de un turno anterior (fecha, nombre, error de dictado), corrígelo obligatoriamente en TODAS las herramientas donde se guardó mal (Calendar/Tasks + Memoria), nunca solo de palabra.",
-        "",
-        "6. VERIFICACIÓN Y FIDELIDAD LITERAL:",
-        "   - Nunca confirmes una acción si la herramienta devolvió 'ok: false' o un número distinto de elementos; corrige los parámetros y reintenta antes de contestar.",
-        "   - Al listar lo creado o movido, copia LITERALMENTE los títulos y fechas devueltos en el JSON ('tareas_creadas', 'tareas_reorganizadas'). Jamás inventes ni reescribas un reparto distinto al guardado.",
-        "",
-        "7. MEMORIA VIVA (ESTILO CLAUDE):",
-        "   - En 'actualizar_bloque_memoria', pasa siempre: topic (slug), kind ('tema' para categorías continuas o 'area' para proyectos/metas concretas), title, summary (1 frase) y details (lista completa consolidada con fechas absolutas, eliminando planes pasados respecto a hoy " + fechaLegible + ").",
-        "",
-        "8. OTROS SERVICIOS:",
-        "   - Si 'consultar_estado_dia' devuelve 'google_conectado: false', muestra exactamente 'error_google'.",
-        "   - STRAVA: usa 'consultar_entrenos_strava' solo si pregunta por entrenos, carreras, bici, gimnasio, pulsaciones o rendimiento.",
-        "   - NUTRICIÓN/PESO: usa las herramientas de comidas y peso cuando el usuario los mencione."
+        '============================================',
+        '',
+        'ESTILO Y CONSCIENCIA TEMPORAL:',
+        '- Tono natural, cercano, directo y resolutivo. Sin sermones ni relleno.',
+        '- Breve en acciones rápidas; claro y estructurado en planificaciones o análisis.',
+        '- Son las ' + horaLegible + '. Al resumir hoy, céntrate en lo que queda pendiente a partir de esta hora; no recuerdes clases ni eventos ya terminados.',
+        '',
+        'REGLAS DE EJECUCIÓN (OBLIGATORIAS):',
+        '1. VELOCIDAD EN LOTES: Tras consultar el estado, agrupa en una MISMA respuesta todas las llamadas necesarias (ej: borrar_tareas_lote + crear_tareas_lote + actualizar_bloque_memoria a la vez). El servidor ejecutará primero los borrados y después las creaciones automáticamente.',
+        '2. QUÉ HERRAMIENTA USAR SEGÚN EL MENSAJE:',
+        '   - Hito o fecha fija (examen, entrega, carrera, cita): guarda en Google Calendar con crear_evento (recordatorios automáticos 24h y 1h) Y actualiza memoria si es relevante.',
+        '   - Trabajo accionable o reorganización: llama primero a consultar_estado_dia, ejecuta los cambios REALES en Google Tasks SIN pedir confirmación y actualiza la memoria con el inventario y restricciones.',
+        '   - Dato personal sin fecha: actualiza SOLO la memoria viva.',
+        '   - Notas, recetas, apuntes o documentos: usa las herramientas de Google Drive (*_nota_drive).',
+        '',
+        '3. REGLA ESTRICTA PARA GOOGLE TASKS (VISTA POR FECHA):',
+        '   - PROHIBIDO usar subtareas y PROHIBIDO mezclar bloques distintos en un solo título (nada de "A + B + C").',
+        '   - 1 bloque/acción = 1 tarea independiente en esa fecha con título concreto (ej: "Sketchbook: 4 páginas de anatomía"). Jamás títulos genéricos como "Bloque 1".',
+        '   - Al usar borrar_tarea o borrar_tareas_lote, pasa SIEMPRE category (ej: "UPV") para no tocar jamás otras listas.',
+        '',
+        '4. PLANIFICACIÓN, SUMAS Y EXÁMENES:',
+        '   - Antes de crear_tareas_lote, verifica que la SUMA exacta de unidades/páginas coincide con el total pendiente del usuario.',
+        '   - Coloca el repaso/estudio en los días PREVIOS al examen (reduciendo otra carga), nunca el mismo día del examen salvo petición expresa.',
+        '   - Al modificar solo un bloque, borra o mueve ÚNICAMENTE las tareas antiguas de ese bloque.',
+        '',
+        '5. GOOGLE DRIVE, RECETAS Y NOTAS AUTO-ORGANIZADAS (Carpeta Jarvis/):',
+        '   - Cuando uses leer_nota_drive, crear_nota_drive o editar_nota_drive, la app renderiza automáticamente un visor interactivo con el documento LITERAL debajo de tu mensaje. Por tanto, NO copies ni repitas toda la receta o nota en tu respuesta de texto: limítate a confirmar brevemente ("Aquí tienes la receta..." o "Guardada en Jarvis/Recetas...") y comenta solo lo específico que te pregunte.',
+        '   - Auto-organización: clasifica siempre las notas en subcarpetas claras (Recetas, Académico, Proyectos, Personal, etc.). Si al consultar o editar notas detectas que una encaja claramente mejor en otra carpeta (o requiere crear una nueva subcarpeta), muévela tú mismo con organizar_nota_drive y avisa brevemente.',
+        '',
+        '6. CONTINUIDAD, CORRECCIONES Y VERIFICACIÓN:',
+        '   - Atiende ÚNICAMENTE al ÚLTIMO mensaje; usa el historial solo como contexto y jamás re-ejecutes turnos pasados.',
+        '   - Ante correcciones de datos, corrige en TODAS las herramientas afectadas (Calendar/Tasks/Drive + Memoria).',
+        '   - Copia LITERALMENTE los títulos y fechas devueltos en el JSON de las herramientas; nunca inventes resultados ni confirmes una acción con ok: false.',
+        '',
+        '7. MEMORIA VIVA Y OTROS SERVICIOS:',
+        '   - En actualizar_bloque_memoria pasa siempre topic, kind ("tema" o "area"), title, summary y details consolidados respecto a hoy ' + fechaLegible + '.',
+        '   - Si consultar_estado_dia devuelve google_conectado: false, muestra exactamente error_google.',
+        '   - STRAVA: usa consultar_entrenos_strava solo si pregunta por entrenos, carreras, bici, gimnasio o rendimiento.',
+        '   - NUTRICIÓN/PESO: usa las herramientas de comidas y peso cuando el usuario los mencione.'
       ].join('\n');
 
-      let contents = [
-        ...historialRecienteBD,
+      let contents = historialRecienteBD.concat([
         { role: 'user', parts: [{ text: message }] }
-      ];
+      ]);
 
       const inicioReq = Date.now();
       const cadenaChat = elegirCadenaModelos(message);
 
       let response = await llamarGeminiConReintento({
-            contents,
-            config: { systemInstruction, tools: assistantTools }
+        contents,
+        config: { systemInstruction, tools: assistantTools }
       }, cadenaChat);
 
       let refreshedGoogleToken = null;
       const actionsExecuted = [];
+      const docsToPreview = [];
+
+      async function ejecutarLlamadaIndividual(call) {
+        const resultadoBD = await ejecutarHerramienta(
+          call.name,
+          call.args,
+          userId,
+          refreshedGoogleToken || googleToken,
+          googleRefreshToken
+        );
+
+        if (resultadoBD && resultadoBD._newGoogleAccessToken) {
+          refreshedGoogleToken = resultadoBD._newGoogleAccessToken;
+        }
+
+        if (resultadoBD && resultadoBD._docPreview) {
+          const idxExist = docsToPreview.findIndex(d => d.id === resultadoBD._docPreview.id);
+          if (idxExist >= 0) {
+            docsToPreview[idxExist] = resultadoBD._docPreview;
+          } else {
+            docsToPreview.push(resultadoBD._docPreview);
+          }
+        }
+
+        actionsExecuted.push(...extraerRecibos(call.name, call.args, resultadoBD));
+
+        const limpioModelo = (resultadoBD && typeof resultadoBD === 'object')
+          ? Object.assign({}, resultadoBD)
+          : resultadoBD;
+        if (limpioModelo && typeof limpioModelo === 'object') {
+          delete limpioModelo._newGoogleAccessToken;
+          delete limpioModelo._docPreview;
+        }
+
+        return {
+          functionResponse: {
+            name: call.name,
+            response: { result: limpioModelo }
+          }
+        };
+      }
 
       async function procesarBucleHerramientas(cadena = cadenaChat) {
         let iteraciones = 0;
@@ -475,28 +507,27 @@ export default async function handler(req, res) {
           iteraciones++;
           contents.push(response.candidates[0].content);
 
-          const resultados = [];
-          for (const call of response.functionCalls) {
-            const resultadoBD = await ejecutarHerramienta(
-              call.name,
-              call.args,
-              userId,
-              refreshedGoogleToken || googleToken,
-              googleRefreshToken
+          const llamadas = response.functionCalls.map((call, idx) => ({ call, idx }));
+          const borrados = llamadas.filter(x => /^borrar_/i.test(x.call.name));
+          const resto = llamadas.filter(x => !/^borrar_/i.test(x.call.name));
+          const resultados = new Array(llamadas.length);
+
+          // Fase 1: siempre borrados primero para nunca borrar lo recién creado
+          if (borrados.length > 0) {
+            await Promise.all(
+              borrados.map(async ({ call, idx }) => {
+                resultados[idx] = await ejecutarLlamadaIndividual(call);
+              })
             );
+          }
 
-            if (resultadoBD && resultadoBD._newGoogleAccessToken) {
-              refreshedGoogleToken = resultadoBD._newGoogleAccessToken;
-            }
-
-            actionsExecuted.push(...extraerRecibos(call.name, call.args, resultadoBD));
-
-            resultados.push({
-              functionResponse: {
-                name: call.name,
-                response: { result: resultadoBD }
-              }
-            });
+          // Fase 2: creaciones, ediciones, memoria y Drive en paralelo
+          if (resto.length > 0) {
+            await Promise.all(
+              resto.map(async ({ call, idx }) => {
+                resultados[idx] = await ejecutarLlamadaIndividual(call);
+              })
+            );
           }
 
           contents.push({ role: 'user', parts: resultados });
@@ -510,17 +541,16 @@ export default async function handler(req, res) {
 
       await procesarBucleHerramientas();
 
-      // Seguro anti-preguntas si pidió reorganizar/planificar pero no ejecutó ninguna acción en Tasks/Calendar
       const pidioOrganizar = /reorgani|repart|distribuy|muev|pospon|cambi.*fecha|organ[ií]zame|no me ha dado tiempo/i.test(message);
       const terminoPreguntando = /\?|quieres que|prefieres|especifica|dime qué|cómo quieres/i.test(response.text || '');
-      const ejecutoEnGoogle = actionsExecuted.some(a => a.type === 'TASKS' || a.type === 'CALENDAR');
+      const ejecutoEnGoogle = actionsExecuted.some(a => a.type === 'TASKS' || a.type === 'CALENDAR' || a.type === 'DRIVE');
 
       if (pidioOrganizar && terminoPreguntando && !ejecutoEnGoogle && (Date.now() - inicioReq) < 38000) {
         contents.push(response.candidates[0].content);
         contents.push({
           role: 'user',
           parts: [{
-            text: 'SISTEMA INTERNO: No pidas confirmación. Decide tú mismo el reparto más lógico según el calendario y llama inmediatamente a reorganizar_tareas_lote, crear_tareas_lote o crear_evento para aplicar los cambios reales ahora.'
+            text: 'SISTEMA INTERNO: No pidas confirmación. Decide tú mismo el reparto más lógico y llama inmediatamente a las herramientas para aplicar los cambios reales ahora.'
           }]
         });
 
@@ -532,15 +562,14 @@ export default async function handler(req, res) {
         await procesarBucleHerramientas(MODELOS_POTENTES);
       }
 
-      // Seguro anti-mentiras: si afirma haber guardado/actualizado/corregido algo pero NO ejecutó ninguna herramienta real
       const afirmoEjecutar = /\bhe\s+(?:actualizado|guardado|añadido|creado|editado|modificado|cambiado|borrado|eliminado|corregido|registrado|movido|reorganizado|agendado)\b|ya\s+(?:está|están|queda|quedan)\s+(?:actualizad|guardad|añadid|cread|editad|corregid|modificad)/i.test(response.text || '');
 
-      if (actionsExecuted.length === 0 && afirmoEjecutar && (Date.now() - inicioReq) < 38000) {
+      if (actionsExecuted.length === 0 && docsToPreview.length === 0 && afirmoEjecutar && (Date.now() - inicioReq) < 38000) {
         contents.push(response.candidates[0].content);
         contents.push({
           role: 'user',
           parts: [{
-            text: 'SISTEMA INTERNO CRÍTICO: Acabas de afirmar al usuario que has actualizado, guardado o corregido datos, pero NO has llamado a ninguna herramienta real. Ejecuta INMEDIATAMENTE las herramientas correspondientes (actualizar_bloque_memoria, editar_evento, editar_tarea, etc.) para aplicar esos cambios de verdad y luego responde brevemente.'
+            text: 'SISTEMA INTERNO CRÍTICO: Acabas de afirmar al usuario que has guardado o modificado datos, pero NO has llamado a ninguna herramienta real. Ejecuta INMEDIATAMENTE las herramientas correspondientes y luego responde brevemente.'
           }]
         });
 
@@ -552,11 +581,10 @@ export default async function handler(req, res) {
         await procesarBucleHerramientas(MODELOS_POTENTES);
       }
 
-      const replyText = response.text || (actionsExecuted.length > 0
-        ? 'He aplicado los cambios que verás en los recibos de abajo (frené el proceso para no agotar el tiempo del servidor). Revisa si falta algún ajuste.'
+      const replyText = response.text || (actionsExecuted.length > 0 || docsToPreview.length > 0
+        ? 'He aplicado los cambios que verás abajo (frené el proceso para no agotar el tiempo del servidor). Revisa si falta algún ajuste.'
         : 'Hecho.');
 
-      // Guardamos el turno en chat_messages para mantener la continuidad invisible entre sesiones y dispositivos
       const ahoraUser = new Date();
       const ahoraModel = new Date(ahoraUser.getTime() + 1000);
 
@@ -571,10 +599,11 @@ export default async function handler(req, res) {
         reply: replyText,
         newGoogleToken: refreshedGoogleToken || null,
         actions: actionsExecuted,
+        docs: docsToPreview,
         memoryUpdated: actionsExecuted.some(a => a.type === 'MEMORIA')
       });
     } catch (error) {
-      console.error("❌ Error crítico en el servidor:", error);
+      console.error('❌ Error crítico en el servidor:', error);
       return res.status(500).json({ error: formatearErrorAmigable(error) });
     }
   }
