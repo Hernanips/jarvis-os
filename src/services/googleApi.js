@@ -480,29 +480,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       return { ok: true, _newGoogleAccessToken: tokenRenovadoEnEstaLlamada, mensaje: 'Tareas completadas limpiadas' };
     }
 
-    async function crearSubtareasEnOrden(listaId, parentId, subtasksRaw, dueIso = null) {
-      if (!Array.isArray(subtasksRaw) || subtasksRaw.length === 0) return [];
-      const limpias = subtasksRaw
-        .map(s => (typeof s === 'string' ? s : (s?.title || s?.titulo || '')).trim())
-        .filter(Boolean);
-
-      const creadas = [];
-      let prevId = null;
-      for (const tituloSub of limpias) {
-        const params = new URLSearchParams({ parent: parentId });
-        if (prevId) params.set('previous', prevId);
-        const subBody = { title: tituloSub };
-        if (dueIso) subBody.due = dueIso;
-
-        const sub = await gFetch(
-          TASKS_BASE + '/lists/' + encodeURIComponent(listaId) + '/tasks?' + params.toString(),
-          { method: 'POST', body: JSON.stringify(subBody) }
-        );
-        prevId = sub.id;
-        creadas.push(sub.title);
-      }
-      return creadas;
-    }
+    async function crearSubtareasEnOrden() { return []; }
 
     if (accion === 'crear_tarea') {
       const tituloLimpio = (args.title || args.titulo || '').toString().trim();
@@ -516,13 +494,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       let listaDestino = todasLasListas[0];
       let parentId = null;
 
-      if (args.parent_title) {
-        const padre = await buscarTareaPorNombre(args.parent_title);
-        if (padre) {
-          listaDestino = { id: padre.listaId, title: padre.listaNombre };
-          parentId = padre.tarea.id;
-        }
-      } else if (args.category || args.lista) {
+      if (args.category || args.lista) {
         const encontrada = buscarListaPorNombre(args.category || args.lista);
         if (!encontrada) {
           return {
