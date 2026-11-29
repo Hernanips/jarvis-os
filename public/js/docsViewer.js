@@ -22,6 +22,7 @@ function renderizarMarkdownDoc(mdCrudo) {
   const out = [];
   let enUl = false;
   let enOl = false;
+  let ultimoNumOl = 0;
 
   function cerrarListas() {
     if (enUl) { out.push('</ul>'); enUl = false; }
@@ -36,21 +37,25 @@ function renderizarMarkdownDoc(mdCrudo) {
     }
     if (/^-{3,}$/.test(t)) {
       cerrarListas();
+      ultimoNumOl = 0;
       out.push('<hr class="doc-hr">');
       continue;
     }
     if (t.startsWith('### ')) {
       cerrarListas();
+      ultimoNumOl = 0;
       out.push('<h3 class="doc-h3">' + inlineDocHtml(t.slice(4)) + '</h3>');
       continue;
     }
     if (t.startsWith('## ')) {
       cerrarListas();
+      ultimoNumOl = 0;
       out.push('<h2 class="doc-h2">' + inlineDocHtml(t.slice(3)) + '</h2>');
       continue;
     }
     if (t.startsWith('# ')) {
       cerrarListas();
+      ultimoNumOl = 0;
       out.push('<h1 class="doc-h1">' + inlineDocHtml(t.slice(2)) + '</h1>');
       continue;
     }
@@ -75,11 +80,19 @@ function renderizarMarkdownDoc(mdCrudo) {
       continue;
     }
 
-    const matchNum = t.match(/^\d+\.\s+(.+)/);
+    const matchNum = t.match(/^(\d+)\.\s+(.+)/);
     if (matchNum) {
       if (enUl) { out.push('</ul>'); enUl = false; }
-      if (!enOl) { out.push('<ol class="doc-ol">'); enOl = true; }
-      out.push('<li>' + inlineDocHtml(matchNum[1]) + '</li>');
+      let num = parseInt(matchNum[1], 10);
+      if (num === 1 && ultimoNumOl > 0) {
+        num = ultimoNumOl + 1;
+      }
+      ultimoNumOl = num;
+      if (!enOl) {
+        out.push('<ol class="doc-ol" start="' + num + '">');
+        enOl = true;
+      }
+      out.push('<li value="' + num + '">' + inlineDocHtml(matchNum[2]) + '</li>');
       continue;
     }
 
