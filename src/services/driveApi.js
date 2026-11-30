@@ -29,14 +29,26 @@ function inlineMdAHtml(linea) {
     .replace(/`([^`]+)`/g, (_, t) => '<code>' + t + '</code>');
 }
 
-function hayMasPasosNumerados(lineas, desdeIdx) {
-  for (let i = desdeIdx + 1; i < lineas.length; i++) {
+function bloqueNumeradoTieneSubcontenido(lineas, inicioIdx) {
+  let vioOtroNumero = false;
+  let vioSubcontenido = false;
+  for (let i = inicioIdx + 1; i < lineas.length; i++) {
     const t = lineas[i].trim();
     if (!t) continue;
-    if (/^#{1,3}\s+/.test(t) || /^-{3,}$/.test(t)) return false;
-    if (/^\d+\.\s+/.test(t)) return true;
+    if (/^#{1,3}\s+/.test(t) || /^-{3,}$/.test(t)) break;
+    if (/^\d+\.\s+/.test(t)) {
+      if (vioSubcontenido) return true;
+      vioOtroNumero = true;
+      continue;
+    }
+    if (t.startsWith('- ') || t.startsWith('* ') || t.startsWith('• ')) {
+      vioSubcontenido = true;
+      if (vioOtroNumero) return true;
+      continue;
+    }
+    vioSubcontenido = true;
   }
-  return false;
+  return vioSubcontenido;
 }
 
 function markdownAHtml(md) {
@@ -44,16 +56,11 @@ function markdownAHtml(md) {
   const html = [];
   let enUl = false;
   let enOl = false;
-  let enLiOl = false;
   let ultimoNumOl = 0;
-
-  function cerrarUl() {
-    if (enUl) { html.push('</ul>'); enUl = false; }
-  }
+  let usarPasosParrafo = null;
 
   function cerrarListas() {
-    cerrarUl();
-    if (enLiOl) { html.push('</li>'); enLiOl = false; }
+    if (enUl) { html.push('</ul>'); enUl = false; }
     if (enOl) { html.push('</ol>'); enOl = false; }
   }
 
@@ -64,59 +71,62 @@ function markdownAHtml(md) {
     if (/^-{3,}$/.test(trimmed)) {
       cerrarListas();
       ultimoNumOl = 0;
+      usarPasosParrafo = null;
       html.push('<hr>');
       continue;
     }
     if (trimmed.startsWith('### ')) {
       cerrarListas();
       ultimoNumOl = 0;
+      usarPasosParrafo = null;
       html.push('<h3>' + inlineMdAHtml(trimmed.slice(4)) + '</h3>');
       continue;
     }
     if (trimmed.startsWith('## ')) {
       cerrarListas();
       ultimoNumOl = 0;
+      usarPasosParrafo = null;
       html.push('<h2>' + inlineMdAHtml(trimmed.slice(3)) + '</h2>');
       continue;
     }
     if (trimmed.startsWith('# ')) {
       cerrarListas();
       ultimoNumOl = 0;
+      usarPasosParrafo = null;
       html.push('<h1>' + inlineMdAHtml(trimmed.slice(2)) + '</h1>');
       continue;
     }
 
     const matchNum = trimmed.match(/^(\d+)\.\s+(.+)/);
     if (matchNum) {
-      cerrarUl();
+      if (enUl) { html.push('</ul>'); enUl = false; }
+      if (usarPasosParrafo === null) {
+        usarPasosParrafo = bloqueNumeradoTieneSubcontenido(lineas, i);
+      }
       let num = parseInt(matchNum[1], 10);
       if (num === 1 && ultimoNumOl > 0) {
         num = ultimoNumOl + 1;
       }
       ultimoNumOl = num;
-      if (!enOl) {
-        html.push('<ol start="' + num + '">');
-        enOl = true;
-      } else if (enLiOl) {
-        html.push('</li>');
+
+      if (usarPasosParrafo) {
+        if (enOl) { html.push('</ol>'); enOl = false; }
+        html.push('<p><strong>' + num + '.</strong> ' + inlineMdAHtml(matchNum[2]) + '</p>');
+      } else {
+        if (!enOl) { html.push('<ol>'); enOl = true; }
+        html.push('<li>' + inlineMdAHtml(matchNum[2]) + '</li>');
       }
-      html.push('<li value="' + num + '">' + inlineMdAHtml(matchNum[2]));
-      enLiOl = true;
       continue;
     }
 
     if (trimmed.startsWith('- ') || trimmed.startsWith('* ') || trimmed.startsWith('• ')) {
+      if (enOl) { html.push('</ol>'); enOl = false; }
       if (!enUl) { html.push('<ul>'); enUl = true; }
       html.push('<li>' + inlineMdAHtml(trimmed.slice(2).trim()) + '</li>');
       continue;
     }
 
-    cerrarUl();
-    if (enOl && hayMasPasosNumerados(lineas, i)) {
-      html.push('<p>' + inlineMdAHtml(trimmed) + '</p>');
-      continue;
-    }
-    if (enOl) cerrarListas();
+    cerrarListas();
     html.push('<p>' + inlineMdAHtml(trimmed) + '</p>');
   }
 
@@ -303,6 +313,27 @@ export async function ejecutarAccionDrive(accion, args, googleTokenInicial, user
     };
   }
 
+  function limpiarMarkdownExportadoDrive(md) {
+    return String(md || '')
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((linea) => {
+        const trim = linea.trim();
+        if (trim && trim.replace(/^>+/, '').trim() === '') return '';
+        if (/^>+\s+/.test(trim)) {
+          const sinCita = trim.replace(/^>+\s+/, '');
+          if (/^[-•*]\s/.test(sinCita) || /^\*{0,2}\d+\\?\./.test(sinCita)) {
+            return sinCita;
+          }
+        }
+        return linea;
+      })
+      .join('\n')
+      .replace(/\\([.\-()*_#[\]!+~])/g, (_, ch) => ch)
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
   async function exportarDocAMarkdown(fileId) {
     try {
       const md = await dFetch(
@@ -310,7 +341,7 @@ export async function ejecutarAccionDrive(accion, args, googleTokenInicial, user
         {},
         true
       );
-      return String(md || '').trim();
+      return limpiarMarkdownExportadoDrive(md);
     } catch (e) {
       const txt = await dFetch(
         DRIVE_BASE + '/files/' + encodeURIComponent(fileId) + '/export?mimeType=text%2Fplain',

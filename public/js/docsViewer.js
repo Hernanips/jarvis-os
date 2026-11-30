@@ -1,17 +1,33 @@
 import { vibrar, escapeHtml } from './state.js';
 
+function esLineaSeparadora(texto) {
+  const s = texto.replace(/\s+/g, '');
+  if (s.length < 3) return false;
+  return (
+    s.split('-').join('') === '' ||
+    s.split('*').join('') === '' ||
+    s.split('_').join('') === ''
+  );
+}
+
 function limpiarEscapesGoogleDocs(md) {
   return String(md || '')
     .replace(/\r\n/g, '\n')
-    .replace(/\\([.\-()*_#[\]!+])/g, (_, ch) => ch)
+    .split('\n')
+    .map((linea) => {
+      const trim = linea.trim();
+      if (trim && trim.replace(/^>+/, '').trim() === '') return '';
+      if (/^>+\s+/.test(trim)) {
+        const sinCita = trim.replace(/^>+\s+/, '');
+        if (/^[-•*]\s/.test(sinCita) || /^\*{0,2}\d+\\?\./.test(sinCita)) {
+          return sinCita;
+        }
+      }
+      return linea;
+    })
+    .join('\n')
+    .replace(/\\([.\-()*_#[\]!+~])/g, (_, ch) => ch)
     .trim();
-}
-
-function inlineDocHtml(texto) {
-  return escapeHtml(texto)
-    .replace(/`([^`\n]+)`/g, (_, t) => '<span class="nothing-badge">' + t + '</span>')
-    .replace(/\*\*([^*]+)\*\*/g, (_, t) => '<strong>' + t + '</strong>')
-    .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, (_, t) => '<em>' + t + '</em>');
 }
 
 function renderizarMarkdownDoc(mdCrudo) {
@@ -21,48 +37,51 @@ function renderizarMarkdownDoc(mdCrudo) {
   const lineas = limpio.split('\n');
   const out = [];
   let enUl = false;
-  let enOl = false;
   let ultimoNumOl = 0;
 
-  function cerrarListas() {
+  function cerrarUl() {
     if (enUl) { out.push('</ul>'); enUl = false; }
-    if (enOl) { out.push('</ol>'); enOl = false; }
   }
 
   for (const raw of lineas) {
     const t = raw.trim();
     if (!t) {
-      cerrarListas();
+      cerrarUl();
       continue;
     }
-    if (/^-{3,}$/.test(t)) {
-      cerrarListas();
+    if (esLineaSeparadora(t)) {
+      cerrarUl();
       ultimoNumOl = 0;
       out.push('<hr class="doc-hr">');
       continue;
     }
     if (t.startsWith('### ')) {
-      cerrarListas();
+      cerrarUl();
       ultimoNumOl = 0;
       out.push('<h3 class="doc-h3">' + inlineDocHtml(t.slice(4)) + '</h3>');
       continue;
     }
     if (t.startsWith('## ')) {
-      cerrarListas();
+      cerrarUl();
       ultimoNumOl = 0;
       out.push('<h2 class="doc-h2">' + inlineDocHtml(t.slice(3)) + '</h2>');
       continue;
     }
     if (t.startsWith('# ')) {
-      cerrarListas();
+      cerrarUl();
       ultimoNumOl = 0;
       out.push('<h1 class="doc-h1">' + inlineDocHtml(t.slice(2)) + '</h1>');
       continue;
     }
 
+    if (/^>\s+/.test(t)) {
+      cerrarUl();
+      out.push('<blockquote class="doc-quote">' + inlineDocHtml(t.replace(/^>+\s*/, '')) + '</blockquote>');
+      continue;
+    }
+
     const matchCheck = t.match(/^[-*]\s+\[( |x|X)\]\s+(.+)/);
     if (matchCheck) {
-      if (enOl) { out.push('</ol>'); enOl = false; }
       if (!enUl) { out.push('<ul class="doc-ul doc-checklist">'); enUl = true; }
       const marcada = matchCheck[1].toLowerCase() === 'x';
       out.push(
@@ -74,34 +93,53 @@ function renderizarMarkdownDoc(mdCrudo) {
     }
 
     if (/^[-•*]\s+/.test(t)) {
-      if (enOl) { out.push('</ol>'); enOl = false; }
       if (!enUl) { out.push('<ul class="doc-ul">'); enUl = true; }
       out.push('<li>' + inlineDocHtml(t.replace(/^[-•*]\s+/, '')) + '</li>');
       continue;
     }
 
-    const matchNum = t.match(/^(\d+)\.\s+(.+)/);
+    let matchNum = t.match(/^(\d+)\.\s+(.+)/) || t.match(/^\*\*(\d+)\.\*\*\s+(.+)/);
+    let todoEnNegrita = false;
+    if (!matchNum && t.startsWith('**') && t.endsWith('**')) {
+      const sinAst = t.slice(2, -2).trim();
+      const mBold = sinAst.match(/^(\d+)\.\s+(.+)/);
+      if (mBold) {
+        matchNum = mBold;
+        todoEnNegrita = true;
+      }
+    }
+
     if (matchNum) {
-      if (enUl) { out.push('</ul>'); enUl = false; }
+      cerrarUl();
       let num = parseInt(matchNum[1], 10);
       if (num === 1 && ultimoNumOl > 0) {
         num = ultimoNumOl + 1;
       }
       ultimoNumOl = num;
-      if (!enOl) {
-        out.push('<ol class="doc-ol" start="' + num + '">');
-        enOl = true;
-      }
-      out.push('<li value="' + num + '">' + inlineDocHtml(matchNum[2]) + '</li>');
+      const cuerpoPaso = todoEnNegrita ? ('**' + matchNum[2] + '**') : matchNum[2];
+
+      out.push(
+        '<div class="doc-step">' +
+        '<span class="doc-step-num">' + num + '.</span>' +
+        '<div class="doc-step-text">' + inlineDocHtml(cuerpoPaso) + '</div>' +
+        '</div>'
+      );
       continue;
     }
 
-    cerrarListas();
+    cerrarUl();
     out.push('<p class="doc-p">' + inlineDocHtml(t) + '</p>');
   }
 
-  cerrarListas();
+  cerrarUl();
   return out.join('');
+}
+
+function inlineDocHtml(texto) {
+  return escapeHtml(texto)
+    .replace(/`([^`\n]+)`/g, (_, t) => '<span class="nothing-badge">' + t + '</span>')
+    .replace(/\*\*([^*]+)\*\*/g, (_, t) => '<strong>' + t + '</strong>')
+    .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, (_, t) => '<em>' + t + '</em>');
 }
 
 function asegurarModalDoc() {

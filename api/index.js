@@ -348,6 +348,14 @@ export default async function handler(req, res) {
         });
       }
 
+      if (body.truncateFromIso) {
+        await supabase
+          .from('chat_messages')
+          .delete()
+          .eq('user_id', userId)
+          .gte('created_at', body.truncateFromIso);
+      }
+
       const hace3Horas = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
 
       const [memRes, ctxRes] = await Promise.all([
@@ -600,6 +608,7 @@ export default async function handler(req, res) {
         newGoogleToken: refreshedGoogleToken || null,
         actions: actionsExecuted,
         docs: docsToPreview,
+        turnCreatedAt: ahoraUser.toISOString(),
         memoryUpdated: actionsExecuted.some(a => a.type === 'MEMORIA')
       });
     } catch (error) {

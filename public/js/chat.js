@@ -158,10 +158,111 @@ function adjuntarBotonVozMensaje(msgEl, textoCrudo) {
   return btn;
 }
 
-export async function enviarMensaje() {
+function pintarContenidoUsuario(msgEl, textoCrudo) {
+  msgEl.classList.remove('editing');
+  msgEl.innerHTML = '';
+
+  const textDiv = document.createElement('div');
+  textDiv.className = 'msg-user-text';
+  textDiv.innerHTML = escapeHtml(textoCrudo).replace(/\n/g, '<br>');
+
+  const bar = document.createElement('div');
+  bar.className = 'msg-user-bar';
+
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.className = 'msg-edit-btn';
+  editBtn.title = 'Editar mensaje';
+  editBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>';
+  editBtn.addEventListener('click', () => abrirEditorMensajeUsuario(msgEl));
+
+  bar.appendChild(editBtn);
+  msgEl.appendChild(textDiv);
+  msgEl.appendChild(bar);
+}
+
+function abrirEditorMensajeUsuario(msgEl) {
+  if (state.isGenerating || msgEl.classList.contains('editing')) return;
+  vibrar(10);
+
+  const textoOriginal = msgEl.dataset.rawText || '';
+  msgEl.classList.add('editing');
+  msgEl.innerHTML = '';
+
+  const ta = document.createElement('textarea');
+  ta.className = 'msg-edit-textarea';
+  ta.value = textoOriginal;
+
+  const autoResize = () => {
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(220, Math.max(40, ta.scrollHeight)) + 'px';
+  };
+  ta.addEventListener('input', autoResize);
+
+  const actions = document.createElement('div');
+  actions.className = 'msg-edit-actions';
+
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'msg-edit-cancel';
+  cancelBtn.textContent = 'Cancelar';
+  cancelBtn.addEventListener('click', () => pintarContenidoUsuario(msgEl, textoOriginal));
+
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'msg-edit-save';
+  saveBtn.textContent = 'Reenviar';
+
+  const confirmarEdicion = () => {
+    const nuevoTexto = ta.value.trim();
+    if (!nuevoTexto) {
+      pintarContenidoUsuario(msgEl, textoOriginal);
+      return;
+    }
+
+    const turnIdx = parseInt(msgEl.dataset.turnIndex || '0', 10);
+    const serverTs = msgEl.dataset.serverCreatedAt || null;
+
+    while (msgEl.nextSibling) {
+      msgEl.nextSibling.remove();
+    }
+    msgEl.remove();
+
+    state.historial = state.historial.slice(0, Math.max(0, turnIdx * 2));
+    enviarMensaje(nuevoTexto, { truncateFromIso: serverTs });
+  };
+
+  saveBtn.addEventListener('click', confirmarEdicion);
+
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      pintarContenidoUsuario(msgEl, textoOriginal);
+    } else if (e.key === 'Enter' && !e.shiftKey) {
+      const esMovil = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+      if (!esMovil) {
+        e.preventDefault();
+        confirmarEdicion();
+      }
+    }
+  });
+
+  actions.appendChild(cancelBtn);
+  actions.appendChild(saveBtn);
+  msgEl.appendChild(ta);
+  msgEl.appendChild(actions);
+
+  autoResize();
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+
+export async function enviarMensaje(textoOEvento = null, opciones = {}) {
   if (state.isGenerating) return;
 
-  if (estaGrabando()) {
+  const textoForzado = (typeof textoOEvento === 'string') ? textoOEvento : null;
+
+  if (!textoForzado && estaGrabando()) {
     await finalizarAudioYTranscribir();
   }
 
@@ -170,13 +271,15 @@ export async function enviarMensaje() {
   const authModal = document.getElementById('auth-modal');
   if (!userInput || !chatBox) return;
 
-  const text = userInput.value.trim();
+  const text = (textoForzado !== null ? textoForzado : userInput.value).trim();
   if (!text) return;
 
   vibrar(14);
   detenerVoz();
-  userInput.value = '';
-  ajustarAlturaInput();
+  if (textoForzado === null) {
+    userInput.value = '';
+    ajustarAlturaInput();
+  }
 
   if (!state.supabaseClient) {
     await cargarConfigYAuth();
@@ -189,10 +292,17 @@ export async function enviarMensaje() {
   }
 
   const loadingId = 'loading-' + Date.now();
+  const turnIndexActual = Math.floor(state.historial.length / 2);
+  let userMsgEl = null;
   setEstadoGenerando(true);
 
   try {
-    agregarMensajeChat(escapeHtml(text).replace(/\n/g, '<br>'), { tipo: 'user' });
+    userMsgEl = agregarMensajeChat('', { tipo: 'user' });
+    if (userMsgEl) {
+      userMsgEl.dataset.rawText = text;
+      userMsgEl.dataset.turnIndex = String(turnIndexActual);
+      pintarContenidoUsuario(userMsgEl, text);
+    }
 
     const loadingDiv = document.createElement('div');
     loadingDiv.className = 'typing';
@@ -204,6 +314,11 @@ export async function enviarMensaje() {
     const googleToken = sesionActiva.provider_token || localStorage.getItem('jarvis_google_token') || '';
     const googleRefreshToken = sesionActiva.provider_refresh_token || localStorage.getItem('jarvis_google_refresh_token') || '';
 
+    const payloadBody = { message: text, history: state.historial };
+    if (opciones && opciones.truncateFromIso) {
+      payloadBody.truncateFromIso = opciones.truncateFromIso;
+    }
+
     const res = await fetch('/api', {
       method: 'POST',
       headers: {
@@ -212,7 +327,7 @@ export async function enviarMensaje() {
         'X-Google-Token': googleToken,
         'X-Google-Refresh-Token': googleRefreshToken
       },
-      body: JSON.stringify({ message: text, history: state.historial })
+      body: JSON.stringify(payloadBody)
     });
 
     document.getElementById(loadingId)?.remove();
@@ -234,6 +349,10 @@ export async function enviarMensaje() {
         : 'Error del servidor (HTTP ' + res.status + ').');
       agregarMensajeChat(escapeHtml(msgError), { esError: true });
       return;
+    }
+
+    if (userMsgEl && data.turnCreatedAt) {
+      userMsgEl.dataset.serverCreatedAt = data.turnCreatedAt;
     }
 
     const reply = data.reply || data.error || 'Sin respuesta del servidor.';
