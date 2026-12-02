@@ -2,7 +2,7 @@ import { supabase, ai } from '../src/config/clients.js';
 import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta } from '../src/services/executor.js';
 import { intercambiarCodigoStrava } from '../src/services/stravaApi.js';
-import { verificarLocalDisponible, llamarOllamaLocal } from '../src/services/localLlm.js';
+import { verificarLocalDisponible, llamarOllamaLocal, obtenerUltimoErrorLocal } from '../src/services/localLlm.js';
 
 const MODELOS_POTENTES = [
   'gemini-3.8-flash',
@@ -21,6 +21,51 @@ const MODELOS_RAPIDOS = [
 function elegirCadenaModelos(mensaje = '') {
   const esComplejo = /reorgani|repart|distribuy|planific|organ[ií]z|strava|entreno|carrera|marat[oó]n|\b5k\b|\b10k\b|\b21k\b|sub\s*\d+|ritmo|pulsacion|cronograma|corrig|equivoc/i.test(mensaje);
   return esComplejo ? MODELOS_POTENTES : MODELOS_RAPIDOS;
+}
+
+function filtrarHerramientas(mensaje = '') {
+  const txt = String(mensaje || '');
+  const todas = (assistantTools[0] && assistantTools[0].functionDeclarations) || [];
+
+  const activas = new Set([
+    'consultar_estado_dia',
+    'actualizar_bloque_memoria',
+    'olvidar_bloque_memoria'
+  ]);
+
+  const esDrive = /receta|nota|drive|doc\b|docs|apunte|carpeta|archivo|documento|ens[eé]ñame|ingredientes|cocin|plato|notion/i.test(txt);
+  const esNutricion = /comid|com[ií]|cen[aeoé]|desayun|meriend|almuerz|kcal|calor|prote|macro|peso|kilo|\bkg\b|grasa|m[uú]scul|dieta/i.test(txt);
+  const esStrava = /strava|entren|corr[eioí]|carrera|bici|mtb|gimnasio|gym|pesas|pulsacion|ritmo|\bkm\b|marat[oó]n|\b5k\b|\b10k\b|\b21k\b|ciclismo/i.test(txt);
+  const esCalendario = /calendario|evento|examen|cita|clase|hora|reuni[oó]n|quedada|cumple|recordatorio|agend|hoy|mañana|semana/i.test(txt);
+  const esTareas = /tarea|lista|upv|sketchbook|plan|reorgani|repart|pendiente|hecho|termin|acab|quit|borra|añad|crea|mueve|cambi|hoy|mañana|semana|entreg|trabaj|estudi|repas|ta4|\bte\b/i.test(txt);
+
+  if (esDrive) {
+    ['listar_notas_drive', 'leer_nota_drive', 'crear_nota_drive', 'editar_nota_drive', 'organizar_nota_drive', 'borrar_nota_drive']
+      .forEach(n => activas.add(n));
+  }
+  if (esNutricion) {
+    ['registrar_comida', 'editar_comida', 'borrar_comida', 'consultar_comidas', 'registrar_peso', 'consultar_peso']
+      .forEach(n => activas.add(n));
+  }
+  if (esStrava) {
+    activas.add('consultar_entrenos_strava');
+  }
+  if (esCalendario || (!esDrive && !esNutricion && !esStrava)) {
+    ['crear_evento', 'editar_evento', 'borrar_evento', 'consultar_calendario'].forEach(n => activas.add(n));
+    if (/calendario/i.test(txt)) {
+      ['crear_calendario', 'editar_calendario', 'borrar_calendario'].forEach(n => activas.add(n));
+    }
+  }
+  if (esTareas || (!esDrive && !esNutricion && !esStrava)) {
+    ['crear_tarea', 'editar_tarea', 'borrar_tarea', 'crear_tareas_lote', 'reorganizar_tareas_lote', 'borrar_tareas_lote']
+      .forEach(n => activas.add(n));
+    if (/lista|completad|limpi/i.test(txt)) {
+      ['crear_lista', 'editar_lista', 'borrar_lista', 'limpiar_completadas'].forEach(n => activas.add(n));
+    }
+  }
+
+  const filtradas = todas.filter(f => activas.has(f.name));
+  return [{ functionDeclarations: filtradas.length > 0 ? filtradas : todas }];
 }
 
 const modelosEnPausa = new Map();
@@ -80,20 +125,25 @@ async function llamarGeminiConReintento(params, cadenaModelos = MODELOS_RAPIDOS)
 }
 
 async function llamarCerebro(params, { cadenaFallback = MODELOS_RAPIDOS, pensar = false, intentarLocal = true } = {}) {
+  let localError = null;
   if (intentarLocal) {
     try {
       const disponible = await verificarLocalDisponible();
       if (disponible) {
         return await llamarOllamaLocal(params, {
           think: pensar,
-          timeoutMs: pensar ? 34000 : 24000
+          timeoutMs: pensar ? 36000 : 28000
         });
       }
+      localError = obtenerUltimoErrorLocal() || 'LOCAL_NO_DISPONIBLE';
     } catch (err) {
-      console.warn('⚠️ Local LLM falló, usando Gemini de respaldo:', (err && err.message) || err);
+      localError = String((err && err.message) || err);
+      console.warn('⚠️ Local LLM falló, usando Gemini de respaldo:', localError);
     }
   }
-  return await llamarGeminiConReintento(params, cadenaFallback);
+  const resGem = await llamarGeminiConReintento(params, cadenaFallback);
+  resGem._localError = localError;
+  return resGem;
 }
 
 function formatearErrorAmigable(error) {
@@ -477,10 +527,11 @@ export default async function handler(req, res) {
       const inicioReq = Date.now();
       const cadenaChat = elegirCadenaModelos(message);
       const esPeticionCompleja = cadenaChat === MODELOS_POTENTES;
+      const toolsActivas = filtrarHerramientas(message);
 
       let response = await llamarCerebro({
-      contents,
-        config: { systemInstruction, tools: assistantTools }
+        contents,
+        config: { systemInstruction, tools: toolsActivas }
       }, { cadenaFallback: cadenaChat, pensar: esPeticionCompleja });
 
       let refreshedGoogleToken = null;
@@ -561,7 +612,7 @@ export default async function handler(req, res) {
 
           response = await llamarCerebro({
             contents,
-            config: { systemInstruction, tools: assistantTools }
+            config: { systemInstruction, tools: toolsActivas }
           }, {
             cadenaFallback: cadena,
             pensar: esPeticionCompleja && iteraciones <= 1 && (Date.now() - inicioReq) < 18000
@@ -586,7 +637,7 @@ export default async function handler(req, res) {
 
         response = await llamarCerebro({
           contents,
-          config: { systemInstruction, tools: assistantTools }
+          config: { systemInstruction, tools: toolsActivas }
         }, { cadenaFallback: MODELOS_POTENTES, pensar: false });
 
         await procesarBucleHerramientas(MODELOS_POTENTES);
@@ -604,8 +655,8 @@ export default async function handler(req, res) {
         });
 
         response = await llamarCerebro({
-        contents,
-          config: { systemInstruction, tools: assistantTools }
+          contents,
+          config: { systemInstruction, tools: toolsActivas }
         }, { cadenaFallback: MODELOS_POTENTES, pensar: false });
 
         await procesarBucleHerramientas(MODELOS_POTENTES);
@@ -628,6 +679,7 @@ export default async function handler(req, res) {
       return res.status(200).json({
         reply: replyText,
         provider: response._provider || 'gemini',
+        localError: response._localError || null,
         newGoogleToken: refreshedGoogleToken || null,
         actions: actionsExecuted,
         docs: docsToPreview,

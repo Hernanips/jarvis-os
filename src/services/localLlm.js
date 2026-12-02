@@ -1,4 +1,9 @@
 let localPausadoHasta = 0;
+let ultimoErrorLocal = null;
+
+export function obtenerUltimoErrorLocal() {
+  return ultimoErrorLocal;
+}
 
 function normalizarSchema(schema) {
   if (!schema || typeof schema !== 'object') return schema;
@@ -106,8 +111,15 @@ async function fetchConTimeout(url, options, ms) {
 export async function verificarLocalDisponible() {
   const baseUrl = (process.env.LOCAL_LLM_URL || '').trim().replace(/\/+$/, '');
   const apiKey = (process.env.LOCAL_LLM_KEY || '').trim();
-  if (!baseUrl || !apiKey) return false;
-  if (Date.now() < localPausadoHasta) return false;
+
+  if (!baseUrl || !apiKey) {
+    ultimoErrorLocal = 'FALTAN_VARS_VERCEL';
+    return false;
+  }
+  if (Date.now() < localPausadoHasta) {
+    ultimoErrorLocal = 'LOCAL_EN_PAUSA_60S';
+    return false;
+  }
 
   try {
     const res = await fetchConTimeout(
@@ -116,22 +128,26 @@ export async function verificarLocalDisponible() {
       2500
     );
     if (!res.ok) {
+      ultimoErrorLocal = 'PING_HTTP_' + res.status;
       localPausadoHasta = Date.now() + 60 * 1000;
       return false;
     }
+    ultimoErrorLocal = null;
     return true;
   } catch (e) {
+    ultimoErrorLocal = 'PING_ERR_' + ((e && e.message) || e);
     localPausadoHasta = Date.now() + 60 * 1000;
     return false;
   }
 }
 
-export async function llamarOllamaLocal(params, { think = false, timeoutMs = 26000 } = {}) {
+export async function llamarOllamaLocal(params, { think = false, timeoutMs = 28000 } = {}) {
   const baseUrl = (process.env.LOCAL_LLM_URL || '').trim().replace(/\/+$/, '');
   const apiKey = (process.env.LOCAL_LLM_KEY || '').trim();
   const model = (process.env.LOCAL_LLM_MODEL || 'qwen3.5:9b').trim();
 
   if (!baseUrl || !apiKey) {
+    ultimoErrorLocal = 'LOCAL_LLM_NOT_CONFIGURED';
     throw new Error('LOCAL_LLM_NOT_CONFIGURED');
   }
 
@@ -144,9 +160,9 @@ export async function llamarOllamaLocal(params, { think = false, timeoutMs = 260
     messages,
     stream: false,
     think: Boolean(think),
-    keep_alive: '5m',
+    keep_alive: '30m',
     options: {
-      num_ctx: 24576,
+      num_ctx: 16384,
       temperature: think ? 0.35 : 0.25,
       num_predict: 2048
     }
@@ -175,6 +191,7 @@ export async function llamarOllamaLocal(params, { think = false, timeoutMs = 260
     if (res.status >= 500 || res.status === 403) {
       localPausadoHasta = Date.now() + 60 * 1000;
     }
+    ultimoErrorLocal = 'LOCAL_LLM_HTTP_' + res.status;
     throw new Error('LOCAL_LLM_HTTP_' + res.status + ': ' + errTxt.slice(0, 140));
   }
 
@@ -202,6 +219,7 @@ export async function llamarOllamaLocal(params, { think = false, timeoutMs = 260
   }
   if (modelParts.length === 0) modelParts.push({ text: '' });
 
+  ultimoErrorLocal = null;
   console.log('🖥️ [LOCAL ' + model + (think ? ' +think' : '') + '] OK en ' + (Date.now() - t0) + 'ms (' + functionCalls.length + ' tools)');
 
   return {
