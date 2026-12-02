@@ -570,12 +570,24 @@ export default async function handler(req, res) {
           delete limpioModelo._docPreview;
         }
 
+        if (resultadoBD && resultadoBD._docPreview && limpioModelo && typeof limpioModelo === 'object') {
+          limpioModelo.nota_ui = 'El visor de abajo YA muestra el documento completo al usuario. NO copies ni repitas la receta entera; responde solo a la pregunta concreta en 1 o 2 frases.';
+        }
+
         return {
           functionResponse: {
             name: call.name,
             response: { result: limpioModelo }
           }
         };
+      }
+
+      function requiereAnalisisPosteriorDoc(msg, tipoAccion) {
+        const txt = String(msg || '');
+        if (tipoAccion === 'leer_nota_drive') {
+          return /edit|cambi|añad|agreg|quit|borr|elimin|modific|corrig|actualiz|reescrib|mueve|organiz|renombr|cu[aá]nt|tiempo|grado|horno|macro|calor|prote|sustitu|reemplaz|en vez de|para\s+\d|calcul|resum|compar|lista|tarea|calendario|memoria|compra|traduc|qu[eé]\s+(?:lleva|tiene|ingrediente|hace falta)|puedo\s+(?:usar|poner|cambiar|hacer)/i.test(txt);
+        }
+        return /macro|calor|prote|calcul|tarea|calendario|memoria|compra|borra|elimina|organiza|mueve/i.test(txt);
       }
 
       async function procesarBucleHerramientas(cadena = cadenaChat) {
@@ -606,6 +618,29 @@ export default async function handler(req, res) {
                 resultados[idx] = await ejecutarLlamadaIndividual(call);
               })
             );
+          }
+
+          const nombresLlamadas = response.functionCalls.map(c => c.name);
+          const soloVisorDrive = nombresLlamadas.length > 0 &&
+            nombresLlamadas.every(n => n === 'leer_nota_drive' || n === 'crear_nota_drive' || n === 'editar_nota_drive');
+          const todoOk = resultados.every(r =>
+            r && r.functionResponse && r.functionResponse.response &&
+            r.functionResponse.response.result && r.functionResponse.response.result.ok !== false
+          );
+
+          if (soloVisorDrive && todoOk && docsToPreview.length > 0) {
+            const accionPrincipal = nombresLlamadas[0];
+            if (!requiereAnalisisPosteriorDoc(message, accionPrincipal)) {
+              const etiquetas = docsToPreview.map(d => '**' + d.titulo + '** (`Jarvis/' + (d.carpeta || 'General') + '`)');
+              const prefijo = accionPrincipal === 'crear_nota_drive'
+                ? 'Guardada '
+                : (accionPrincipal === 'editar_nota_drive' ? 'Actualizada ' : 'Aquí tienes ');
+              response = {
+                text: prefijo + etiquetas.join(', ') + '.',
+                _provider: response._provider || 'local'
+              };
+              break;
+            }
           }
 
           contents.push({ role: 'user', parts: resultados });
