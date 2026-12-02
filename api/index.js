@@ -2,6 +2,7 @@ import { supabase, ai } from '../src/config/clients.js';
 import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta } from '../src/services/executor.js';
 import { intercambiarCodigoStrava } from '../src/services/stravaApi.js';
+import { verificarLocalDisponible, llamarOllamaLocal } from '../src/services/localLlm.js';
 
 const MODELOS_POTENTES = [
   'gemini-3.8-flash',
@@ -76,6 +77,23 @@ async function llamarGeminiConReintento(params, cadenaModelos = MODELOS_RAPIDOS)
   }
 
   throw ultimoError || new Error('429 RESOURCE_EXHAUSTED: Todos los modelos configurados están pausados por cuota.');
+}
+
+async function llamarCerebro(params, { cadenaFallback = MODELOS_RAPIDOS, pensar = false, intentarLocal = true } = {}) {
+  if (intentarLocal) {
+    try {
+      const disponible = await verificarLocalDisponible();
+      if (disponible) {
+        return await llamarOllamaLocal(params, {
+          think: pensar,
+          timeoutMs: pensar ? 34000 : 24000
+        });
+      }
+    } catch (err) {
+      console.warn('⚠️ Local LLM falló, usando Gemini de respaldo:', (err && err.message) || err);
+    }
+  }
+  return await llamarGeminiConReintento(params, cadenaFallback);
 }
 
 function formatearErrorAmigable(error) {
@@ -288,10 +306,10 @@ export default async function handler(req, res) {
         ].join('\n');
 
         let memContents = [{ role: 'user', parts: [{ text: body.instruction }] }];
-        let memResp = await llamarGeminiConReintento({
+        let memResp = await llamarCerebro({
           contents: memContents,
           config: { systemInstruction: promptSistemaMem, tools: memoryToolsOnly }
-        }, MODELOS_RAPIDOS);
+        }, { cadenaFallback: MODELOS_RAPIDOS, pensar: false });
 
         while (memResp.functionCalls && memResp.functionCalls.length > 0) {
           memContents.push(memResp.candidates[0].content);
@@ -303,10 +321,10 @@ export default async function handler(req, res) {
             });
           }
           memContents.push({ role: 'user', parts });
-          memResp = await llamarGeminiConReintento({
+          memResp = await llamarCerebro({
             contents: memContents,
             config: { systemInstruction: promptSistemaMem, tools: memoryToolsOnly }
-          }, MODELOS_RAPIDOS);
+          }, { cadenaFallback: MODELOS_RAPIDOS, pensar: false });
         }
 
         const { data: actualizadas } = await supabase
@@ -458,11 +476,12 @@ export default async function handler(req, res) {
 
       const inicioReq = Date.now();
       const cadenaChat = elegirCadenaModelos(message);
+      const esPeticionCompleja = cadenaChat === MODELOS_POTENTES;
 
-      let response = await llamarGeminiConReintento({
-        contents,
+      let response = await llamarCerebro({
+      contents,
         config: { systemInstruction, tools: assistantTools }
-      }, cadenaChat);
+      }, { cadenaFallback: cadenaChat, pensar: esPeticionCompleja });
 
       let refreshedGoogleToken = null;
       const actionsExecuted = [];
@@ -540,10 +559,13 @@ export default async function handler(req, res) {
 
           contents.push({ role: 'user', parts: resultados });
 
-          response = await llamarGeminiConReintento({
+          response = await llamarCerebro({
             contents,
             config: { systemInstruction, tools: assistantTools }
-          }, cadena);
+          }, {
+            cadenaFallback: cadena,
+            pensar: esPeticionCompleja && iteraciones <= 1 && (Date.now() - inicioReq) < 18000
+          });
         }
       }
 
@@ -562,10 +584,10 @@ export default async function handler(req, res) {
           }]
         });
 
-        response = await llamarGeminiConReintento({
+        response = await llamarCerebro({
           contents,
           config: { systemInstruction, tools: assistantTools }
-        }, MODELOS_POTENTES);
+        }, { cadenaFallback: MODELOS_POTENTES, pensar: false });
 
         await procesarBucleHerramientas(MODELOS_POTENTES);
       }
@@ -581,10 +603,10 @@ export default async function handler(req, res) {
           }]
         });
 
-        response = await llamarGeminiConReintento({
-          contents,
+        response = await llamarCerebro({
+        contents,
           config: { systemInstruction, tools: assistantTools }
-        }, MODELOS_POTENTES);
+        }, { cadenaFallback: MODELOS_POTENTES, pensar: false });
 
         await procesarBucleHerramientas(MODELOS_POTENTES);
       }
@@ -605,6 +627,7 @@ export default async function handler(req, res) {
 
       return res.status(200).json({
         reply: replyText,
+        provider: response._provider || 'gemini',
         newGoogleToken: refreshedGoogleToken || null,
         actions: actionsExecuted,
         docs: docsToPreview,
