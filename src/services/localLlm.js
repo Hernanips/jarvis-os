@@ -121,9 +121,10 @@ export async function clasificarPeticionConContexto(mensaje, historial = [], { t
   const promptRouter = [
     'Eres un clasificador ultrarrápido de peticiones para un asistente personal. Devuelve SOLO JSON válido sin explicaciones.',
     'Campos obligatorios:',
-    '- "compleja": boolean. true si el usuario (teniendo en cuenta el historial reciente) pide reorganizar/planificar varios días o tareas en lote, da un volcado largo con múltiples asignaturas/entregas para cuadrar agenda, o pide un análisis profundo de entrenos/Strava. false para consultas rápidas, listar tareas, recetas/Drive, añadir/mover/borrar 1-2 elementos, comidas, peso, memoria o charla normal.',
-    '- "soloConsulta": boolean. true si solo pide ver, listar o preguntar sin ordenar cambios reales en Tasks/Calendar/Drive.',
-    '- "dominios": array con solo los dominios necesarios de esta lista exacta: ["tasks", "calendar", "drive", "nutricion", "strava"].',
+    '- "soloConsulta": boolean. Pon true si el usuario pide VER, LISTAR o CONSULTAR información (aunque mencione que luego hará cambios, ej: "dime las tareas que tengo porque vamos a reorganizarlas"). Pon false si ordena crear, editar, marcar como hecha, borrar o reorganizar AHORA, o si responde afirmativamente ("sí", "claramente", "hazlo") o da el detalle completo tras haber dicho que iba a reorganizar.',
+    '- "compleja": boolean. Pon true SOLO cuando soloConsulta sea false Y toque reorganizar/planificar varios días o tareas en lote, procesar un volcado largo con múltiples asignaturas/entregas para cuadrar agenda, o analizar entrenos de Strava en profundidad. Pon false para consultas, listar tareas, completar 1-2 tareas, Drive/recetas, comidas, peso o charla normal.',
+    '- "dominios": array con los dominios necesarios de esta lista exacta: ["tasks", "calendar", "drive", "nutricion", "strava"].',
+    '  * IMPORTANTE: "nutricion" es SOLO para lo que COME EL PROPIO USUARIO, calorías, macros o su peso. Dar de comer a mascotas ("ya le di de comer a los peces"), sacar al perro o completar cualquier hábito/recado es SIEMPRE "tasks" (con soloConsulta=false).',
     '',
     'Responde exclusivamente con: {"compleja": false, "soloConsulta": false, "dominios": ["tasks"]}'
   ].join('\n');

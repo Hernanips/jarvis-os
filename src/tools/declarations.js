@@ -170,7 +170,8 @@ export const assistantTools = [
         parameters: {
           type: Type.OBJECT,
           properties: {
-            search_title: { type: Type.STRING, description: 'Nombre actual de la tarea que se quiere buscar' },
+            search_title: { type: Type.STRING, description: 'Título exacto de la tarea (sin prefijos ni fechas, ej: "Alimentar Peces")' },
+            category: { type: Type.STRING, description: 'Opcional: nombre de la lista donde buscar primero (ej: "Mascotas", "UPV")' },
             new_title: { type: Type.STRING, description: 'Nuevo título si se quiere renombrar' },
             new_category: { type: Type.STRING, description: 'Nombre de la lista de destino si pide moverla de lista' },
             description: { type: Type.STRING, description: 'Descripción, notas o detalles a añadir o modificar en la tarea' },

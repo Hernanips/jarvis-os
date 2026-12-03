@@ -12,6 +12,25 @@ function normalizar(texto) {
     .trim();
 }
 
+function limpiarTituloBusqueda(texto) {
+  return normalizar(
+    String(texto || '')
+      .replace(/\[(?:pendiente|hecha)\]/gi, ' ')
+      .replace(/\(fecha:[^)]*\)/gi, ' ')
+      .replace(/\[detalles:[^\]]*\]/gi, ' ')
+      .replace(/^↳\s*\(subtarea\)\s*/i, ' ')
+      .replace(/\s+/g, ' ')
+  );
+}
+
+function formatearFechaConDia(isoDate) {
+  if (!isoDate || !/^\d{4}-\d{2}-\d{2}/.test(isoDate)) return isoDate || null;
+  const [y, m, d] = isoDate.substring(0, 10).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  const dia = dt.toLocaleDateString('es-ES', { timeZone: 'Europe/Madrid', weekday: 'short' }).replace('.', '');
+  return `${isoDate.substring(0, 10)} (${dia})`;
+}
+
 // Renueva el access_token de Google automáticamente usando el refresh_token guardado
 async function renovarTokenGoogleSilencioso(userId, refreshTokenDirecto) {
   try {
@@ -79,7 +98,6 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       }
     });
 
-    // Si el token de 1 hora ha caducado (401), lo renovamos al vuelo con el refresh_token y repetimos
     if (res.status === 401) {
       const nuevo = await renovarTokenGoogleSilencioso(userId, googleRefreshToken);
       if (nuevo) {
@@ -146,25 +164,76 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       return null;
     }
 
-    async function buscarTareaPorNombre(nombreBuscado) {
-      const query = normalizar(nombreBuscado);
-      const cargas = await Promise.all(
+    function elegirMejorCoincidencia(candidatos, query, listaPreferidaId = null) {
+      if (!query || candidatos.length === 0) return null;
+      const ordenar = (arr) => {
+        if (!listaPreferidaId) return arr;
+        return [...arr].sort((a, b) => (a.listaId === listaPreferidaId ? 0 : 1) - (b.listaId === listaPreferidaId ? 0 : 1));
+      };
+
+      const ordenados = ordenar(candidatos);
+      const exacto = ordenados.find(x => x.norm === query);
+      if (exacto) return exacto;
+
+      const contiene = ordenados.find(x => x.norm.includes(query));
+      if (contiene) return contiene;
+
+      const inverso = ordenados.find(x => x.norm.length >= 4 && query.includes(x.norm));
+      if (inverso) return inverso;
+
+      const palabrasQ = query.split(/\s+/).filter(w => w.length >= 3);
+      if (palabrasQ.length > 0) {
+        const porPalabras = ordenados.find(x => palabrasQ.every(w => x.norm.includes(w)));
+        if (porPalabras) return porPalabras;
+      }
+      return null;
+    }
+
+    async function buscarTareaPorNombre(nombreBuscado, categoriaPreferida = null) {
+      const query = limpiarTituloBusqueda(nombreBuscado);
+      if (!query) return null;
+
+      const listaPref = categoriaPreferida ? buscarListaPorNombre(categoriaPreferida) : null;
+      const listaPrefId = listaPref ? listaPref.id : null;
+
+      // Fase 1: buscar SOLO entre pendientes (evita que completadas antiguas oculten tareas recurrentes)
+      const cargasPendientes = await Promise.all(
+        todasLasListas.map(async (lista) => {
+          const resT = await gFetch(
+            `${TASKS_BASE}/lists/${encodeURIComponent(lista.id)}/tasks?showCompleted=false&maxResults=100`
+          ).catch(() => ({ items: [] }));
+          return (resT.items || [])
+            .filter(t => t && t.title && t.title.trim())
+            .map(t => ({
+              tarea: t,
+              listaId: lista.id,
+              listaNombre: lista.title,
+              norm: normalizar(t.title)
+            }));
+        })
+      );
+
+      const matchPendiente = elegirMejorCoincidencia(cargasPendientes.flat(), query, listaPrefId);
+      if (matchPendiente) return matchPendiente;
+
+      // Fase 2: si no hay pendiente, buscar incluyendo completadas (por si pide desmarcar)
+      const cargasTodas = await Promise.all(
         todasLasListas.map(async (lista) => {
           const resT = await gFetch(
             `${TASKS_BASE}/lists/${encodeURIComponent(lista.id)}/tasks?showCompleted=true&showHidden=false&maxResults=100`
           ).catch(() => ({ items: [] }));
-          return (resT.items || []).map(t => ({
-            tarea: t,
-            listaId: lista.id,
-            listaNombre: lista.title
-          }));
+          return (resT.items || [])
+            .filter(t => t && t.title && t.title.trim())
+            .map(t => ({
+              tarea: t,
+              listaId: lista.id,
+              listaNombre: lista.title,
+              norm: normalizar(t.title)
+            }));
         })
       );
 
-      const todas = cargas.flat();
-      const pendiente = todas.find(x => normalizar(x.tarea.title).includes(query) && x.tarea.status !== 'completed');
-      if (pendiente) return pendiente;
-      return todas.find(x => normalizar(x.tarea.title).includes(query)) || null;
+      return elegirMejorCoincidencia(cargasTodas.flat(), query, listaPrefId);
     }
 
     async function buscarEventoEnTodos(nombreBuscado) {
@@ -226,13 +295,12 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     }
 
     async function obtenerEventosTodosLosCalendarios(startStr, endStr) {
-      // Por defecto leemos desde hace 1 día hasta dentro de 14 días para que vea hoy, mañana y la semana
       let inicio = startStr
         ? new Date(`${startStr.substring(0, 10)}T00:00:00`)
         : new Date(Date.now() - 1 * 86400000);
       let limite = endStr
         ? new Date(`${endStr.substring(0, 10)}T23:59:59`)
-        : new Date(inicio.getTime() + (startStr ? 7 : 15) * 86400000);
+        : new Date(inicio.getTime() + (startStr ? 7 : 22) * 86400000);
 
       const resumenCalendarios = {};
 
@@ -247,13 +315,15 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
             const esTodoElDia = Boolean(ev.start?.date);
             let horario = '';
             if (esTodoElDia) {
-              horario = `${ev.start.date} (Todo el día)`;
+              horario = `${formatearFechaConDia(ev.start.date)} (Todo el día)`;
             } else {
               const ini = new Date(ev.start.dateTime);
               const fin = new Date(ev.end.dateTime);
               const fIni = ini.toLocaleString('sv-SE', { timeZone: 'Europe/Madrid' }).substring(0, 16);
+              const fDia = formatearFechaConDia(fIni.substring(0, 10));
+              const hIni = fIni.substring(11, 16);
               const fFin = fin.toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit' });
-              horario = `${fIni} a ${fFin}`;
+              horario = `${fDia} ${hIni} a ${fFin}`;
             }
             const recTag = ev.recurringEventId ? ' 🔄(Recurrente)' : '';
             const desc = ev.description ? ` [Notas: ${ev.description}]` : '';
@@ -341,7 +411,6 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
           };
         }
       } else if (String(args.reminders).toLowerCase() !== 'none') {
-        // Recordatorios automáticos por defecto: 1 hora antes y 24 horas antes
         payload.reminders = {
           useDefault: false,
           overrides: [
@@ -520,8 +589,8 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         { method: 'POST', body: JSON.stringify(body) }
       );
       const subtareasCreadas = (!parentId && Array.isArray(args.subtasks))
-      ? await crearSubtareasEnOrden(listaDestino.id, creada.id, args.subtasks, body.due || null)
-      : [];
+        ? await crearSubtareasEnOrden(listaDestino.id, creada.id, args.subtasks, body.due || null)
+        : [];
 
       return {
         ok: true,
@@ -551,7 +620,6 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         };
       }
 
-      // Validamos TODAS las tareas antes de tocar Google Tasks
       const tareasValidadas = [];
       for (const item of listaNuevas) {
         const title = (item?.title || item?.titulo || item?.name || '').toString().trim();
@@ -578,7 +646,6 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         tareasValidadas.push({ title, listaDestino, dueDate, description, subtasks });
       }
 
-      // Ahora sí, creamos todas en paralelo sabiendo que los datos son 100% válidos
       const resultados = await Promise.all(
         tareasValidadas.map(async (t) => {
           try {
@@ -617,15 +684,19 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     }
 
     if (accion === 'editar_tarea') {
-      const encontrada = await buscarTareaPorNombre(args.search_title);
-      if (!encontrada) return { ok: false, error: 'No se encontró la tarea' };
+      const encontrada = await buscarTareaPorNombre(args.search_title, args.category || args.lista || null);
+      if (!encontrada) {
+        return {
+          ok: false,
+          error: `No se encontró ninguna tarea que coincida con "${args.search_title}". Llama a consultar_estado_dia si necesitas ver los títulos exactos.`
+        };
+      }
 
       const { tarea: t, listaId, listaNombre } = encontrada;
       const nuevoTitulo = (args.new_title || t.title).replace(/^\[.*?\]\s*/, '');
       const nuevasNotas = args.description !== undefined ? args.description : (t.notes || '');
-      const nuevaFecha = (args.due_date && /^\d{4}-\d{2}-\d{2}/.test(args.due_date))
-        ? `${args.due_date.substring(0, 10)}T09:00:00.000Z`
-        : t.due;
+      const tieneNuevaFecha = Boolean(args.due_date && /^\d{4}-\d{2}-\d{2}/.test(args.due_date));
+      const nuevaFechaIso = tieneNuevaFecha ? `${args.due_date.substring(0, 10)}T09:00:00.000Z` : t.due;
 
       let nuevoEstado = t.status || 'needsAction';
       if (args.completed === true || args.completed === 'true') nuevoEstado = 'completed';
@@ -637,7 +708,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
 
         if (nuevaLista.id !== listaId) {
           const payload = { title: nuevoTitulo, notes: nuevasNotas, status: nuevoEstado };
-          if (nuevaFecha) payload.due = nuevaFecha;
+          if (nuevaFechaIso) payload.due = nuevaFechaIso;
           await gFetch(`${TASKS_BASE}/lists/${encodeURIComponent(nuevaLista.id)}/tasks`, {
             method: 'POST',
             body: JSON.stringify(payload)
@@ -648,6 +719,8 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
           return {
             ok: true,
             _newGoogleAccessToken: tokenRenovadoEnEstaLlamada,
+            tarea: nuevoTitulo,
+            lista: nuevaLista.title,
             mensaje: `Tarea "${nuevoTitulo}" movida de "${listaNombre}" a "${nuevaLista.title}"`
           };
         }
@@ -656,17 +729,28 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       const patch = {
         title: nuevoTitulo,
         notes: nuevasNotas,
-        status: nuevoEstado,
-        completed: nuevoEstado === 'needsAction' ? null : t.completed
+        status: nuevoEstado
       };
-      if (nuevaFecha) patch.due = nuevaFecha;
+      if (nuevoEstado === 'needsAction') {
+        patch.completed = null;
+      }
+      if (tieneNuevaFecha) {
+        patch.due = nuevaFechaIso;
+      }
 
       await gFetch(`${TASKS_BASE}/lists/${encodeURIComponent(listaId)}/tasks/${encodeURIComponent(t.id)}`, {
         method: 'PATCH',
         body: JSON.stringify(patch)
       });
 
-      return { ok: true, _newGoogleAccessToken: tokenRenovadoEnEstaLlamada, mensaje: `Tarea "${nuevoTitulo}" actualizada en "${listaNombre}"` };
+      return {
+        ok: true,
+        _newGoogleAccessToken: tokenRenovadoEnEstaLlamada,
+        tarea: nuevoTitulo,
+        lista: listaNombre,
+        estado: nuevoEstado,
+        mensaje: `Tarea "${nuevoTitulo}" actualizada en "${listaNombre}" (${nuevoEstado === 'completed' ? 'completada' : 'pendiente'})`
+      };
     }
 
     if (accion === 'reorganizar_tareas_lote') {
@@ -688,10 +772,9 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       );
       const catalogo = cargasListas.flat();
 
-      // Emparejamos de forma secuencial para no pisar nunca la misma tarea dos veces
       const usados = new Set();
       const operaciones = listaCambios.map((item) => {
-        const q = normalizar(item.search_title);
+        const q = limpiarTituloBusqueda(item.search_title);
         const fActual = item.current_due_date ? String(item.current_due_date).substring(0, 10) : null;
         const disponibles = catalogo.filter(c => !usados.has(c.tarea.id));
 
@@ -759,7 +842,6 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       const catGlobal = args.category || args.lista || null;
       const listaGlobal = catGlobal ? buscarListaPorNombre(catGlobal) : null;
 
-      // Si el usuario especificó una lista y no existe, abortamos antes de tocar otra lista
       if (catGlobal && !listaGlobal) {
         return {
           ok: false,
@@ -789,13 +871,12 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       const coincideSeguro = (cand, q) => {
         if (!q) return false;
         const qPalabra = ' ' + q.replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
-        // Palabras/siglas cortas (< 4 letras como "te", "ta4") SOLO por palabra completa
         if (q.length < 4) return cand.palabras.includes(qPalabra);
         return cand.norm.includes(q) || (cand.norm.length >= 4 && q.includes(cand.norm));
       };
 
       const elegirCoincidenciaUnica = (tituloBuscado, fechaBuscada, catItem, usados) => {
-        const q = normalizar(tituloBuscado);
+        const q = limpiarTituloBusqueda(tituloBuscado);
         if (!q) return null;
         const f = fechaBuscada ? String(fechaBuscada).substring(0, 10) : null;
         const listaItem = catItem ? buscarListaPorNombre(catItem) : null;
@@ -806,17 +887,14 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
           return true;
         });
 
-        // 1. Título exacto + fecha exacta
         if (f) {
           const exactoFecha = disponibles.find(c => c.norm === q && c.fecha === f);
           if (exactoFecha) return exactoFecha;
           const parcialFecha = disponibles.find(c => coincideSeguro(c, q) && c.fecha === f);
           if (parcialFecha) return parcialFecha;
         }
-        // 2. Título exacto sin fecha
         const exacto = disponibles.find(c => c.norm === q);
         if (exacto) return exacto;
-        // 3. Coincidencia segura (nunca "te" dentro de "vinted")
         return disponibles.find(c => coincideSeguro(c, q)) || null;
       };
 
@@ -824,7 +902,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       const usados = new Set();
 
       if (accion === 'borrar_tarea') {
-        const q = normalizar(args.title);
+        const q = limpiarTituloBusqueda(args.title);
         const f = args.due_date ? String(args.due_date).substring(0, 10) : null;
 
         if (args.delete_all_matches) {
@@ -893,7 +971,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         tareas_borradas: resultados
       };
     }
-    
+
     if (accion === 'leer_tareas') {
       const hace48h = Date.now() - 48 * 3600 * 1000;
       const resumenPorCajon = {};
@@ -908,11 +986,14 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
             return t.completed ? new Date(t.completed).getTime() >= hace48h : false;
           });
           resumenPorCajon[lista.title] = tareasLista.map(t => {
-            const estado = t.status === 'completed' ? '[HECHA]' : '[PENDIENTE]';
-            const esSubtarea = t.parent ? '  ↳ (Subtarea) ' : '';
-            const fecha = t.due ? ` (Fecha: ${t.due.substring(0, 10)})` : '';
-            const notas = t.notes ? ` [Detalles: ${t.notes}]` : '';
-            return `${esSubtarea}${estado} ${t.title}${fecha}${notas}`;
+            const obj = {
+              titulo: t.title,
+              estado: t.status === 'completed' ? 'HECHA' : 'PENDIENTE',
+              fecha: t.due ? formatearFechaConDia(t.due.substring(0, 10)) : null
+            };
+            if (t.notes) obj.detalles = t.notes;
+            if (t.parent) obj.es_subtarea = true;
+            return obj;
           });
         })
       );
