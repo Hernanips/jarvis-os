@@ -5,6 +5,8 @@ import { intercambiarCodigoStrava } from '../src/services/stravaApi.js';
 import {
   llamarOllamaLocal,
   clasificarPeticionConContexto,
+  extraerInventarioPeticion,
+  auditarPlanEjecutado,
   transcribirAudioLocal
 } from '../src/services/localLlm.js';
 
@@ -354,7 +356,9 @@ export default async function handler(req, res) {
         let memIter = 0;
         while (memResp.functionCalls && memResp.functionCalls.length > 0 && memIter < 4) {
           memIter++;
-          memContents.push(memResp.candidates[0].content);
+          if (memResp.candidates && memResp.candidates[0] && memResp.candidates[0].content) {
+            memContents.push(memResp.candidates[0].content);
+          }
           const parts = [];
           for (const call of memResp.functionCalls) {
             const resTool = await ejecutarHerramienta(call.name, call.args, userId, null, null);
@@ -435,69 +439,8 @@ export default async function handler(req, res) {
       const { message } = body;
       const inicioReq = Date.now();
 
-      const reiniciarContexto = /ignora.*anterior|desde cero|olvida lo anterior/i.test(message);
-      const historialUsado = reiniciarContexto ? [] : historialRecienteBD;
-
-      const decisionRouter = await clasificarPeticionConContexto(message, historialUsado);
-
-      const contextoHeuristica = historialUsado.slice(-2)
-        .map(m => (m.parts || []).map(p => p.text || '').join(' '))
-        .join(' ') + ' ' + message;
-
-      const pareceSoloConsulta = /^(?:dime|ens[eé]ñame|mu[eé]strame|lista|qu[eé]\s+tengo|cu[aá]les\s+son|p[aá]same|res[uú]meme|c[oó]mo\s+(?:tengo|est[aá]|va))/i.test(message.trim())
-        && !/\b(?:reorganiza|reorgan[ií]zame|reparte|rep[aá]rteme|distribuye|distrib[uú]yeme|planifica|planif[ií]came|mueve|mu[eé]veme|borra|b[oó]rrame|elimina|crea|cr[eé]ame|añade|añ[aá]deme|marca|m[aá]rcame|tacha|completa|pon|ponme|cambia|actualiza|edita|guarda|registra)\b/i.test(message);
-
-      const esSoloConsulta = pareceSoloConsulta || Boolean(decisionRouter && decisionRouter.soloConsulta);
-
-      const esPeticionCompleja = !esSoloConsulta && (
-        decisionRouter
-          ? decisionRouter.compleja
-          : (esComplejaHeuristica(contextoHeuristica) || message.length > 350)
-      );
-
-      const usarPensamiento = esPeticionCompleja && !esSoloConsulta;
-      const toolsActivas = decisionRouter
-        ? construirToolsDesdeDominios(decisionRouter.dominios, message, esSoloConsulta)
-        : filtrarHerramientas(message, esSoloConsulta);
-
-      // Pre-carga automática de Google Tasks y Calendar para garantizar que SIEMPRE conoce el estado real
-      let refreshedGoogleToken = null;
-      let bloqueEstadoTiempoReal = '';
-      const domsRouter = decisionRouter ? decisionRouter.dominios : [];
-      const necesitaEstadoGoogle =
-        esPeticionCompleja ||
-        domsRouter.includes('tasks') ||
-        domsRouter.includes('calendar') ||
-        /tarea|lista|upv|calendario|evento|agenda|reorgani|hoy|mañana|semana|examen|entrega|peces|mascota|arenero/i.test(message);
-
-      if (necesitaEstadoGoogle) {
-        const estadoPrevio = await ejecutarHerramienta(
-          'consultar_estado_dia',
-          {},
-          userId,
-          googleToken,
-          googleRefreshToken
-        );
-        if (estadoPrevio && estadoPrevio._newGoogleAccessToken) {
-          refreshedGoogleToken = estadoPrevio._newGoogleAccessToken;
-        }
-        if (estadoPrevio && estadoPrevio.google_conectado) {
-          bloqueEstadoTiempoReal = [
-            '',
-            '=== ESTADO ACTUAL EN TIEMPO REAL (GOOGLE TASKS Y CALENDAR) ===',
-            'Listas de Tasks disponibles: ' + JSON.stringify(estadoPrevio.listas_tasks_disponibles_del_usuario || []),
-            'Tareas actuales por lista: ' + JSON.stringify(estadoPrevio.tareas_por_lista || {}),
-            'Calendarios disponibles: ' + JSON.stringify(estadoPrevio.calendarios_disponibles_del_usuario || []),
-            'Eventos actuales en Calendar (próximos 21 días): ' + JSON.stringify(estadoPrevio.eventos_calendario || {}),
-            'REGLA DE USO: Ya tienes arriba las tareas y eventos reales. Úsalos directamente (no hace falta llamar a consultar_estado_dia al inicio) y NUNCA crees en Calendar un evento que ya figure arriba.',
-            '=============================================================='
-          ].join('\n');
-        } else if (estadoPrevio && estadoPrevio.error_google) {
-          bloqueEstadoTiempoReal = '\n=== ESTADO GOOGLE ===\nError de conexión con Google: ' + estadoPrevio.error_google + '\n=====================';
-        }
-      }
-
       const ahora = new Date();
+      const hoyIso = ahora.toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' });
       const fechaLegible = ahora.toLocaleDateString('es-ES', {
         timeZone: 'Europe/Madrid',
         weekday: 'long',
@@ -525,6 +468,100 @@ export default async function handler(req, res) {
 
       const tablaCalendario = construirTablaCalendario(21);
 
+      const reiniciarContexto = /ignora.*anterior|desde cero|olvida lo anterior/i.test(message);
+      const historialUsado = reiniciarContexto ? [] : historialRecienteBD;
+
+      const decisionRouter = await clasificarPeticionConContexto(message, historialUsado);
+
+      const contextoHeuristica = historialUsado.slice(-2)
+        .map(m => (m.parts || []).map(p => p.text || '').join(' '))
+        .join(' ') + ' ' + message;
+
+      const pareceSoloConsulta = /^(?:dime|ens[eé]ñame|mu[eé]strame|lista|qu[eé]\s+tengo|cu[aá]les\s+son|p[aá]same|res[uú]meme|c[oó]mo\s+(?:tengo|est[aá]|va))/i.test(message.trim())
+        && !/\b(?:reorganiza|reorgan[ií]zame|reparte|rep[aá]rteme|distribuye|distrib[uú]yeme|planifica|planif[ií]came|mueve|mu[eé]veme|borra|b[oó]rrame|elimina|crea|cr[eé]ame|añade|añ[aá]deme|marca|m[aá]rcame|tacha|completa|pon|ponme|cambia|actualiza|edita|guarda|registra)\b/i.test(message);
+
+      const esSoloConsulta = pareceSoloConsulta || Boolean(decisionRouter && decisionRouter.soloConsulta);
+
+      const esPeticionCompleja = !esSoloConsulta && (
+        decisionRouter
+          ? decisionRouter.compleja
+          : (esComplejaHeuristica(contextoHeuristica) || message.length > 350)
+      );
+
+      const usarPensamiento = esPeticionCompleja && !esSoloConsulta;
+      const domsRouter = decisionRouter ? decisionRouter.dominios : [];
+
+      const esPlanificacionCompleja = usarPensamiento && (
+        domsRouter.includes('tasks') ||
+        /tarea|reorgani|repart|planific|sketchbook|entrega|trabajo|estudi|puente|libre|asignatura|upv/i.test(message)
+      ) && !domsRouter.includes('strava');
+
+      const toolsActivas = decisionRouter
+        ? construirToolsDesdeDominios(decisionRouter.dominios, message, esSoloConsulta)
+        : filtrarHerramientas(message, esSoloConsulta);
+
+      // Pre-carga automática de Google Tasks y Calendar
+      let refreshedGoogleToken = null;
+      let bloqueEstadoTiempoReal = '';
+      let estadoPrevio = null;
+
+      const necesitaEstadoGoogle =
+        esPeticionCompleja ||
+        domsRouter.includes('tasks') ||
+        domsRouter.includes('calendar') ||
+        /tarea|lista|upv|calendario|evento|agenda|reorgani|hoy|mañana|semana|examen|entrega|peces|mascota|arenero/i.test(message);
+
+      if (necesitaEstadoGoogle) {
+        estadoPrevio = await ejecutarHerramienta(
+          'consultar_estado_dia',
+          {},
+          userId,
+          googleToken,
+          googleRefreshToken
+        );
+        if (estadoPrevio && estadoPrevio._newGoogleAccessToken) {
+          refreshedGoogleToken = estadoPrevio._newGoogleAccessToken;
+        }
+        if (estadoPrevio && estadoPrevio.google_conectado) {
+          bloqueEstadoTiempoReal = [
+            '',
+            '=== ESTADO ACTUAL EN TIEMPO REAL (GOOGLE TASKS Y CALENDAR) ===',
+            'Listas de Tasks disponibles: ' + JSON.stringify(estadoPrevio.listas_tasks_disponibles_del_usuario || []),
+            'Tareas actuales por lista: ' + JSON.stringify(estadoPrevio.tareas_por_lista || {}),
+            'Calendarios disponibles: ' + JSON.stringify(estadoPrevio.calendarios_disponibles_del_usuario || []),
+            'Eventos actuales en Calendar (próximos 21 días): ' + JSON.stringify(estadoPrevio.eventos_calendario || {}),
+            'REGLA DE USO: Ya tienes arriba las tareas y eventos reales. Úsalos directamente (no hace falta llamar a consultar_estado_dia al inicio) y NUNCA crees en Calendar un evento que ya figure arriba.',
+            '=============================================================='
+          ].join('\n');
+        } else if (estadoPrevio && estadoPrevio.error_google) {
+          bloqueEstadoTiempoReal = '\n=== ESTADO GOOGLE ===\nError de conexión con Google: ' + estadoPrevio.error_google + '\n=====================';
+        }
+      }
+
+      // PASO 1 (solo en planificaciones complejas): extraer checklist exhaustivo desde el audio/texto en bruto
+      let inventarioExtraido = null;
+      let bloqueInventario = '';
+
+      if (esPlanificacionCompleja && estadoPrevio && estadoPrevio.google_conectado) {
+        inventarioExtraido = await extraerInventarioPeticion(message, {
+          tablaCalendario,
+          memoria: bloqueMemoriaTexto,
+          listasTasks: estadoPrevio.listas_tasks_disponibles_del_usuario || [],
+          eventosCalendar: estadoPrevio.eventos_calendario || {},
+          avisoHorario
+        });
+
+        if (inventarioExtraido && Array.isArray(inventarioExtraido.items_pendientes) && inventarioExtraido.items_pendientes.length > 0) {
+          bloqueInventario = [
+            '',
+            '=== INVENTARIO VERIFICADO EXTRAÍDO DEL MENSAJE (CHECKLIST OBLIGATORIO) ===',
+            JSON.stringify(inventarioExtraido, null, 2),
+            'REGLA ABSOLUTA: DEBES cubrir TODOS los items_pendientes de este JSON sin dejarte NI UNO, respetando cada cantidad_total exacta, cada fecha_limite y cada dia_preferido. Si reemplazar_lista_completa es true, borra primero todas las tareas viejas de lista_tasks_objetivo con borrar_tareas_lote y crea el reparto completo. Si eventos_nuevos_calendar está vacío [], NO llames a crear_evento.',
+            '=========================================================================='
+          ].join('\n');
+        }
+      }
+
       const systemInstruction = [
         'Eres Jarvis, un asistente personal inteligente, adaptable y multiusuario.',
         'Hoy es ' + fechaLegible + ' y son las ' + horaLegible + '.',
@@ -535,6 +572,7 @@ export default async function handler(req, res) {
         'REGLA DE FECHAS: NUNCA calcules días de la semana de cabeza. Consulta SIEMPRE esta tabla exacta para escribir el día de la semana correcto de cada fecha YYYY-MM-DD.',
         '============================================',
         bloqueEstadoTiempoReal,
+        bloqueInventario,
         '',
         '=== MEMORIA VIVA DEL USUARIO (POR TEMAS) ===',
         bloqueMemoriaTexto,
@@ -550,7 +588,7 @@ export default async function handler(req, res) {
         '2. QUÉ HERRAMIENTA USAR SEGÚN EL MENSAJE:',
         '   - Si el usuario informa de que YA HA HECHO algo que coincide con una tarea pendiente (ej: "ya le he dado de comer a los peces"), marca la tarea como completada con editar_tarea(search_title, category, completed: true) SIN preguntar.',
         '   - Si el usuario solo pide VER o LISTAR tareas/calendario (aunque diga "porque vamos a reorganizarlas"), muestra el resumen claro y NO modifiques nada.',
-        '   - GOOGLE CALENDAR (crear_evento): úsalo ÚNICAMENTE si el usuario pide añadir un evento/cita/examen NUEVO que NO aparezca ya en "Eventos actuales en Calendar" (aunque tenga un nombre parecido). NUNCA crees eventos ni dupliques carreras/exámenes/entregas ya agendados cuando solo te pidan reorganizar Google Tasks.',
+        '   - GOOGLE CALENDAR (crear_evento): úsalo ÚNICAMENTE si el usuario pide añadir un evento/cita/examen NUEVO que NO aparezca ya en "Eventos actuales en Calendar" (aunque tenga un nombre parecido). NUNCA crees eventos ni dupliques carreras/exámenes/entregas ya agendados al reorganizar Google Tasks. Si creas un evento académico nuevo (examen, exposición, clase), consulta SIEMPRE el horario real de esa asignatura en la Memoria Viva (ej: si la clase es de 12:00 a 14:00, ponlo en ese horario, jamás inventes las 09:00).',
         '   - Reorganización de una lista (ej: UPV): borra las tareas obsoletas de esa lista con borrar_tareas_lote(category: "UPV"), crea el reparto limpio repartido entre los días disponibles con crear_tareas_lote y actualiza la memoria con el inventario y restricciones. Hazlo SIN pedir confirmación.',
         '   - Dato personal sin fecha: actualiza SOLO la memoria viva.',
         '   - Notas, recetas, apuntes o documentos: usa las herramientas de Google Drive (*_nota_drive).',
@@ -562,14 +600,14 @@ export default async function handler(req, res) {
         '   - En search_title pasa SOLO el campo "titulo" literal devuelto en las tareas actuales, nunca añadas fechas ni "[PENDIENTE]".',
         '',
         '4. PLANIFICACIÓN, COBERTURA COMPLETA, SUMAS Y FECHAS LÍMITE:',
-        '   - CHECKLIST OBLIGATORIO: Antes de llamar a crear_tareas_lote, revisa uno por uno TODOS los bloques, entregas, estudios, transcripciones, trabajos grupales/individuales y preparación de apuntes que el usuario dijo que le quedan pendientes. NINGUNO puede quedarse sin tarea (y descarta únicamente lo que dijo que ya está hecho).',
-        '   - FECHAS LÍMITE SAGRADAS: NUNCA pongas una tarea después de su fecha de entrega o examen (ej: si algo se entrega el 15, prográmalo el 13-14 o como tarde el 15, jamás el 17).',
-        '   - VERIFICACIÓN DE SUMAS: Verifica que la suma exacta de páginas/unidades creadas coincide con el total pendiente del usuario.',
-        '   - EQUILIBRIO DIARIO: Divide bloques grandes (6-9 páginas) en dosis manejables de 2-3 páginas por día y reparte la carga equilibradamente entre TODOS los días libres disponibles (máximo ~4-5 páginas/día; no amontones todo en los dos primeros días).',
+        '   - CHECKLIST OBLIGATORIO: Cubre TODOS los ítems pendientes del usuario (y del inventario verificado arriba). Ningún bloque, entrega, transcripción, estudio o preparación de apuntes puede quedarse sin tarea.',
+        '   - FECHAS LÍMITE SAGRADAS: NUNCA pongas una tarea después de su fecha de entrega o examen (ej: si se entrega el 15, prográmalo el 13-14 o como tarde el 15, jamás el 17).',
+        '   - VERIFICACIÓN DE SUMAS: Verifica que la suma exacta de páginas/unidades creadas coincide con cada cantidad_total pendiente (ej: 6 anatomía = 3+3; 7 libres = 1 en curso + 3 + 3; 9 perspectiva = 3+3+3; 5 modelos TA4 = 1/5..5/5).',
+        '   - EQUILIBRIO DIARIO: Divide bloques grandes (6-9 páginas) en dosis de 2-3 páginas por día y reparte la carga equilibradamente entre TODOS los días libres disponibles (máximo ~4-5 páginas/día).',
         '   - Para tareas repetitivas numeradas usa SIEMPRE formato de índice ("TA4: Modelo 1/5", "TA4: Modelo 2/5"...), NUNCA "2 sesiones", "3 sesiones".',
-        '   - Respeta estrictamente el día que pida el usuario (ej: "mañana por la mañana" = fecha de MAÑANA en la tabla).',
+        '   - Respeta estrictamente el día preferido que pida el usuario (ej: "mañana por la mañana" = fecha de MAÑANA en la tabla).',
         '   - Coloca el repaso/estudio en los días PREVIOS al examen (reduciendo otra carga), nunca el mismo día del examen salvo petición expresa.',
-        '   - En tu razonamiento interno sé breve y directo: haz el checklist y el reparto una sola vez y llama enseguida a las herramientas sin entrar en bucle.',
+        '   - En tu razonamiento interno sé breve y directo: verifica las sumas una sola vez y llama enseguida a las herramientas sin entrar en bucle.',
         '',
         '5. GOOGLE DRIVE, RECETAS Y NOTAS AUTO-ORGANIZADAS (Carpeta Jarvis/):',
         '   - Cuando uses leer_nota_drive, crear_nota_drive o editar_nota_drive, la app renderiza automáticamente un visor interactivo con el documento LITERAL debajo de tu mensaje. Por tanto, NO copies ni repitas toda la receta o nota en tu respuesta de texto: limítate a confirmar brevemente ("Aquí tienes la receta..." o "Guardada en Jarvis/Recetas...") y comenta solo lo específico que te pregunte.',
@@ -601,6 +639,28 @@ export default async function handler(req, res) {
 
       const actionsExecuted = [];
       const docsToPreview = [];
+      const tareasPlanActual = [];
+
+      function registrarEnPlanActual(nombre, res) {
+        if (!res || res.ok === false) return;
+        if (nombre === 'crear_tarea') {
+          tareasPlanActual.push({ lista: res.lista, tarea: res.tarea, fecha: res.fecha });
+        } else if (nombre === 'crear_tareas_lote' && Array.isArray(res.tareas_creadas)) {
+          for (const t of res.tareas_creadas) {
+            if (t.ok) tareasPlanActual.push({ lista: t.lista, tarea: t.tarea, fecha: t.fecha });
+          }
+        } else if (nombre === 'reorganizar_tareas_lote' && Array.isArray(res.tareas_reorganizadas)) {
+          for (const t of res.tareas_reorganizadas) {
+            if (!t.ok) continue;
+            const existente = tareasPlanActual.find(x => x.tarea === t.tarea && x.fecha === t.fecha_anterior);
+            if (existente) {
+              existente.fecha = t.nueva_fecha;
+            } else {
+              tareasPlanActual.push({ lista: t.lista, tarea: t.tarea, fecha: t.nueva_fecha });
+            }
+          }
+        }
+      }
 
       async function ejecutarLlamadaIndividual(call) {
         const resultadoBD = await ejecutarHerramienta(
@@ -625,6 +685,7 @@ export default async function handler(req, res) {
         }
 
         actionsExecuted.push(...extraerRecibos(call.name, call.args, resultadoBD));
+        registrarEnPlanActual(call.name, resultadoBD);
 
         const limpioModelo = (resultadoBD && typeof resultadoBD === 'object')
           ? Object.assign({}, resultadoBD)
@@ -665,7 +726,9 @@ export default async function handler(req, res) {
 
         while (response.functionCalls && response.functionCalls.length > 0 && iteraciones < 6 && (Date.now() - inicioReq) < 420000) {
           iteraciones++;
-          contents.push(response.candidates[0].content);
+          if (response.candidates && response.candidates[0] && response.candidates[0].content) {
+            contents.push(response.candidates[0].content);
+          }
 
           const nombresLlamadas = response.functionCalls.map(c => c.name);
           const huboLectura = nombresLlamadas.some(n => /^(?:consultar_|listar_|leer_)/i.test(n));
@@ -734,7 +797,9 @@ export default async function handler(req, res) {
       const ejecutoEnGoogle = actionsExecuted.some(a => a.type === 'TASKS' || a.type === 'CALENDAR' || a.type === 'DRIVE');
 
       if (!esSoloConsulta && (usarPensamiento || pidioOrganizar) && terminoPreguntando && !ejecutoEnGoogle && (Date.now() - inicioReq) < 360000) {
-        contents.push(response.candidates[0].content);
+        if (response.candidates && response.candidates[0] && response.candidates[0].content) {
+          contents.push(response.candidates[0].content);
+        }
         contents.push({
           role: 'user',
           parts: [{
@@ -753,7 +818,9 @@ export default async function handler(req, res) {
       const afirmoEjecutar = /\bhe\s+(?:actualizado|guardado|añadido|creado|editado|modificado|cambiado|borrado|eliminado|corregido|registrado|movido|reorganizado|agendado)\b|ya\s+(?:está|están|queda|quedan)\s+(?:actualizad|guardad|añadid|cread|editad|corregid|modificad)/i.test(response.text || '');
 
       if (!esSoloConsulta && actionsExecuted.length === 0 && docsToPreview.length === 0 && afirmoEjecutar && (Date.now() - inicioReq) < 360000) {
-        contents.push(response.candidates[0].content);
+        if (response.candidates && response.candidates[0] && response.candidates[0].content) {
+          contents.push(response.candidates[0].content);
+        }
         contents.push({
           role: 'user',
           parts: [{
@@ -773,11 +840,13 @@ export default async function handler(req, res) {
       const huboCreacionTareas = actionsExecuted.some(a => a.type === 'TASKS' && !a.label.startsWith('Borrada:'));
 
       if (!esSoloConsulta && (usarPensamiento || pidioOrganizar) && huboBorradoTareas && !huboCreacionTareas && (Date.now() - inicioReq) < 360000) {
-        contents.push(response.candidates[0].content);
+        if (response.candidates && response.candidates[0] && response.candidates[0].content) {
+          contents.push(response.candidates[0].content);
+        }
         contents.push({
           role: 'user',
           parts: [{
-            text: 'SISTEMA INTERNO CRÍTICO: Ya borraste las tareas antiguas, pero todavía NO has llamado a crear_tareas_lote para crear el nuevo reparto. Llama INMEDIATAMENTE a crear_tareas_lote con todas las tareas repartidas de forma realista (respetando sumas exactas y fechas límite) y luego responde con el resumen.'
+            text: 'SISTEMA INTERNO CRÍTICO: Ya borraste las tareas antiguas, pero todavía NO has llamado a crear_tareas_lote para crear el nuevo reparto. Llama INMEDIATAMENTE a crear_tareas_lote cubriendo TODOS los ítems del inventario verificado y luego responde con el resumen.'
           }]
         });
 
@@ -787,6 +856,40 @@ export default async function handler(req, res) {
         }, { think: true, timeoutMs: 240000 });
 
         await procesarBucleHerramientas();
+      }
+
+      // PASO 3 (Auditor automático): verifica que no falte ningún ítem, suma ni fecha límite; si falta algo, lo parchea solo
+      if (esPlanificacionCompleja && inventarioExtraido && tareasPlanActual.length > 0 && (Date.now() - inicioReq) < 360000) {
+        const auditoria = await auditarPlanEjecutado(inventarioExtraido, tareasPlanActual, {
+          hoyIso,
+          horaNum,
+          tablaCalendario
+        });
+
+        if (auditoria && !auditoria.ok && auditoria.problemas.length > 0) {
+          if (response.candidates && response.candidates[0] && response.candidates[0].content) {
+            contents.push(response.candidates[0].content);
+          }
+          contents.push({
+            role: 'user',
+            parts: [{
+              text: [
+                'SISTEMA INTERNO (AUDITORÍA AUTOMÁTICA): El reparto que acabas de crear está incompleto o tiene errores:',
+                auditoria.problemas.map(p => '- ' + p).join('\n'),
+                auditoria.instrucciones_correccion ? '\nCorrecciones exactas a aplicar: ' + auditoria.instrucciones_correccion : '',
+                '\nTareas que YA creaste correctamente (NO las borres ni las dupliques): ' + JSON.stringify(tareasPlanActual),
+                '\nLlama INMEDIATAMENTE a crear_tareas_lote (para lo que falta) y/o reorganizar_tareas_lote (si alguna fecha está mal), SIN borrar lo válido y SIN crear eventos en Calendar. Después presenta al usuario el resumen completo y coherente de TODO el plan final.'
+              ].join('\n')
+            }]
+          });
+
+          response = await llamarOllamaLocal({
+            contents,
+            config: { systemInstruction, tools: toolsActivas }
+          }, { think: false, timeoutMs: 120000 });
+
+          await procesarBucleHerramientas();
+        }
       }
 
       const respuestaVacia = !response.text && actionsExecuted.length === 0 && docsToPreview.length === 0;
