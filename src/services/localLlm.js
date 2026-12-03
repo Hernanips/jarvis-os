@@ -1,3 +1,5 @@
+const OLLAMA_NUM_CTX = 24576;
+
 function normalizarSchema(schema) {
   if (!schema || typeof schema !== 'object') return schema;
   const out = {};
@@ -150,9 +152,9 @@ export async function clasificarPeticionConContexto(mensaje, historial = [], { t
           format: 'json',
           keep_alive: '30m',
           options: {
-            num_ctx: 32768,
-            temperature: think ? 0.35 : 0.2,
-            num_predict: think ? 8192 : 4096
+            num_ctx: OLLAMA_NUM_CTX,
+            temperature: 0,
+            num_predict: 96
           }
         })
       },
@@ -192,55 +194,75 @@ export async function llamarOllamaLocal(params, { think = false, timeoutMs = 240
   const messages = convertirContentsAOllama(params.contents, config.systemInstruction);
   const tools = convertirToolsAOllama(config.tools);
 
-  const payload = {
-    model,
-    messages,
-    stream: false,
-    think: Boolean(think),
-    keep_alive: '30m',
-    options: {
-      num_ctx: 16384,
-      temperature: think ? 0.35 : 0.2,
-      num_predict: think ? 8192 : 2048
-    }
-  };
-
-  if (tools.length > 0) {
-    payload.tools = tools;
-  }
-
-  const t0 = Date.now();
-  const res = await fetchConTimeout(
-    baseUrl + '/api/chat',
-    {
-      method: 'POST',
-      headers: obtenerHeadersLocal(),
-      body: JSON.stringify(payload)
-    },
-    timeoutMs
-  );
-
-  if (!res.ok) {
-    const errTxt = await res.text().catch(() => '');
-    throw new Error('OLLAMA_HTTP_' + res.status + ': ' + errTxt.slice(0, 180));
-  }
-
-  const data = await res.json();
-  const msg = data.message || {};
-  const textoLimpio = String(msg.content || '')
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .trim();
-
-  const rawCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-  const functionCalls = rawCalls
-    .filter(c => c && c.function && c.function.name)
-    .map(c => {
-      let args = c.function.arguments || {};
-      if (typeof args === 'string') {
-        try { args = JSON.parse(args); } catch (e) { args = {}; }
+  async function ejecutarPeticion(conThink) {
+    const payload = {
+      model,
+      messages,
+      stream: false,
+      think: Boolean(conThink),
+      keep_alive: '30m',
+      options: {
+        num_ctx: OLLAMA_NUM_CTX,
+        temperature: conThink ? 0.35 : 0.2,
+        num_predict: conThink ? 12288 : 4096
       }
-      return { name: c.function.name, args };
-    });
+    };
+
+    if (tools.length > 0) {
+      payload.tools = tools;
+    }
+
+    const t0 = Date.now();
+    const res = await fetchConTimeout(
+      baseUrl + '/api/chat',
+      {
+        method: 'POST',
+        headers: obtenerHeadersLocal(),
+        body: JSON.stringify(payload)
+      },
+      timeoutMs
+    );
+
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => '');
+      throw new Error('OLLAMA_HTTP_' + res.status + ': ' + errTxt.slice(0, 180));
+    }
+
+    const data = await res.json();
+    const msg = data.message || {};
+    const thinkingLen = String(msg.thinking || '').length;
+    const textoLimpio = String(msg.content || '')
+      .replace(/<think>[\s\S]*?<\/think>/gi, '')
+      .replace(/<think>[\s\S]*/gi, '')
+      .trim();
+
+    const rawCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    const functionCalls = rawCalls
+      .filter(c => c && c.function && c.function.name)
+      .map(c => {
+        let args = c.function.arguments || {};
+        if (typeof args === 'string') {
+          try { args = JSON.parse(args); } catch (e) { args = {}; }
+        }
+        return { name: c.function.name, args };
+      });
+
+    console.log(
+      '🖥️ [LOCAL ' + model + (conThink ? ' +think' : '') + '] OK en ' + (Date.now() - t0) +
+      'ms (' + functionCalls.length + ' tools, reason=' + (data.done_reason || 'stop') +
+      ', chars=' + textoLimpio.length + ', think=' + thinkingLen + ')'
+    );
+
+    return { textoLimpio, functionCalls };
+  }
+
+  let { textoLimpio, functionCalls } = await ejecutarPeticion(think);
+
+  // Si en modo think agotó tokens pensando sin emitir texto ni tools, reintentamos directo sin think
+  if (think && !textoLimpio && functionCalls.length === 0) {
+    console.warn('⚠️ [LOCAL] Respuesta vacía en modo think. Reintentando sin think...');
+    ({ textoLimpio, functionCalls } = await ejecutarPeticion(false));
+  }
 
   const modelParts = [];
   if (textoLimpio) modelParts.push({ text: textoLimpio });
@@ -248,8 +270,6 @@ export async function llamarOllamaLocal(params, { think = false, timeoutMs = 240
     modelParts.push({ functionCall: { name: fc.name, args: fc.args } });
   }
   if (modelParts.length === 0) modelParts.push({ text: '' });
-
-  console.log('🖥️ [LOCAL ' + model + (think ? ' +think' : '') + '] OK en ' + (Date.now() - t0) + 'ms (' + functionCalls.length + ' tools)');
 
   return {
     text: textoLimpio,

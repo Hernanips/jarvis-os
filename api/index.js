@@ -492,6 +492,7 @@ export default async function handler(req, res) {
         '   - Respeta estrictamente el día que pida el usuario (ej: "mañana por la mañana" = fecha de MAÑANA en la tabla).',
         '   - Coloca el repaso/estudio en los días PREVIOS al examen (reduciendo otra carga), nunca el mismo día del examen salvo petición expresa.',
         '   - Al modificar solo un bloque, borra o mueve ÚNICAMENTE las tareas antiguas de ese bloque.',
+        '   - En tu razonamiento interno sé breve y directo: calcula una sola vez el reparto y llama enseguida a las herramientas sin dar vueltas en bucle.',
         '',
         '5. GOOGLE DRIVE, RECETAS Y NOTAS AUTO-ORGANIZADAS (Carpeta Jarvis/):',
         '   - Cuando uses leer_nota_drive, crear_nota_drive o editar_nota_drive, la app renderiza automáticamente un visor interactivo con el documento LITERAL debajo de tu mensaje. Por tanto, NO copies ni repitas toda la receta o nota en tu respuesta de texto: limítate a confirmar brevemente ("Aquí tienes la receta..." o "Guardada en Jarvis/Recetas...") y comenta solo lo específico que te pregunte.',
@@ -543,8 +544,8 @@ export default async function handler(req, res) {
         contents,
         config: { systemInstruction, tools: toolsActivas }
       }, {
-        think: usarPensamiento,
-        timeoutMs: usarPensamiento ? 240000 : 90000
+        think: false,
+        timeoutMs: 90000
       });
 
       let refreshedGoogleToken = null;
@@ -584,7 +585,7 @@ export default async function handler(req, res) {
 
           if ((call.name === 'borrar_tarea' || call.name === 'borrar_tareas_lote') && limpioModelo && Array.isArray(limpioModelo.tareas_borradas)) {
             const borradasOk = limpioModelo.tareas_borradas.filter(t => t.ok).length;
-            limpioModelo.tareas_borradas = undefined;
+            delete limpioModelo.tareas_borradas;
             limpioModelo.resumen_borrado = 'Se eliminaron ' + borradasOk + ' tareas obsoletas. Crea ahora las tareas nuevas con títulos limpios sin copiar los antiguos.';
           }
         }
@@ -612,7 +613,7 @@ export default async function handler(req, res) {
       async function procesarBucleHerramientas() {
         let iteraciones = 0;
 
-        while (response.functionCalls && response.functionCalls.length > 0 && iteraciones < 6 && (Date.now() - inicioReq) < 240000) {
+        while (response.functionCalls && response.functionCalls.length > 0 && iteraciones < 6 && (Date.now() - inicioReq) < 420000) {
           iteraciones++;
           contents.push(response.candidates[0].content);
 
@@ -682,7 +683,7 @@ export default async function handler(req, res) {
       const terminoPreguntando = /\?|quieres que|prefieres|especifica|dime qué|cómo quieres/i.test(response.text || '');
       const ejecutoEnGoogle = actionsExecuted.some(a => a.type === 'TASKS' || a.type === 'CALENDAR' || a.type === 'DRIVE');
 
-      if (!esSoloConsulta && (usarPensamiento || pidioOrganizar) && terminoPreguntando && !ejecutoEnGoogle && (Date.now() - inicioReq) < 210000) {
+      if (!esSoloConsulta && (usarPensamiento || pidioOrganizar) && terminoPreguntando && !ejecutoEnGoogle && (Date.now() - inicioReq) < 360000) {
         contents.push(response.candidates[0].content);
         contents.push({
           role: 'user',
@@ -701,7 +702,7 @@ export default async function handler(req, res) {
 
       const afirmoEjecutar = /\bhe\s+(?:actualizado|guardado|añadido|creado|editado|modificado|cambiado|borrado|eliminado|corregido|registrado|movido|reorganizado|agendado)\b|ya\s+(?:está|están|queda|quedan)\s+(?:actualizad|guardad|añadid|cread|editad|corregid|modificad)/i.test(response.text || '');
 
-      if (!esSoloConsulta && actionsExecuted.length === 0 && docsToPreview.length === 0 && afirmoEjecutar && (Date.now() - inicioReq) < 210000) {
+      if (!esSoloConsulta && actionsExecuted.length === 0 && docsToPreview.length === 0 && afirmoEjecutar && (Date.now() - inicioReq) < 360000) {
         contents.push(response.candidates[0].content);
         contents.push({
           role: 'user',
@@ -721,7 +722,7 @@ export default async function handler(req, res) {
       const huboBorradoTareas = actionsExecuted.some(a => a.type === 'TASKS' && a.label.startsWith('Borrada:'));
       const huboCreacionTareas = actionsExecuted.some(a => a.type === 'TASKS' && !a.label.startsWith('Borrada:'));
 
-      if (!esSoloConsulta && (usarPensamiento || pidioOrganizar) && huboBorradoTareas && !huboCreacionTareas && (Date.now() - inicioReq) < 210000) {
+      if (!esSoloConsulta && (usarPensamiento || pidioOrganizar) && huboBorradoTareas && !huboCreacionTareas && (Date.now() - inicioReq) < 360000) {
         contents.push(response.candidates[0].content);
         contents.push({
           role: 'user',
@@ -738,19 +739,22 @@ export default async function handler(req, res) {
         await procesarBucleHerramientas();
       }
 
-      const replyText = response.text || (actionsExecuted.length > 0 || docsToPreview.length > 0
-        ? 'He aplicado los cambios que verás abajo. Revisa si falta algún ajuste.'
-        : 'Hecho.');
+      const respuestaVacia = !response.text && actionsExecuted.length === 0 && docsToPreview.length === 0;
+      const replyText = respuestaVacia
+        ? 'El modelo devolvió una respuesta vacía sin ejecutar acciones. Intenta reenviar el mensaje.'
+        : (response.text || 'He aplicado los cambios que verás abajo. Revisa si falta algún ajuste.');
 
       const ahoraUser = new Date();
       const ahoraModel = new Date(ahoraUser.getTime() + 1000);
 
-      await supabase
-        .from('chat_messages')
-        .insert([
-          { user_id: userId, role: 'user', content: message, created_at: ahoraUser.toISOString() },
-          { user_id: userId, role: 'model', content: replyText, created_at: ahoraModel.toISOString() }
-        ]);
+      if (!respuestaVacia) {
+        await supabase
+          .from('chat_messages')
+          .insert([
+            { user_id: userId, role: 'user', content: message, created_at: ahoraUser.toISOString() },
+            { user_id: userId, role: 'model', content: replyText, created_at: ahoraModel.toISOString() }
+          ]);
+      }
 
       return res.status(200).json({
         reply: replyText,
