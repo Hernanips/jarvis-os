@@ -77,7 +77,7 @@ function conTimeout(promesa, ms) {
   ]);
 }
 
-async function llamarGeminiConReintento(params, cadenaModelos = MODELOS_RAPIDOS) {
+async function llamarGeminiConReintento(params, cadenaModelos = MODELOS_RAPIDOS, inicioReq = Date.now()) {
   let ultimoError = null;
 
   for (const modelo of cadenaModelos) {
@@ -85,8 +85,13 @@ async function llamarGeminiConReintento(params, cadenaModelos = MODELOS_RAPIDOS)
       continue;
     }
 
+    const restante = 53000 - (Date.now() - inicioReq);
+    if (restante < 4500) {
+      break;
+    }
+
     const t0 = Date.now();
-    const timeoutMs = 10000;
+    const timeoutMs = Math.min(10000, restante);
 
     try {
       const res = await conTimeout(
@@ -124,15 +129,18 @@ async function llamarGeminiConReintento(params, cadenaModelos = MODELOS_RAPIDOS)
   throw ultimoError || new Error('429 RESOURCE_EXHAUSTED: Todos los modelos configurados están pausados por cuota.');
 }
 
-async function llamarCerebro(params, { cadenaFallback = MODELOS_RAPIDOS, pensar = false, intentarLocal = true } = {}) {
+async function llamarCerebro(params, { cadenaFallback = MODELOS_RAPIDOS, pensar = false, intentarLocal = true, inicioReq = Date.now() } = {}) {
   let localError = null;
+  const restanteMs = Math.max(8000, 48000 - (Date.now() - inicioReq));
+
   if (intentarLocal) {
     try {
       const disponible = await verificarLocalDisponible();
       if (disponible) {
+        const usarThink = Boolean(pensar) && restanteMs > 24000;
         return await llamarOllamaLocal(params, {
-          think: pensar,
-          timeoutMs: pensar ? 36000 : 28000
+          think: usarThink,
+          timeoutMs: Math.min(usarThink ? 24000 : 18000, restanteMs)
         });
       }
       localError = obtenerUltimoErrorLocal() || 'LOCAL_NO_DISPONIBLE';
@@ -141,7 +149,7 @@ async function llamarCerebro(params, { cadenaFallback = MODELOS_RAPIDOS, pensar 
       console.warn('⚠️ Local LLM falló, usando Gemini de respaldo:', localError);
     }
   }
-  const resGem = await llamarGeminiConReintento(params, cadenaFallback);
+  const resGem = await llamarGeminiConReintento(params, cadenaFallback, inicioReq);
   resGem._localError = localError;
   return resGem;
 }
@@ -527,12 +535,16 @@ export default async function handler(req, res) {
       const inicioReq = Date.now();
       const cadenaChat = elegirCadenaModelos(message);
       const esPeticionCompleja = cadenaChat === MODELOS_POTENTES;
+      const esSoloConsulta = /^(?:dime|ens[eé]ñame|mu[eé]strame|lista|qu[eé]\s+tengo|cu[aá]les\s+son)/i.test(message.trim())
+        && !/\b(?:reorgan[ií]zame|rep[aá]rteme|distribuye|planif[ií]came|mueve|borra|crea|cambia|actualiza|analiza)\b/i.test(message);
+      const necesitaPensarEnDatos = esPeticionCompleja && !esSoloConsulta;
       const toolsActivas = filtrarHerramientas(message);
 
+      // Vuelta 1 siempre sin think para disparar herramientas de lectura en ~2s
       let response = await llamarCerebro({
         contents,
         config: { systemInstruction, tools: toolsActivas }
-      }, { cadenaFallback: cadenaChat, pensar: esPeticionCompleja });
+      }, { cadenaFallback: cadenaChat, pensar: false, inicioReq });
 
       let refreshedGoogleToken = null;
       const actionsExecuted = [];
@@ -650,7 +662,8 @@ export default async function handler(req, res) {
             config: { systemInstruction, tools: toolsActivas }
           }, {
             cadenaFallback: cadena,
-            pensar: esPeticionCompleja && iteraciones <= 1 && (Date.now() - inicioReq) < 18000
+            pensar: necesitaPensarEnDatos && iteraciones === 1 && (Date.now() - inicioReq) < 16000,
+            inicioReq
           });
         }
       }
@@ -661,7 +674,7 @@ export default async function handler(req, res) {
       const terminoPreguntando = /\?|quieres que|prefieres|especifica|dime qué|cómo quieres/i.test(response.text || '');
       const ejecutoEnGoogle = actionsExecuted.some(a => a.type === 'TASKS' || a.type === 'CALENDAR' || a.type === 'DRIVE');
 
-      if (pidioOrganizar && terminoPreguntando && !ejecutoEnGoogle && (Date.now() - inicioReq) < 38000) {
+      if (!esSoloConsulta && pidioOrganizar && terminoPreguntando && !ejecutoEnGoogle && (Date.now() - inicioReq) < 38000) {
         contents.push(response.candidates[0].content);
         contents.push({
           role: 'user',
@@ -673,7 +686,7 @@ export default async function handler(req, res) {
         response = await llamarCerebro({
           contents,
           config: { systemInstruction, tools: toolsActivas }
-        }, { cadenaFallback: MODELOS_POTENTES, pensar: false });
+        }, { cadenaFallback: MODELOS_POTENTES, pensar: false, inicioReq });
 
         await procesarBucleHerramientas(MODELOS_POTENTES);
       }
@@ -692,7 +705,7 @@ export default async function handler(req, res) {
         response = await llamarCerebro({
           contents,
           config: { systemInstruction, tools: toolsActivas }
-        }, { cadenaFallback: MODELOS_POTENTES, pensar: false });
+        }, { cadenaFallback: MODELOS_POTENTES, pensar: false, inicioReq });
 
         await procesarBucleHerramientas(MODELOS_POTENTES);
       }

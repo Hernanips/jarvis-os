@@ -158,6 +158,126 @@ function adjuntarBotonVozMensaje(msgEl, textoCrudo) {
   return btn;
 }
 
+let toastTimer = null;
+
+function mostrarToastCopiado(texto = 'COPIADO') {
+  let toast = document.getElementById('jarvis-toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'jarvis-toast';
+    toast.className = 'jarvis-toast';
+    document.body.appendChild(toast);
+  }
+  toast.textContent = texto;
+  toast.classList.add('visible');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toast.classList.remove('visible');
+  }, 1400);
+}
+
+async function copiarTextoPortapapeles(texto) {
+  const limpio = String(texto || '').trim();
+  if (!limpio) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(limpio);
+      return true;
+    }
+  } catch (e) {}
+
+  try {
+    const aux = document.createElement('textarea');
+    aux.value = limpio;
+    aux.setAttribute('readonly', '');
+    aux.style.position = 'fixed';
+    aux.style.opacity = '0';
+    document.body.appendChild(aux);
+    aux.select();
+    const ok = document.execCommand('copy');
+    aux.remove();
+    return ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+function habilitarCopiaAlMantener(msgEl) {
+  if (!msgEl || msgEl.dataset.copyBound === '1') return;
+  msgEl.dataset.copyBound = '1';
+
+  let timer = null;
+  let startX = 0;
+  let startY = 0;
+  let copiadoReciente = false;
+
+  const cancelar = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  msgEl.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (msgEl.classList.contains('editing')) return;
+    if (e.target.closest('button, a, textarea, input')) return;
+
+    startX = e.clientX;
+    startY = e.clientY;
+    cancelar();
+
+    timer = setTimeout(async () => {
+      timer = null;
+      const texto = msgEl.dataset.rawText || msgEl.innerText || '';
+      const ok = await copiarTextoPortapapeles(texto);
+      if (!ok) return;
+
+      copiadoReciente = true;
+      setTimeout(() => { copiadoReciente = false; }, 700);
+
+      vibrar(20);
+      try { window.getSelection()?.removeAllRanges(); } catch (err) {}
+
+      msgEl.classList.remove('copied-flash');
+      void msgEl.offsetWidth;
+      msgEl.classList.add('copied-flash');
+      setTimeout(() => msgEl.classList.remove('copied-flash'), 450);
+
+      mostrarToastCopiado('COPIADO');
+    }, 520);
+  });
+
+  msgEl.addEventListener('pointermove', (e) => {
+    if (!timer) return;
+    if (Math.hypot(e.clientX - startX, e.clientY - startY) > 8) {
+      cancelar();
+    }
+  });
+
+  msgEl.addEventListener('pointerup', cancelar);
+  msgEl.addEventListener('pointercancel', cancelar);
+  msgEl.addEventListener('pointerleave', cancelar);
+
+  msgEl.addEventListener('contextmenu', (e) => {
+    if (copiadoReciente) e.preventDefault();
+  });
+}
+
+function adjuntarIndicadorProveedor(msgEl, provider) {
+  if (!msgEl || !provider) return;
+  const esLocal = provider === 'local';
+
+  const tag = document.createElement('div');
+  tag.className = 'msg-provider-tag ' + (esLocal ? 'is-local' : 'is-cloud');
+  tag.title = esLocal ? 'Respondido por tu PC en local' : 'Respondido por Gemini (respaldo en la nube)';
+  tag.innerHTML =
+    '<span class="msg-provider-dot"></span>' +
+    '<span>' + (esLocal ? 'LOCAL' : 'CLOUD') + '</span>';
+
+  msgEl.appendChild(tag);
+}
+
 function pintarContenidoUsuario(msgEl, textoCrudo) {
   msgEl.classList.remove('editing');
   msgEl.innerHTML = '';
@@ -302,6 +422,7 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
       userMsgEl.dataset.rawText = text;
       userMsgEl.dataset.turnIndex = String(turnIndexActual);
       pintarContenidoUsuario(userMsgEl, text);
+      habilitarCopiaAlMantener(userMsgEl);
     }
 
     const loadingDiv = document.createElement('div');
@@ -360,7 +481,12 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
 
     vibrar(10);
     const msgEl = agregarMensajeChat(formatearTexto(reply) + recibosHtml);
+    if (msgEl) {
+      msgEl.dataset.rawText = reply;
+      habilitarCopiaAlMantener(msgEl);
+    }
     adjuntarDocCards(msgEl, data.docs);
+    adjuntarIndicadorProveedor(msgEl, data.provider);
     const btnVoz = adjuntarBotonVozMensaje(msgEl, reply);
     leerSiActivo(reply, btnVoz);
 
