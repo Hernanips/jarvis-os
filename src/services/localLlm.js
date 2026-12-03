@@ -150,9 +150,9 @@ export async function clasificarPeticionConContexto(mensaje, historial = [], { t
           format: 'json',
           keep_alive: '30m',
           options: {
-            num_ctx: 16384,
-            temperature: 0,
-            num_predict: 96
+            num_ctx: 32768,
+            temperature: think ? 0.35 : 0.2,
+            num_predict: think ? 8192 : 2048
           }
         })
       },
