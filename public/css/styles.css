@@ -1638,3 +1638,24 @@ header {
     opacity: 1;
     transform: translate(-50%, 0);
 }
+
+.msg-tts-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 8px;
+}
+
+.msg-provider-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 0;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.9px;
+    color: var(--text-muted);
+    opacity: 0.55;
+    user-select: none;
+}

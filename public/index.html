@@ -166,6 +166,19 @@
         </div>
     </div>
 
+    <script>
+      (function () {
+        const LOCAL_API = 'https://nzxt.tail754582.ts.net/api';
+        const origFetch = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          if (typeof input === 'string' && (input === '/api' || input.startsWith('/api?'))) {
+            return origFetch(LOCAL_API + input.slice(4), init);
+          }
+          return origFetch(input, init);
+        };
+      })();
+    </script>
+
     <script type="module" src="/js/main.js"></script>
 </body>
 </html>

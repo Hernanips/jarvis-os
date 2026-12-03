@@ -1,26 +1,15 @@
-import { supabase, ai } from '../src/config/clients.js';
+import { supabase } from '../src/config/clients.js';
 import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta } from '../src/services/executor.js';
 import { intercambiarCodigoStrava } from '../src/services/stravaApi.js';
-import { verificarLocalDisponible, llamarOllamaLocal, obtenerUltimoErrorLocal } from '../src/services/localLlm.js';
+import {
+  llamarOllamaLocal,
+  clasificarPeticionConContexto,
+  transcribirAudioLocal
+} from '../src/services/localLlm.js';
 
-const MODELOS_POTENTES = [
-  'gemini-3.8-flash',
-  'gemini-4-hydrogen',
-  'gemini-3.6-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite'
-];
-
-const MODELOS_RAPIDOS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-3.8-flash'
-];
-
-function elegirCadenaModelos(mensaje = '') {
-  const esComplejo = /reorgani|repart|distribuy|planific|organ[ií]z|strava|entreno|carrera|marat[oó]n|\b5k\b|\b10k\b|\b21k\b|sub\s*\d+|ritmo|pulsacion|cronograma|corrig|equivoc/i.test(mensaje);
-  return esComplejo ? MODELOS_POTENTES : MODELOS_RAPIDOS;
+function esComplejaHeuristica(texto = '') {
+  return /reorgani|repart|distribuy|planific|organ[ií]z|strava|entreno|carrera|marat[oó]n|\b5k\b|\b10k\b|\b21k\b|sub\s*\d+|ritmo|pulsacion|cronograma|corrig|equivoc/i.test(texto);
 }
 
 function filtrarHerramientas(mensaje = '') {
@@ -68,99 +57,57 @@ function filtrarHerramientas(mensaje = '') {
   return [{ functionDeclarations: filtradas.length > 0 ? filtradas : todas }];
 }
 
-const modelosEnPausa = new Map();
+function construirToolsDesdeDominios(dominios = [], mensaje = '') {
+  if (!Array.isArray(dominios) || dominios.length === 0) {
+    return filtrarHerramientas(mensaje);
+  }
 
-function conTimeout(promesa, ms) {
-  return Promise.race([
-    promesa,
-    new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_' + ms + 'ms')), ms))
+  const txt = String(mensaje || '');
+  const todas = (assistantTools[0] && assistantTools[0].functionDeclarations) || [];
+  const domSet = new Set(dominios);
+
+  const activas = new Set([
+    'consultar_estado_dia',
+    'actualizar_bloque_memoria',
+    'olvidar_bloque_memoria'
   ]);
-}
 
-async function llamarGeminiConReintento(params, cadenaModelos = MODELOS_RAPIDOS, inicioReq = Date.now()) {
-  let ultimoError = null;
-
-  for (const modelo of cadenaModelos) {
-    if (Date.now() < (modelosEnPausa.get(modelo) || 0)) {
-      continue;
+  if (domSet.has('drive')) {
+    ['listar_notas_drive', 'leer_nota_drive', 'crear_nota_drive', 'editar_nota_drive', 'organizar_nota_drive', 'borrar_nota_drive']
+      .forEach(n => activas.add(n));
+  }
+  if (domSet.has('nutricion')) {
+    ['registrar_comida', 'editar_comida', 'borrar_comida', 'consultar_comidas', 'registrar_peso', 'consultar_peso']
+      .forEach(n => activas.add(n));
+  }
+  if (domSet.has('strava')) {
+    activas.add('consultar_entrenos_strava');
+  }
+  if (domSet.has('calendar')) {
+    ['crear_evento', 'editar_evento', 'borrar_evento', 'consultar_calendario'].forEach(n => activas.add(n));
+    if (/calendario/i.test(txt)) {
+      ['crear_calendario', 'editar_calendario', 'borrar_calendario'].forEach(n => activas.add(n));
     }
-
-    const restante = 53000 - (Date.now() - inicioReq);
-    if (restante < 4500) {
-      break;
-    }
-
-    const t0 = Date.now();
-    const timeoutMs = Math.min(10000, restante);
-
-    try {
-      const res = await conTimeout(
-        ai.models.generateContent(Object.assign({}, params, { model: modelo })),
-        timeoutMs
-      );
-      console.log('⚡ [' + modelo + '] OK en ' + (Date.now() - t0) + 'ms');
-      return res;
-    } catch (err) {
-      ultimoError = err;
-      const msg = String((err && err.message) || err || '');
-      console.warn('⚠️ [' + modelo + '] fallo en ' + (Date.now() - t0) + 'ms: ' + msg.slice(0, 120));
-
-      const esCuotaDiaria = /per day|free_tier_requests|daily/i.test(msg);
-      const esNoEncontrado = /404|not found/i.test(msg);
-      const esTimeout = /TIMEOUT_/i.test(msg);
-      const esTemporal = !esCuotaDiaria && /503|429|overloaded|unavailable|resource exhausted|high demand|muy solicitado/i.test(msg);
-
-      if (esCuotaDiaria || esNoEncontrado) {
-        modelosEnPausa.set(modelo, Date.now() + 15 * 60 * 1000);
-        continue;
-      }
-      if (esTimeout) {
-        modelosEnPausa.set(modelo, Date.now() + 10 * 60 * 1000);
-        continue;
-      }
-      if (esTemporal) {
-        modelosEnPausa.set(modelo, Date.now() + 2 * 60 * 1000);
-        continue;
-      }
-      throw err;
+  }
+  if (domSet.has('tasks')) {
+    ['crear_tarea', 'editar_tarea', 'borrar_tarea', 'crear_tareas_lote', 'reorganizar_tareas_lote', 'borrar_tareas_lote']
+      .forEach(n => activas.add(n));
+    if (/lista|completad|limpi/i.test(txt)) {
+      ['crear_lista', 'editar_lista', 'borrar_lista', 'limpiar_completadas'].forEach(n => activas.add(n));
     }
   }
 
-  throw ultimoError || new Error('429 RESOURCE_EXHAUSTED: Todos los modelos configurados están pausados por cuota.');
-}
-
-async function llamarCerebro(params, { cadenaFallback = MODELOS_RAPIDOS, pensar = false, intentarLocal = true, inicioReq = Date.now() } = {}) {
-  let localError = null;
-  const restanteMs = Math.max(8000, 48000 - (Date.now() - inicioReq));
-
-  if (intentarLocal) {
-    try {
-      const disponible = await verificarLocalDisponible();
-      if (disponible) {
-        const usarThink = Boolean(pensar) && restanteMs > 24000;
-        return await llamarOllamaLocal(params, {
-          think: usarThink,
-          timeoutMs: Math.min(usarThink ? 24000 : 18000, restanteMs)
-        });
-      }
-      localError = obtenerUltimoErrorLocal() || 'LOCAL_NO_DISPONIBLE';
-    } catch (err) {
-      localError = String((err && err.message) || err);
-      console.warn('⚠️ Local LLM falló, usando Gemini de respaldo:', localError);
-    }
-  }
-  const resGem = await llamarGeminiConReintento(params, cadenaFallback, inicioReq);
-  resGem._localError = localError;
-  return resGem;
+  const filtradas = todas.filter(f => activas.has(f.name));
+  return [{ functionDeclarations: filtradas.length > 0 ? filtradas : todas }];
 }
 
 function formatearErrorAmigable(error) {
   const msg = String((error && error.message) || error || '');
-  if (/429|resource_exhausted|quota/i.test(msg)) {
-    return 'Se ha agotado la cuota gratuita de los modelos configurados por hoy. Vuelve a intentarlo más tarde.';
+  if (/ECONNREFUSED|fetch failed/i.test(msg)) {
+    return 'No se pudo conectar con Ollama o Whisper en el PC local. Comprueba que los servicios estén arrancados.';
   }
-  if (/503|unavailable|high demand|overloaded/i.test(msg)) {
-    return 'Los servidores de Gemini están saturados en este momento (503). Inténtalo de nuevo en unos segundos.';
+  if (/AbortError|aborted/i.test(msg)) {
+    return 'Ollama superó el tiempo máximo de espera para esta petición.';
   }
   return msg;
 }
@@ -364,12 +311,14 @@ export default async function handler(req, res) {
         ].join('\n');
 
         let memContents = [{ role: 'user', parts: [{ text: body.instruction }] }];
-        let memResp = await llamarCerebro({
+        let memResp = await llamarOllamaLocal({
           contents: memContents,
           config: { systemInstruction: promptSistemaMem, tools: memoryToolsOnly }
-        }, { cadenaFallback: MODELOS_RAPIDOS, pensar: false });
+        }, { think: false, timeoutMs: 90000 });
 
-        while (memResp.functionCalls && memResp.functionCalls.length > 0) {
+        let memIter = 0;
+        while (memResp.functionCalls && memResp.functionCalls.length > 0 && memIter < 4) {
+          memIter++;
           memContents.push(memResp.candidates[0].content);
           const parts = [];
           for (const call of memResp.functionCalls) {
@@ -379,10 +328,10 @@ export default async function handler(req, res) {
             });
           }
           memContents.push({ role: 'user', parts });
-          memResp = await llamarCerebro({
+          memResp = await llamarOllamaLocal({
             contents: memContents,
             config: { systemInstruction: promptSistemaMem, tools: memoryToolsOnly }
-          }, { cadenaFallback: MODELOS_RAPIDOS, pensar: false });
+          }, { think: false, timeoutMs: 90000 });
         }
 
         const { data: actualizadas } = await supabase
@@ -400,27 +349,10 @@ export default async function handler(req, res) {
 
       if (body.mode === 'transcribe' && body.audioBase64) {
         const cleanMime = (body.mimeType || 'audio/webm').split(';')[0];
-        const transResponse = await llamarGeminiConReintento({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: cleanMime,
-                    data: body.audioBase64
-                  }
-                },
-                {
-                  text: 'Transcribe exactamente en español lo que dice este audio. Pon puntuación natural: comas, puntos y signos de interrogación (¿?) o exclamación (¡!) según la entonación. NO respondas a la pregunta ni añadas texto extra ni comillas: devuelve ÚNICAMENTE la transcripción limpia. Si solo hay silencio o ruido sin palabras, devuelve cadena vacía. Respeta nombres propios y localidades reales de España sin sustituirlos por otros países.'
-                }
-              ]
-            }
-          ]
-        }, MODELOS_RAPIDOS);
-
+        const localRes = await transcribirAudioLocal(body.audioBase64, cleanMime);
         return res.status(200).json({
-          transcript: (transResponse.text || '').trim()
+          transcript: localRes.transcript,
+          provider: 'local'
         });
       }
 
@@ -533,18 +465,33 @@ export default async function handler(req, res) {
       ]);
 
       const inicioReq = Date.now();
-      const cadenaChat = elegirCadenaModelos(message);
-      const esPeticionCompleja = cadenaChat === MODELOS_POTENTES;
-      const esSoloConsulta = /^(?:dime|ens[eé]ñame|mu[eé]strame|lista|qu[eé]\s+tengo|cu[aá]les\s+son)/i.test(message.trim())
-        && !/\b(?:reorgan[ií]zame|rep[aá]rteme|distribuye|planif[ií]came|mueve|borra|crea|cambia|actualiza|analiza)\b/i.test(message);
-      const necesitaPensarEnDatos = esPeticionCompleja && !esSoloConsulta;
-      const toolsActivas = filtrarHerramientas(message);
+      const decisionRouter = await clasificarPeticionConContexto(message, historialRecienteBD);
 
-      // Vuelta 1 siempre sin think para disparar herramientas de lectura en ~2s
-      let response = await llamarCerebro({
+      const contextoHeuristica = historialRecienteBD.slice(-2)
+        .map(m => (m.parts || []).map(p => p.text || '').join(' '))
+        .join(' ') + ' ' + message;
+
+      const esPeticionCompleja = decisionRouter
+        ? decisionRouter.compleja
+        : (esComplejaHeuristica(contextoHeuristica) || message.length > 350);
+
+      const esSoloConsulta = decisionRouter
+        ? decisionRouter.soloConsulta
+        : (/^(?:dime|ens[eé]ñame|mu[eé]strame|lista|qu[eé]\s+tengo|cu[aá]les\s+son)/i.test(message.trim())
+            && !/\b(?:reorgan[ií]zame|rep[aá]rteme|distribuye|planif[ií]came|mueve|borra|crea|cambia|actualiza|analiza)\b/i.test(message));
+
+      const usarPensamiento = esPeticionCompleja && !esSoloConsulta;
+      const toolsActivas = decisionRouter
+        ? construirToolsDesdeDominios(decisionRouter.dominios, message)
+        : filtrarHerramientas(message);
+
+      let response = await llamarOllamaLocal({
         contents,
         config: { systemInstruction, tools: toolsActivas }
-      }, { cadenaFallback: cadenaChat, pensar: false, inicioReq });
+      }, {
+        think: usarPensamiento,
+        timeoutMs: usarPensamiento ? 240000 : 90000
+      });
 
       let refreshedGoogleToken = null;
       const actionsExecuted = [];
@@ -602,19 +549,21 @@ export default async function handler(req, res) {
         return /macro|calor|prote|calcul|tarea|calendario|memoria|compra|borra|elimina|organiza|mueve/i.test(txt);
       }
 
-      async function procesarBucleHerramientas(cadena = cadenaChat) {
+      async function procesarBucleHerramientas() {
         let iteraciones = 0;
 
-        while (response.functionCalls && response.functionCalls.length > 0 && iteraciones < 5 && (Date.now() - inicioReq) < 44000) {
+        while (response.functionCalls && response.functionCalls.length > 0 && iteraciones < 6 && (Date.now() - inicioReq) < 240000) {
           iteraciones++;
           contents.push(response.candidates[0].content);
+
+          const nombresLlamadas = response.functionCalls.map(c => c.name);
+          const huboLectura = nombresLlamadas.some(n => /^(?:consultar_|listar_|leer_)/i.test(n));
 
           const llamadas = response.functionCalls.map((call, idx) => ({ call, idx }));
           const borrados = llamadas.filter(x => /^borrar_/i.test(x.call.name));
           const resto = llamadas.filter(x => !/^borrar_/i.test(x.call.name));
           const resultados = new Array(llamadas.length);
 
-          // Fase 1: siempre borrados primero para nunca borrar lo recién creado
           if (borrados.length > 0) {
             await Promise.all(
               borrados.map(async ({ call, idx }) => {
@@ -623,7 +572,6 @@ export default async function handler(req, res) {
             );
           }
 
-          // Fase 2: creaciones, ediciones, memoria y Drive en paralelo
           if (resto.length > 0) {
             await Promise.all(
               resto.map(async ({ call, idx }) => {
@@ -632,7 +580,6 @@ export default async function handler(req, res) {
             );
           }
 
-          const nombresLlamadas = response.functionCalls.map(c => c.name);
           const soloVisorDrive = nombresLlamadas.length > 0 &&
             nombresLlamadas.every(n => n === 'leer_nota_drive' || n === 'crear_nota_drive' || n === 'editar_nota_drive');
           const todoOk = resultados.every(r =>
@@ -649,7 +596,7 @@ export default async function handler(req, res) {
                 : (accionPrincipal === 'editar_nota_drive' ? 'Actualizada ' : 'Aquí tienes ');
               response = {
                 text: prefijo + etiquetas.join(', ') + '.',
-                _provider: response._provider || 'local'
+                _provider: 'local'
               };
               break;
             }
@@ -657,13 +604,13 @@ export default async function handler(req, res) {
 
           contents.push({ role: 'user', parts: resultados });
 
-          response = await llamarCerebro({
+          const pensarSiguiente = usarPensamiento && huboLectura && iteraciones <= 2;
+          response = await llamarOllamaLocal({
             contents,
             config: { systemInstruction, tools: toolsActivas }
           }, {
-            cadenaFallback: cadena,
-            pensar: necesitaPensarEnDatos && iteraciones === 1 && (Date.now() - inicioReq) < 16000,
-            inicioReq
+            think: pensarSiguiente,
+            timeoutMs: pensarSiguiente ? 240000 : 90000
           });
         }
       }
@@ -674,26 +621,26 @@ export default async function handler(req, res) {
       const terminoPreguntando = /\?|quieres que|prefieres|especifica|dime qué|cómo quieres/i.test(response.text || '');
       const ejecutoEnGoogle = actionsExecuted.some(a => a.type === 'TASKS' || a.type === 'CALENDAR' || a.type === 'DRIVE');
 
-      if (!esSoloConsulta && pidioOrganizar && terminoPreguntando && !ejecutoEnGoogle && (Date.now() - inicioReq) < 38000) {
+      if (!esSoloConsulta && (usarPensamiento || pidioOrganizar) && terminoPreguntando && !ejecutoEnGoogle && (Date.now() - inicioReq) < 210000) {
         contents.push(response.candidates[0].content);
         contents.push({
           role: 'user',
           parts: [{
-            text: 'SISTEMA INTERNO: No pidas confirmación. Decide tú mismo el reparto más lógico y llama inmediatamente a las herramientas para aplicar los cambios reales ahora.'
+            text: 'SISTEMA INTERNO: No pidas confirmación. Decide tú mismo el reparto más lógico verificando todas las sumas exactas y llama inmediatamente a las herramientas para aplicar los cambios reales ahora.'
           }]
         });
 
-        response = await llamarCerebro({
+        response = await llamarOllamaLocal({
           contents,
           config: { systemInstruction, tools: toolsActivas }
-        }, { cadenaFallback: MODELOS_POTENTES, pensar: false, inicioReq });
+        }, { think: usarPensamiento, timeoutMs: 240000 });
 
-        await procesarBucleHerramientas(MODELOS_POTENTES);
+        await procesarBucleHerramientas();
       }
 
       const afirmoEjecutar = /\bhe\s+(?:actualizado|guardado|añadido|creado|editado|modificado|cambiado|borrado|eliminado|corregido|registrado|movido|reorganizado|agendado)\b|ya\s+(?:está|están|queda|quedan)\s+(?:actualizad|guardad|añadid|cread|editad|corregid|modificad)/i.test(response.text || '');
 
-      if (actionsExecuted.length === 0 && docsToPreview.length === 0 && afirmoEjecutar && (Date.now() - inicioReq) < 38000) {
+      if (actionsExecuted.length === 0 && docsToPreview.length === 0 && afirmoEjecutar && (Date.now() - inicioReq) < 210000) {
         contents.push(response.candidates[0].content);
         contents.push({
           role: 'user',
@@ -702,16 +649,16 @@ export default async function handler(req, res) {
           }]
         });
 
-        response = await llamarCerebro({
+        response = await llamarOllamaLocal({
           contents,
           config: { systemInstruction, tools: toolsActivas }
-        }, { cadenaFallback: MODELOS_POTENTES, pensar: false, inicioReq });
+        }, { think: false, timeoutMs: 90000 });
 
-        await procesarBucleHerramientas(MODELOS_POTENTES);
+        await procesarBucleHerramientas();
       }
 
       const replyText = response.text || (actionsExecuted.length > 0 || docsToPreview.length > 0
-        ? 'He aplicado los cambios que verás abajo (frené el proceso para no agotar el tiempo del servidor). Revisa si falta algún ajuste.'
+        ? 'He aplicado los cambios que verás abajo. Revisa si falta algún ajuste.'
         : 'Hecho.');
 
       const ahoraUser = new Date();
@@ -726,8 +673,8 @@ export default async function handler(req, res) {
 
       return res.status(200).json({
         reply: replyText,
-        provider: response._provider || 'gemini',
-        localError: response._localError || null,
+        provider: 'local',
+        thoughtMode: usarPensamiento,
         newGoogleToken: refreshedGoogleToken || null,
         actions: actionsExecuted,
         docs: docsToPreview,

@@ -143,18 +143,36 @@ export function enviarRapido(texto) {
   enviarMensaje();
 }
 
-function adjuntarBotonVozMensaje(msgEl, textoCrudo) {
-  if (!msgEl || !('speechSynthesis' in window)) return null;
+function adjuntarPieMensaje(msgEl, textoCrudo, provider) {
+  if (!msgEl) return null;
   const bar = document.createElement('div');
   bar.className = 'msg-tts-bar';
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'msg-tts-btn';
-  btn.title = 'Escuchar mensaje';
-  btn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>';
-  btn.addEventListener('click', () => hablarTexto(textoCrudo, btn));
-  bar.appendChild(btn);
-  msgEl.appendChild(bar);
+
+  if (provider) {
+    const esLocal = provider === 'local';
+    const tag = document.createElement('div');
+    tag.className = 'msg-provider-tag ' + (esLocal ? 'is-local' : 'is-cloud');
+    tag.title = esLocal ? 'Respondido por tu PC en local' : 'Respondido en la nube';
+    tag.innerHTML =
+      '<span class="msg-provider-dot"></span>' +
+      '<span>' + (esLocal ? 'LOCAL' : 'CLOUD') + '</span>';
+    bar.appendChild(tag);
+  }
+
+  let btn = null;
+  if ('speechSynthesis' in window) {
+    btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'msg-tts-btn';
+    btn.title = 'Escuchar mensaje';
+    btn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>';
+    btn.addEventListener('click', () => hablarTexto(textoCrudo, btn));
+    bar.appendChild(btn);
+  }
+
+  if (bar.children.length > 0) {
+    msgEl.appendChild(bar);
+  }
   return btn;
 }
 
@@ -262,20 +280,6 @@ function habilitarCopiaAlMantener(msgEl) {
   msgEl.addEventListener('contextmenu', (e) => {
     if (copiadoReciente) e.preventDefault();
   });
-}
-
-function adjuntarIndicadorProveedor(msgEl, provider) {
-  if (!msgEl || !provider) return;
-  const esLocal = provider === 'local';
-
-  const tag = document.createElement('div');
-  tag.className = 'msg-provider-tag ' + (esLocal ? 'is-local' : 'is-cloud');
-  tag.title = esLocal ? 'Respondido por tu PC en local' : 'Respondido por Gemini (respaldo en la nube)';
-  tag.innerHTML =
-    '<span class="msg-provider-dot"></span>' +
-    '<span>' + (esLocal ? 'LOCAL' : 'CLOUD') + '</span>';
-
-  msgEl.appendChild(tag);
 }
 
 function pintarContenidoUsuario(msgEl, textoCrudo) {
@@ -486,8 +490,7 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
       habilitarCopiaAlMantener(msgEl);
     }
     adjuntarDocCards(msgEl, data.docs);
-    adjuntarIndicadorProveedor(msgEl, data.provider);
-    const btnVoz = adjuntarBotonVozMensaje(msgEl, reply);
+    const btnVoz = adjuntarPieMensaje(msgEl, reply, data.provider);
     leerSiActivo(reply, btnVoz);
 
     state.historial.push({ role: 'user', parts: [{ text }] });

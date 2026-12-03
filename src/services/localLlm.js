@@ -1,10 +1,3 @@
-let localPausadoHasta = 0;
-let ultimoErrorLocal = null;
-
-export function obtenerUltimoErrorLocal() {
-  return ultimoErrorLocal;
-}
-
 function normalizarSchema(schema) {
   if (!schema || typeof schema !== 'object') return schema;
   const out = {};
@@ -108,48 +101,91 @@ async function fetchConTimeout(url, options, ms) {
   }
 }
 
-export async function verificarLocalDisponible() {
-  const baseUrl = (process.env.LOCAL_LLM_URL || '').trim().replace(/\/+$/, '');
+function obtenerHeadersLocal() {
+  const headers = { 'Content-Type': 'application/json' };
   const apiKey = (process.env.LOCAL_LLM_KEY || '').trim();
+  if (apiKey) headers['x-jarvis-key'] = apiKey;
+  return headers;
+}
 
-  if (!baseUrl || !apiKey) {
-    ultimoErrorLocal = 'FALTAN_VARS_VERCEL';
-    return false;
-  }
-  if (Date.now() < localPausadoHasta) {
-    ultimoErrorLocal = 'LOCAL_EN_PAUSA_60S';
-    return false;
-  }
+export async function clasificarPeticionConContexto(mensaje, historial = [], { timeoutMs = 15000 } = {}) {
+  const baseUrl = (process.env.LOCAL_LLM_URL || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
+  const model = (process.env.LOCAL_LLM_MODEL || 'qwen3.5:9b').trim();
+
+  const ultimos = (historial || []).slice(-2).map(m => {
+    const rol = m.role === 'model' ? 'Jarvis' : 'Usuario';
+    const txt = (m.parts || []).map(p => p.text || '').join(' ').replace(/\s+/g, ' ').trim();
+    return rol + ': ' + txt.slice(0, 350);
+  }).join('\n');
+
+  const promptRouter = [
+    'Eres un clasificador ultrarrápido de peticiones para un asistente personal. Devuelve SOLO JSON válido sin explicaciones.',
+    'Campos obligatorios:',
+    '- "compleja": boolean. true si el usuario (teniendo en cuenta el historial reciente) pide reorganizar/planificar varios días o tareas en lote, da un volcado largo con múltiples asignaturas/entregas para cuadrar agenda, o pide un análisis profundo de entrenos/Strava. false para consultas rápidas, listar tareas, recetas/Drive, añadir/mover/borrar 1-2 elementos, comidas, peso, memoria o charla normal.',
+    '- "soloConsulta": boolean. true si solo pide ver, listar o preguntar sin ordenar cambios reales en Tasks/Calendar/Drive.',
+    '- "dominios": array con solo los dominios necesarios de esta lista exacta: ["tasks", "calendar", "drive", "nutricion", "strava"].',
+    '',
+    'Responde exclusivamente con: {"compleja": false, "soloConsulta": false, "dominios": ["tasks"]}'
+  ].join('\n');
+
+  const userPrompt = (ultimos ? 'CONTEXTO RECIENTE:\n' + ultimos + '\n\n' : '') +
+    'MENSAJE ACTUAL:\n' + String(mensaje || '').slice(0, 2500);
 
   try {
+    const t0 = Date.now();
     const res = await fetchConTimeout(
-      baseUrl + '/api/tags',
-      { method: 'GET', headers: { 'x-jarvis-key': apiKey } },
-      2500
+      baseUrl + '/api/chat',
+      {
+        method: 'POST',
+        headers: obtenerHeadersLocal(),
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: promptRouter },
+            { role: 'user', content: userPrompt }
+          ],
+          stream: false,
+          think: false,
+          format: 'json',
+          keep_alive: '30m',
+          options: {
+            num_ctx: 16384,
+            temperature: 0,
+            num_predict: 96
+          }
+        })
+      },
+      timeoutMs
     );
-    if (!res.ok) {
-      ultimoErrorLocal = 'PING_HTTP_' + res.status;
-      localPausadoHasta = Date.now() + 60 * 1000;
-      return false;
-    }
-    ultimoErrorLocal = null;
-    return true;
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    const raw = String((data.message && data.message.content) || '')
+      .replace(/```json|```/gi, '')
+      .trim();
+    const parsed = JSON.parse(raw);
+
+    const validos = new Set(['tasks', 'calendar', 'drive', 'nutricion', 'strava']);
+    const dominios = Array.isArray(parsed.dominios)
+      ? parsed.dominios.map(d => String(d).toLowerCase()).filter(d => validos.has(d))
+      : [];
+
+    console.log('🧭 [ROUTER] ' + (Date.now() - t0) + 'ms -> compleja=' + Boolean(parsed.compleja) + ' consulta=' + Boolean(parsed.soloConsulta) + ' dominios=' + JSON.stringify(dominios));
+
+    return {
+      compleja: Boolean(parsed.compleja),
+      soloConsulta: Boolean(parsed.soloConsulta),
+      dominios
+    };
   } catch (e) {
-    ultimoErrorLocal = 'PING_ERR_' + ((e && e.message) || e);
-    localPausadoHasta = Date.now() + 60 * 1000;
-    return false;
+    console.warn('⚠️ Router local falló, usando heurística:', (e && e.message) || e);
+    return null;
   }
 }
 
-export async function llamarOllamaLocal(params, { think = false, timeoutMs = 28000 } = {}) {
-  const baseUrl = (process.env.LOCAL_LLM_URL || '').trim().replace(/\/+$/, '');
-  const apiKey = (process.env.LOCAL_LLM_KEY || '').trim();
+export async function llamarOllamaLocal(params, { think = false, timeoutMs = 240000 } = {}) {
+  const baseUrl = (process.env.LOCAL_LLM_URL || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
   const model = (process.env.LOCAL_LLM_MODEL || 'qwen3.5:9b').trim();
-
-  if (!baseUrl || !apiKey) {
-    ultimoErrorLocal = 'LOCAL_LLM_NOT_CONFIGURED';
-    throw new Error('LOCAL_LLM_NOT_CONFIGURED');
-  }
 
   const config = params.config || {};
   const messages = convertirContentsAOllama(params.contents, config.systemInstruction);
@@ -163,8 +199,8 @@ export async function llamarOllamaLocal(params, { think = false, timeoutMs = 280
     keep_alive: '30m',
     options: {
       num_ctx: 16384,
-      temperature: think ? 0.35 : 0.25,
-      num_predict: 2048
+      temperature: think ? 0.35 : 0.2,
+      num_predict: think ? 8192 : 2048
     }
   };
 
@@ -177,10 +213,7 @@ export async function llamarOllamaLocal(params, { think = false, timeoutMs = 280
     baseUrl + '/api/chat',
     {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-jarvis-key': apiKey
-      },
+      headers: obtenerHeadersLocal(),
       body: JSON.stringify(payload)
     },
     timeoutMs
@@ -188,11 +221,7 @@ export async function llamarOllamaLocal(params, { think = false, timeoutMs = 280
 
   if (!res.ok) {
     const errTxt = await res.text().catch(() => '');
-    if (res.status >= 500 || res.status === 403) {
-      localPausadoHasta = Date.now() + 60 * 1000;
-    }
-    ultimoErrorLocal = 'LOCAL_LLM_HTTP_' + res.status;
-    throw new Error('LOCAL_LLM_HTTP_' + res.status + ': ' + errTxt.slice(0, 140));
+    throw new Error('OLLAMA_HTTP_' + res.status + ': ' + errTxt.slice(0, 180));
   }
 
   const data = await res.json();
@@ -219,7 +248,6 @@ export async function llamarOllamaLocal(params, { think = false, timeoutMs = 280
   }
   if (modelParts.length === 0) modelParts.push({ text: '' });
 
-  ultimoErrorLocal = null;
   console.log('🖥️ [LOCAL ' + model + (think ? ' +think' : '') + '] OK en ' + (Date.now() - t0) + 'ms (' + functionCalls.length + ' tools)');
 
   return {
@@ -227,5 +255,33 @@ export async function llamarOllamaLocal(params, { think = false, timeoutMs = 280
     functionCalls: functionCalls.length > 0 ? functionCalls : undefined,
     candidates: [{ content: { role: 'model', parts: modelParts } }],
     _provider: 'local'
+  };
+}
+
+export async function transcribirAudioLocal(audioBase64, mimeType = 'audio/webm', { timeoutMs = 60000 } = {}) {
+  const whisperUrl = (process.env.WHISPER_URL || 'http://127.0.0.1:11436').trim().replace(/\/+$/, '');
+
+  const t0 = Date.now();
+  const res = await fetchConTimeout(
+    whisperUrl + '/',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audioBase64, mimeType })
+    },
+    timeoutMs
+  );
+
+  if (!res.ok) {
+    const errTxt = await res.text().catch(() => '');
+    throw new Error('WHISPER_HTTP_' + res.status + ': ' + errTxt.slice(0, 140));
+  }
+
+  const data = await res.json();
+  console.log('🎙️ [WHISPER ' + (data.model || '') + '/' + (data.device || '') + '] OK en ' + (Date.now() - t0) + 'ms');
+
+  return {
+    transcript: String(data.transcript || '').trim(),
+    provider: 'local'
   };
 }
