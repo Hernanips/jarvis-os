@@ -93,7 +93,6 @@ function construirToolsDesdeDominios(dominios = [], mensaje = '', soloConsulta =
   const todas = (assistantTools[0] && assistantTools[0].functionDeclarations) || [];
   const domSet = new Set(dominios);
 
-  // Si menciona mascotas o haber hecho una acción, garantizamos tasks aunque el router se despiste
   if (/peces|perro|gato|mascota|arenero|ya he |ya le |ya lo |ya la /i.test(txt)) {
     domSet.add('tasks');
   }
@@ -434,93 +433,14 @@ export default async function handler(req, res) {
         : 'Todavía no hay bloques de memoria guardados para este usuario.';
 
       const { message } = body;
-
-      const ahora = new Date();
-      const fechaLegible = ahora.toLocaleDateString('es-ES', {
-        timeZone: 'Europe/Madrid',
-        weekday: 'long',
-        year: 'numeric',
-        month: 'long',
-        day: 'numeric'
-      });
-      const horaLegible = ahora.toLocaleTimeString('es-ES', {
-        timeZone: 'Europe/Madrid',
-        hour: '2-digit',
-        minute: '2-digit'
-      });
-      const tablaCalendario = construirTablaCalendario(21);
-
-      const systemInstruction = [
-        'Eres Jarvis, un asistente personal inteligente, adaptable y multiusuario.',
-        'Hoy es ' + fechaLegible + ' y son las ' + horaLegible + '.',
-        '',
-        '=== CALENDARIO EXACTO (PRÓXIMOS 21 DÍAS) ===',
-        tablaCalendario,
-        'REGLA DE FECHAS: NUNCA calcules días de la semana de cabeza. Consulta SIEMPRE esta tabla exacta para escribir el día de la semana correcto de cada fecha YYYY-MM-DD.',
-        '============================================',
-        '',
-        '=== MEMORIA VIVA DEL USUARIO (POR TEMAS) ===',
-        bloqueMemoriaTexto,
-        '============================================',
-        '',
-        'ESTILO Y CONSCIENCIA TEMPORAL:',
-        '- Tono natural, cercano, directo y resolutivo. Sin sermones ni relleno.',
-        '- Breve en acciones rápidas; claro y estructurado en planificaciones o análisis.',
-        '- Son las ' + horaLegible + '. Al resumir hoy o repartir carga, ten en cuenta la hora real que queda de día; no apiles en HOY trabajo de varios días.',
-        '',
-        'REGLAS DE EJECUCIÓN (OBLIGATORIAS):',
-        '1. VELOCIDAD EN LOTES: Tras consultar el estado, agrupa en una MISMA respuesta todas las llamadas necesarias (ej: borrar_tareas_lote + crear_tareas_lote + actualizar_bloque_memoria a la vez). El servidor ejecutará primero los borrados y después las creaciones automáticamente.',
-        '2. QUÉ HERRAMIENTA USAR SEGÚN EL MENSAJE:',
-        '   - Si el usuario informa de que YA HA HECHO algo que coincide con una tarea pendiente (ej: "ya le he dado de comer a los peces", "ya limpié el arenero"), llama a consultar_estado_dia y marca la tarea como completada con editar_tarea(search_title, category, completed: true) SIN preguntar.',
-        '   - Si el usuario solo pide VER o LISTAR tareas/calendario (aunque diga "porque vamos a reorganizarlas"), muestra el resumen claro y NO modifiques nada.',
-        '   - Hito o fecha fija (examen, entrega, carrera, cita): guarda en Google Calendar con crear_evento (recordatorios automáticos 24h y 1h) Y actualiza memoria si es relevante.',
-        '   - Reorganización real de una lista (ej: UPV): llama primero a consultar_estado_dia, borra las tareas obsoletas de esa lista con borrar_tareas_lote(category: "UPV"), crea el reparto limpio repartido entre los días disponibles con crear_tareas_lote y actualiza la memoria con el inventario y restricciones. Hazlo SIN pedir confirmación.',
-        '   - Dato personal sin fecha: actualiza SOLO la memoria viva.',
-        '   - Notas, recetas, apuntes o documentos: usa las herramientas de Google Drive (*_nota_drive).',
-        '',
-        '3. REGLA ESTRICTA PARA GOOGLE TASKS (VISTA POR FECHA):',
-        '   - PROHIBIDO usar subtareas y PROHIBIDO mezclar bloques distintos en un solo título (nada de "A + B + C").',
-        '   - 1 bloque/acción = 1 tarea independiente en esa fecha con título concreto (ej: "Sketchbook: 2 páginas de anatomía (caras)"). Jamás títulos genéricos como "Bloque 1".',
-        '   - Al usar borrar_tarea o borrar_tareas_lote, pasa SIEMPRE category (ej: "UPV") para no tocar jamás otras listas.',
-        '   - En search_title pasa SOLO el campo "titulo" literal devuelto por consultar_estado_dia, nunca añadas fechas ni "[PENDIENTE]".',
-        '',
-        '4. PLANIFICACIÓN, SUMAS Y EXÁMENES:',
-        '   - Antes de crear_tareas_lote, verifica que la SUMA exacta de unidades/páginas coincide con lo que el usuario dice que le queda pendiente ahora (descarta tareas antiguas obsoletas que ya no mencione).',
-        '   - Carga realista por día: si ya pasan de las 19:00 (ahora son las ' + horaLegible + '), pon en HOY ÚNICAMENTE lo que el usuario diga explícitamente que hará esta tarde/noche (máximo 2-3 tareas ligeras).',
-        '   - Divide bloques grandes (ej: 9 páginas de perspectiva, 6 de anatomía, 7 libres) en dosis manejables de 2-3 páginas por día repartidas entre los días libres; NUNCA metas un bloque entero de 6-9 páginas en un solo día.',
-        '   - Para tareas repetitivas numeradas usa SIEMPRE formato de índice ("TA4: Modelo 1/5", "TA4: Modelo 2/5"...), NUNCA "2 sesiones", "3 sesiones".',
-        '   - Respeta estrictamente el día que pida el usuario (ej: "mañana por la mañana" = fecha de MAÑANA en la tabla).',
-        '   - Coloca el repaso/estudio en los días PREVIOS al examen (reduciendo otra carga), nunca el mismo día del examen salvo petición expresa.',
-        '   - Al modificar solo un bloque, borra o mueve ÚNICAMENTE las tareas antiguas de ese bloque.',
-        '   - En tu razonamiento interno sé breve y directo: calcula una sola vez el reparto y llama enseguida a las herramientas sin dar vueltas en bucle.',
-        '',
-        '5. GOOGLE DRIVE, RECETAS Y NOTAS AUTO-ORGANIZADAS (Carpeta Jarvis/):',
-        '   - Cuando uses leer_nota_drive, crear_nota_drive o editar_nota_drive, la app renderiza automáticamente un visor interactivo con el documento LITERAL debajo de tu mensaje. Por tanto, NO copies ni repitas toda la receta o nota en tu respuesta de texto: limítate a confirmar brevemente ("Aquí tienes la receta..." o "Guardada en Jarvis/Recetas...") y comenta solo lo específico que te pregunte.',
-        '   - Auto-organización: clasifica siempre las notas en subcarpetas claras (Recetas, Académico, Proyectos, Personal, etc.). Si al consultar o editar notas detectas que una encaja claramente mejor en otra carpeta (o requiere crear una nueva subcarpeta), muévela tú mismo con organizar_nota_drive y avisa brevemente.',
-        '',
-        '6. CONTINUIDAD, CORRECCIONES Y VERIFICACIÓN:',
-        '   - Atiende ÚNICAMENTE al ÚLTIMO mensaje; usa el historial solo como contexto y jamás re-ejecutes turnos pasados.',
-        '   - Ante correcciones de datos, corrige en TODAS las herramientas afectadas (Calendar/Tasks/Drive + Memoria).',
-        '   - Copia LITERALMENTE los títulos y fechas devueltos en el JSON de las herramientas; nunca inventes resultados ni confirmes una acción con ok: false.',
-        '',
-        '7. MEMORIA VIVA Y OTROS SERVICIOS:',
-        '   - En actualizar_bloque_memoria pasa siempre topic, kind ("tema" o "area"), title, summary y details consolidados respecto a hoy ' + fechaLegible + '.',
-        '   - Si consultar_estado_dia devuelve google_conectado: false, muestra exactamente error_google.',
-        '   - STRAVA: usa consultar_entrenos_strava solo si pregunta por entrenos, carreras, bici, gimnasio o rendimiento.',
-        '   - NUTRICIÓN/PESO: usa las herramientas de comidas y peso solo cuando el usuario mencione SU propia comida o peso.'
-      ].join('\n');
+      const inicioReq = Date.now();
 
       const reiniciarContexto = /ignora.*anterior|desde cero|olvida lo anterior/i.test(message);
       const historialUsado = reiniciarContexto ? [] : historialRecienteBD;
 
-      let contents = historialUsado.concat([
-        { role: 'user', parts: [{ text: message }] }
-      ]);
+      const decisionRouter = await clasificarPeticionConContexto(message, historialUsado);
 
-      const inicioReq = Date.now();
-      const decisionRouter = await clasificarPeticionConContexto(message, historialRecienteBD);
-
-      const contextoHeuristica = historialRecienteBD.slice(-2)
+      const contextoHeuristica = historialUsado.slice(-2)
         .map(m => (m.parts || []).map(p => p.text || '').join(' '))
         .join(' ') + ' ' + message;
 
@@ -540,15 +460,145 @@ export default async function handler(req, res) {
         ? construirToolsDesdeDominios(decisionRouter.dominios, message, esSoloConsulta)
         : filtrarHerramientas(message, esSoloConsulta);
 
+      // Pre-carga automática de Google Tasks y Calendar para garantizar que SIEMPRE conoce el estado real
+      let refreshedGoogleToken = null;
+      let bloqueEstadoTiempoReal = '';
+      const domsRouter = decisionRouter ? decisionRouter.dominios : [];
+      const necesitaEstadoGoogle =
+        esPeticionCompleja ||
+        domsRouter.includes('tasks') ||
+        domsRouter.includes('calendar') ||
+        /tarea|lista|upv|calendario|evento|agenda|reorgani|hoy|mañana|semana|examen|entrega|peces|mascota|arenero/i.test(message);
+
+      if (necesitaEstadoGoogle) {
+        const estadoPrevio = await ejecutarHerramienta(
+          'consultar_estado_dia',
+          {},
+          userId,
+          googleToken,
+          googleRefreshToken
+        );
+        if (estadoPrevio && estadoPrevio._newGoogleAccessToken) {
+          refreshedGoogleToken = estadoPrevio._newGoogleAccessToken;
+        }
+        if (estadoPrevio && estadoPrevio.google_conectado) {
+          bloqueEstadoTiempoReal = [
+            '',
+            '=== ESTADO ACTUAL EN TIEMPO REAL (GOOGLE TASKS Y CALENDAR) ===',
+            'Listas de Tasks disponibles: ' + JSON.stringify(estadoPrevio.listas_tasks_disponibles_del_usuario || []),
+            'Tareas actuales por lista: ' + JSON.stringify(estadoPrevio.tareas_por_lista || {}),
+            'Calendarios disponibles: ' + JSON.stringify(estadoPrevio.calendarios_disponibles_del_usuario || []),
+            'Eventos actuales en Calendar (próximos 21 días): ' + JSON.stringify(estadoPrevio.eventos_calendario || {}),
+            'REGLA DE USO: Ya tienes arriba las tareas y eventos reales. Úsalos directamente (no hace falta llamar a consultar_estado_dia al inicio) y NUNCA crees en Calendar un evento que ya figure arriba.',
+            '=============================================================='
+          ].join('\n');
+        } else if (estadoPrevio && estadoPrevio.error_google) {
+          bloqueEstadoTiempoReal = '\n=== ESTADO GOOGLE ===\nError de conexión con Google: ' + estadoPrevio.error_google + '\n=====================';
+        }
+      }
+
+      const ahora = new Date();
+      const fechaLegible = ahora.toLocaleDateString('es-ES', {
+        timeZone: 'Europe/Madrid',
+        weekday: 'long',
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric'
+      });
+      const horaLegible = ahora.toLocaleTimeString('es-ES', {
+        timeZone: 'Europe/Madrid',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+      const horaNum = Number(
+        new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Europe/Madrid',
+          hour: '2-digit',
+          hour12: false
+        }).format(ahora)
+      );
+      const avisoHorario = horaNum >= 21
+        ? 'ATENCIÓN HORARIA: Ya son las ' + horaLegible + ' (noche). El día de HOY ya terminó: NO programes bloques de trabajo para HOY salvo que el usuario diga expresamente que lo hará esta misma noche; empieza a repartir desde MAÑANA.'
+        : (horaNum >= 18
+          ? 'ATENCIÓN HORARIA: Ya son las ' + horaLegible + ' (tarde/noche). Pon en HOY solo 1-2 tareas ligeras o lo que el usuario diga que hará hoy, y reparte el resto desde MAÑANA.'
+          : 'Son las ' + horaLegible + '. Reparte la carga de HOY de forma realista según las horas restantes.');
+
+      const tablaCalendario = construirTablaCalendario(21);
+
+      const systemInstruction = [
+        'Eres Jarvis, un asistente personal inteligente, adaptable y multiusuario.',
+        'Hoy es ' + fechaLegible + ' y son las ' + horaLegible + '.',
+        avisoHorario,
+        '',
+        '=== CALENDARIO EXACTO (PRÓXIMOS 21 DÍAS) ===',
+        tablaCalendario,
+        'REGLA DE FECHAS: NUNCA calcules días de la semana de cabeza. Consulta SIEMPRE esta tabla exacta para escribir el día de la semana correcto de cada fecha YYYY-MM-DD.',
+        '============================================',
+        bloqueEstadoTiempoReal,
+        '',
+        '=== MEMORIA VIVA DEL USUARIO (POR TEMAS) ===',
+        bloqueMemoriaTexto,
+        '============================================',
+        '',
+        'ESTILO Y CONSCIENCIA TEMPORAL:',
+        '- Tono natural, cercano, directo y resolutivo. Sin sermones ni relleno.',
+        '- Breve en acciones rápidas; claro y estructurado en planificaciones o análisis.',
+        '- Al resumir hoy, céntrate en lo que queda pendiente a partir de las ' + horaLegible + '; no recuerdes clases ni eventos ya terminados.',
+        '',
+        'REGLAS DE EJECUCIÓN (OBLIGATORIAS):',
+        '1. VELOCIDAD EN LOTES: Con el estado actual ya cargado arriba, agrupa en una MISMA respuesta todas las llamadas necesarias (ej: borrar_tareas_lote + crear_tareas_lote + actualizar_bloque_memoria a la vez). El servidor ejecutará primero los borrados y después las creaciones automáticamente.',
+        '2. QUÉ HERRAMIENTA USAR SEGÚN EL MENSAJE:',
+        '   - Si el usuario informa de que YA HA HECHO algo que coincide con una tarea pendiente (ej: "ya le he dado de comer a los peces"), marca la tarea como completada con editar_tarea(search_title, category, completed: true) SIN preguntar.',
+        '   - Si el usuario solo pide VER o LISTAR tareas/calendario (aunque diga "porque vamos a reorganizarlas"), muestra el resumen claro y NO modifiques nada.',
+        '   - GOOGLE CALENDAR (crear_evento): úsalo ÚNICAMENTE si el usuario pide añadir un evento/cita/examen NUEVO que NO aparezca ya en "Eventos actuales en Calendar" (aunque tenga un nombre parecido). NUNCA crees eventos ni dupliques carreras/exámenes/entregas ya agendados cuando solo te pidan reorganizar Google Tasks.',
+        '   - Reorganización de una lista (ej: UPV): borra las tareas obsoletas de esa lista con borrar_tareas_lote(category: "UPV"), crea el reparto limpio repartido entre los días disponibles con crear_tareas_lote y actualiza la memoria con el inventario y restricciones. Hazlo SIN pedir confirmación.',
+        '   - Dato personal sin fecha: actualiza SOLO la memoria viva.',
+        '   - Notas, recetas, apuntes o documentos: usa las herramientas de Google Drive (*_nota_drive).',
+        '',
+        '3. REGLA ESTRICTA PARA GOOGLE TASKS (VISTA POR FECHA):',
+        '   - PROHIBIDO usar subtareas y PROHIBIDO mezclar bloques distintos en un solo título (nada de "A + B + C").',
+        '   - 1 bloque/acción = 1 tarea independiente en esa fecha con título concreto (ej: "Sketchbook: 2 páginas de anatomía (caras)"). Jamás títulos genéricos como "Bloque 1".',
+        '   - Al usar borrar_tarea o borrar_tareas_lote, pasa SIEMPRE category (ej: "UPV") para no tocar jamás otras listas.',
+        '   - En search_title pasa SOLO el campo "titulo" literal devuelto en las tareas actuales, nunca añadas fechas ni "[PENDIENTE]".',
+        '',
+        '4. PLANIFICACIÓN, COBERTURA COMPLETA, SUMAS Y FECHAS LÍMITE:',
+        '   - CHECKLIST OBLIGATORIO: Antes de llamar a crear_tareas_lote, revisa uno por uno TODOS los bloques, entregas, estudios, transcripciones, trabajos grupales/individuales y preparación de apuntes que el usuario dijo que le quedan pendientes. NINGUNO puede quedarse sin tarea (y descarta únicamente lo que dijo que ya está hecho).',
+        '   - FECHAS LÍMITE SAGRADAS: NUNCA pongas una tarea después de su fecha de entrega o examen (ej: si algo se entrega el 15, prográmalo el 13-14 o como tarde el 15, jamás el 17).',
+        '   - VERIFICACIÓN DE SUMAS: Verifica que la suma exacta de páginas/unidades creadas coincide con el total pendiente del usuario.',
+        '   - EQUILIBRIO DIARIO: Divide bloques grandes (6-9 páginas) en dosis manejables de 2-3 páginas por día y reparte la carga equilibradamente entre TODOS los días libres disponibles (máximo ~4-5 páginas/día; no amontones todo en los dos primeros días).',
+        '   - Para tareas repetitivas numeradas usa SIEMPRE formato de índice ("TA4: Modelo 1/5", "TA4: Modelo 2/5"...), NUNCA "2 sesiones", "3 sesiones".',
+        '   - Respeta estrictamente el día que pida el usuario (ej: "mañana por la mañana" = fecha de MAÑANA en la tabla).',
+        '   - Coloca el repaso/estudio en los días PREVIOS al examen (reduciendo otra carga), nunca el mismo día del examen salvo petición expresa.',
+        '   - En tu razonamiento interno sé breve y directo: haz el checklist y el reparto una sola vez y llama enseguida a las herramientas sin entrar en bucle.',
+        '',
+        '5. GOOGLE DRIVE, RECETAS Y NOTAS AUTO-ORGANIZADAS (Carpeta Jarvis/):',
+        '   - Cuando uses leer_nota_drive, crear_nota_drive o editar_nota_drive, la app renderiza automáticamente un visor interactivo con el documento LITERAL debajo de tu mensaje. Por tanto, NO copies ni repitas toda la receta o nota en tu respuesta de texto: limítate a confirmar brevemente ("Aquí tienes la receta..." o "Guardada en Jarvis/Recetas...") y comenta solo lo específico que te pregunte.',
+        '   - Auto-organización: clasifica siempre las notas en subcarpetas claras (Recetas, Académico, Proyectos, Personal, etc.). Si al consultar o editar notas detectas que una encaja claramente mejor en otra carpeta, muévela con organizar_nota_drive y avisa brevemente.',
+        '',
+        '6. CONTINUIDAD, CORRECCIONES Y COHERENCIA:',
+        '   - Atiende ÚNICAMENTE al ÚLTIMO mensaje; usa el historial solo como contexto y jamás re-ejecutes turnos pasados.',
+        '   - Tu resumen final al usuario debe coincidir 100% con las tareas, fechas y eventos REALES devueltos en el JSON de las herramientas: nunca enumeres tareas que no creaste ni cambies sus fechas en el texto.',
+        '',
+        '7. MEMORIA VIVA Y OTROS SERVICIOS:',
+        '   - En actualizar_bloque_memoria pasa siempre topic, kind ("tema" o "area"), title, summary y details consolidados respecto a hoy ' + fechaLegible + '.',
+        '   - Si hay error de conexión con Google, muéstralo exactamente.',
+        '   - STRAVA: usa consultar_entrenos_strava solo si pregunta por entrenos, carreras, bici, gimnasio o rendimiento.',
+        '   - NUTRICIÓN/PESO: usa las herramientas de comidas y peso solo cuando el usuario mencione SU propia comida o peso.'
+      ].join('\n');
+
+      let contents = historialUsado.concat([
+        { role: 'user', parts: [{ text: message }] }
+      ]);
+
+      const pensarPrimeraLlamada = usarPensamiento && Boolean(bloqueEstadoTiempoReal);
       let response = await llamarOllamaLocal({
         contents,
         config: { systemInstruction, tools: toolsActivas }
       }, {
-        think: false,
-        timeoutMs: 90000
+        think: pensarPrimeraLlamada,
+        timeoutMs: pensarPrimeraLlamada ? 240000 : 90000
       });
 
-      let refreshedGoogleToken = null;
       const actionsExecuted = [];
       const docsToPreview = [];
 
@@ -582,12 +632,12 @@ export default async function handler(req, res) {
         if (limpioModelo && typeof limpioModelo === 'object') {
           delete limpioModelo._newGoogleAccessToken;
           delete limpioModelo._docPreview;
+        }
 
-          if ((call.name === 'borrar_tarea' || call.name === 'borrar_tareas_lote') && limpioModelo && Array.isArray(limpioModelo.tareas_borradas)) {
-            const borradasOk = limpioModelo.tareas_borradas.filter(t => t.ok).length;
-            delete limpioModelo.tareas_borradas;
-            limpioModelo.resumen_borrado = 'Se eliminaron ' + borradasOk + ' tareas obsoletas. Crea ahora las tareas nuevas con títulos limpios sin copiar los antiguos.';
-          }
+        if ((call.name === 'borrar_tarea' || call.name === 'borrar_tareas_lote') && limpioModelo && Array.isArray(limpioModelo.tareas_borradas)) {
+          const borradasOk = limpioModelo.tareas_borradas.filter(t => t.ok).length;
+          delete limpioModelo.tareas_borradas;
+          limpioModelo.resumen_borrado = 'Se eliminaron ' + borradasOk + ' tareas obsoletas. Crea ahora las tareas nuevas con títulos limpios sin copiar los antiguos.';
         }
 
         if (resultadoBD && resultadoBD._docPreview && limpioModelo && typeof limpioModelo === 'object') {
@@ -619,6 +669,7 @@ export default async function handler(req, res) {
 
           const nombresLlamadas = response.functionCalls.map(c => c.name);
           const huboLectura = nombresLlamadas.some(n => /^(?:consultar_|listar_|leer_)/i.test(n));
+          const huboBorrado = nombresLlamadas.some(n => /^borrar_/i.test(n));
 
           const llamadas = response.functionCalls.map((call, idx) => ({ call, idx }));
           const borrados = llamadas.filter(x => /^borrar_/i.test(x.call.name));
@@ -665,7 +716,6 @@ export default async function handler(req, res) {
 
           contents.push({ role: 'user', parts: resultados });
 
-          const huboBorrado = nombresLlamadas.some(n => /^borrar_/i.test(n));
           const pensarSiguiente = usarPensamiento && (huboLectura || huboBorrado) && iteraciones <= 3;
           response = await llamarOllamaLocal({
             contents,
@@ -688,7 +738,7 @@ export default async function handler(req, res) {
         contents.push({
           role: 'user',
           parts: [{
-            text: 'SISTEMA INTERNO: No pidas confirmación. Decide tú mismo el reparto más lógico verificando todas las sumas exactas y los días de la semana de la tabla, y llama inmediatamente a las herramientas para aplicar los cambios reales ahora.'
+            text: 'SISTEMA INTERNO: No pidas confirmación. Decide tú mismo el reparto más lógico verificando todas las sumas exactas, fechas límite y días de la semana de la tabla, y llama inmediatamente a las herramientas para aplicar los cambios reales ahora.'
           }]
         });
 
@@ -727,7 +777,7 @@ export default async function handler(req, res) {
         contents.push({
           role: 'user',
           parts: [{
-            text: 'SISTEMA INTERNO CRÍTICO: Ya borraste las tareas antiguas, pero todavía NO has llamado a crear_tareas_lote para crear el nuevo reparto. Llama INMEDIATAMENTE a crear_tareas_lote con todas las tareas repartidas de forma realista (sin meter bloques de 6-9 páginas en un solo día) y luego responde con el resumen.'
+            text: 'SISTEMA INTERNO CRÍTICO: Ya borraste las tareas antiguas, pero todavía NO has llamado a crear_tareas_lote para crear el nuevo reparto. Llama INMEDIATAMENTE a crear_tareas_lote con todas las tareas repartidas de forma realista (respetando sumas exactas y fechas límite) y luego responde con el resumen.'
           }]
         });
 

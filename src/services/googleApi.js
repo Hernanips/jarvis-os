@@ -420,6 +420,53 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         };
       }
 
+      // Anti-duplicado real: comprobamos si ya existe un evento equivalente ese día en cualquier calendario
+      const fechaObj = String(args.start_time || '').substring(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(fechaObj)) {
+        const inicioDia = new Date(`${fechaObj}T00:00:00Z`);
+        const minCheck = new Date(inicioDia.getTime() - 12 * 3600 * 1000).toISOString();
+        const maxCheck = new Date(inicioDia.getTime() + 36 * 3600 * 1000).toISOString();
+        const limpiarTituloEv = (s) => normalizar(s).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+        const qNuevo = limpiarTituloEv(payload.summary);
+        const palabrasNuevo = qNuevo.split(' ').filter(w => w.length >= 3);
+
+        const existentesPorCal = await Promise.all(
+          misCalendarios.map(async (cal) => {
+            const url = `${CAL_BASE}/calendars/${encodeURIComponent(cal.id)}/events?timeMin=${encodeURIComponent(minCheck)}&timeMax=${encodeURIComponent(maxCheck)}&singleEvents=true&maxResults=50`;
+            const resEv = await gFetch(url).catch(() => ({ items: [] }));
+            return (resEv.items || []).map(ev => ({ ev, cal }));
+          })
+        );
+
+        const duplicado = existentesPorCal.flat().find(({ ev }) => {
+          const fechaEv = ev.start?.date || (
+            ev.start?.dateTime
+              ? new Date(ev.start.dateTime).toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' })
+              : ''
+          );
+          if (fechaEv !== fechaObj) return false;
+          const qEx = limpiarTituloEv(ev.summary);
+          if (!qEx || !qNuevo) return false;
+          if (qEx === qNuevo || qEx.includes(qNuevo) || qNuevo.includes(qEx)) return true;
+          if (palabrasNuevo.length >= 2) {
+            const coincidencias = palabrasNuevo.filter(w => qEx.includes(w));
+            if (coincidencias.length >= 2 && (coincidencias.length / palabrasNuevo.length) >= 0.6) {
+              return true;
+            }
+          }
+          return false;
+        });
+
+        if (duplicado) {
+          return {
+            ok: false,
+            duplicado_evitado: true,
+            _newGoogleAccessToken: tokenRenovadoEnEstaLlamada,
+            error: `Evento duplicado evitado: ya existe "${duplicado.ev.summary}" el ${fechaObj} en "${duplicado.cal.summaryOverride || duplicado.cal.summary}".`
+          };
+        }
+      }
+
       await gFetch(`${CAL_BASE}/calendars/${encodeURIComponent(calDestino.id)}/events`, {
         method: 'POST',
         body: JSON.stringify(payload)
