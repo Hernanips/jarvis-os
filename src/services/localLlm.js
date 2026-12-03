@@ -152,7 +152,7 @@ export async function clasificarPeticionConContexto(mensaje, historial = [], { t
           options: {
             num_ctx: 32768,
             temperature: think ? 0.35 : 0.2,
-            num_predict: think ? 8192 : 2048
+            num_predict: think ? 8192 : 4096
           }
         })
       },

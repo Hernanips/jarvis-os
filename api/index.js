@@ -509,7 +509,10 @@ export default async function handler(req, res) {
         '   - NUTRICIÓN/PESO: usa las herramientas de comidas y peso solo cuando el usuario mencione SU propia comida o peso.'
       ].join('\n');
 
-      let contents = historialRecienteBD.concat([
+      const reiniciarContexto = /ignora.*anterior|desde cero|olvida lo anterior/i.test(message);
+      const historialUsado = reiniciarContexto ? [] : historialRecienteBD;
+
+      let contents = historialUsado.concat([
         { role: 'user', parts: [{ text: message }] }
       ]);
 
@@ -578,6 +581,12 @@ export default async function handler(req, res) {
         if (limpioModelo && typeof limpioModelo === 'object') {
           delete limpioModelo._newGoogleAccessToken;
           delete limpioModelo._docPreview;
+
+          if ((call.name === 'borrar_tarea' || call.name === 'borrar_tareas_lote') && limpioModelo && Array.isArray(limpioModelo.tareas_borradas)) {
+            const borradasOk = limpioModelo.tareas_borradas.filter(t => t.ok).length;
+            limpioModelo.tareas_borradas = undefined;
+            limpioModelo.resumen_borrado = 'Se eliminaron ' + borradasOk + ' tareas obsoletas. Crea ahora las tareas nuevas con títulos limpios sin copiar los antiguos.';
+          }
         }
 
         if (resultadoBD && resultadoBD._docPreview && limpioModelo && typeof limpioModelo === 'object') {
@@ -655,7 +664,8 @@ export default async function handler(req, res) {
 
           contents.push({ role: 'user', parts: resultados });
 
-          const pensarSiguiente = usarPensamiento && huboLectura && iteraciones <= 2;
+          const huboBorrado = nombresLlamadas.some(n => /^borrar_/i.test(n));
+          const pensarSiguiente = usarPensamiento && (huboLectura || huboBorrado) && iteraciones <= 3;
           response = await llamarOllamaLocal({
             contents,
             config: { systemInstruction, tools: toolsActivas }
@@ -704,6 +714,26 @@ export default async function handler(req, res) {
           contents,
           config: { systemInstruction, tools: toolsActivas }
         }, { think: false, timeoutMs: 90000 });
+
+        await procesarBucleHerramientas();
+      }
+
+      const huboBorradoTareas = actionsExecuted.some(a => a.type === 'TASKS' && a.label.startsWith('Borrada:'));
+      const huboCreacionTareas = actionsExecuted.some(a => a.type === 'TASKS' && !a.label.startsWith('Borrada:'));
+
+      if (!esSoloConsulta && (usarPensamiento || pidioOrganizar) && huboBorradoTareas && !huboCreacionTareas && (Date.now() - inicioReq) < 210000) {
+        contents.push(response.candidates[0].content);
+        contents.push({
+          role: 'user',
+          parts: [{
+            text: 'SISTEMA INTERNO CRÍTICO: Ya borraste las tareas antiguas, pero todavía NO has llamado a crear_tareas_lote para crear el nuevo reparto. Llama INMEDIATAMENTE a crear_tareas_lote con todas las tareas repartidas de forma realista (sin meter bloques de 6-9 páginas en un solo día) y luego responde con el resumen.'
+          }]
+        });
+
+        response = await llamarOllamaLocal({
+          contents,
+          config: { systemInstruction, tools: toolsActivas }
+        }, { think: true, timeoutMs: 240000 });
 
         await procesarBucleHerramientas();
       }
