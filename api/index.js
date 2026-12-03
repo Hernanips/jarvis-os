@@ -593,21 +593,20 @@ export default async function handler(req, res) {
         '   - Dato personal sin fecha: actualiza SOLO la memoria viva.',
         '   - Notas, recetas, apuntes o documentos: usa las herramientas de Google Drive (*_nota_drive).',
         '',
-        '3. REGLA ESTRICTA PARA GOOGLE TASKS (VISTA POR FECHA):',
-        '   - PROHIBIDO usar subtareas y PROHIBIDO mezclar bloques distintos en un solo título (nada de "A + B + C").',
-        '   - 1 bloque/acción = 1 tarea independiente en esa fecha con título concreto (ej: "Sketchbook: 2 páginas de anatomía (caras)"). Jamás títulos genéricos como "Bloque 1".',
-        '   - Al usar borrar_tarea o borrar_tareas_lote, pasa SIEMPRE category (ej: "UPV") para no tocar jamás otras listas.',
-        '   - En search_title pasa SOLO el campo "titulo" literal devuelto en las tareas actuales, nunca añadas fechas ni "[PENDIENTE]".',
+        '3. REGLA ESTRICTA PARA GOOGLE TASKS (TAREAS ATÓMICAS INDIVIDUALES):',
+        '   - PROHIBIDO usar subtareas y PROHIBIDO agrupar varias unidades en un solo título (nada de "3 páginas" ni "A + B + C").',
+        '   - 1 unidad/hoja/ejercicio/sesión = 1 tarea independiente numerada (ej: "Bloque X: 1/6", "Bloque X: 2/6"...) para que el usuario pueda tachar cada una según la termine y mover las restantes sin editar títulos.',
+        '   - Usa SOLO las categorías y nombres que mencione el usuario; nunca inventes subtipos que no haya pedido.',
+        '   - Al usar borrar_tarea, borrar_tareas_lote o vaciar_tareas_lista, pasa SIEMPRE category para no tocar jamás otras listas.',
+        '   - En search_title pasa SOLO el campo "titulo" literal devuelto en las tareas actuales.',
         '',
-        '4. PLANIFICACIÓN, COBERTURA COMPLETA, SUMAS Y FECHAS LÍMITE:',
-        '   - CHECKLIST OBLIGATORIO: Cubre TODOS los ítems pendientes del usuario (y del inventario verificado arriba). Ningún bloque, entrega, transcripción, estudio o preparación de apuntes puede quedarse sin tarea.',
-        '   - FECHAS LÍMITE SAGRADAS: NUNCA pongas una tarea después de su fecha de entrega o examen (ej: si se entrega el 15, prográmalo el 13-14 o como tarde el 15, jamás el 17).',
-        '   - VERIFICACIÓN DE SUMAS: Verifica que la suma exacta de páginas/unidades creadas coincide con cada cantidad_total pendiente (ej: 6 anatomía = 3+3; 7 libres = 1 en curso + 3 + 3; 9 perspectiva = 3+3+3; 5 modelos TA4 = 1/5..5/5).',
-        '   - EQUILIBRIO DIARIO: Divide bloques grandes (6-9 páginas) en dosis de 2-3 páginas por día y reparte la carga equilibradamente entre TODOS los días libres disponibles (máximo ~4-5 páginas/día).',
-        '   - Para tareas repetitivas numeradas usa SIEMPRE formato de índice ("TA4: Modelo 1/5", "TA4: Modelo 2/5"...), NUNCA "2 sesiones", "3 sesiones".',
-        '   - Respeta estrictamente el día preferido que pida el usuario (ej: "mañana por la mañana" = fecha de MAÑANA en la tabla).',
-        '   - Coloca el repaso/estudio en los días PREVIOS al examen (reduciendo otra carga), nunca el mismo día del examen salvo petición expresa.',
-        '   - En tu razonamiento interno sé breve y directo: verifica las sumas una sola vez y llama enseguida a las herramientas sin entrar en bucle.',
+        '4. PLANIFICACIÓN, DUDAS REALES, ANTICIPACIÓN Y EQUILIBRIO:',
+        '   - DUDAS REALES: Si en una planificación compleja faltan datos clave (fechas sin definir, proyectos grandes cuya división depende del usuario, o dudas en dudas_criticas del inventario), pregunta primero en 2-3 puntos ultra concretos ANTES de crear las tareas. Si todo está claro (o el usuario acaba de resolver tus dudas), ejecuta los cambios directamente sin pedir confirmación genérica.',
+        '   - PRIORIDAD DEL MENSAJE ACTUAL: Manda siempre lo que dice el usuario ahora sobre cualquier cifra antigua de la memoria.',
+        '   - ANTICIPACIÓN: Aprovecha los días libres o vacíos entre hitos para adelantar trabajos grandes (1 a 3 días antes de la entrega, dividiendo un proyecto grande en 2-3 bloques de trabajo si hace falta) en lugar de dejarlo todo para el mismo día de entrega.',
+        '   - ESTUDIO: Añade sesiones explícitas de estudio/repaso en los días previos a cada examen.',
+        '   - EQUILIBRIO DIARIO: Reparte la carga de forma equilibrada entre TODOS los días disponibles respetando días preferidos y el aviso horario.',
+        '   - En tu razonamiento interno sé breve y directo: haz el reparto una sola vez y llama enseguida a las herramientas.',
         '',
         '5. GOOGLE DRIVE, RECETAS Y NOTAS AUTO-ORGANIZADAS (Carpeta Jarvis/):',
         '   - Cuando uses leer_nota_drive, crear_nota_drive o editar_nota_drive, la app renderiza automáticamente un visor interactivo con el documento LITERAL debajo de tu mensaje. Por tanto, NO copies ni repitas toda la receta o nota en tu respuesta de texto: limítate a confirmar brevemente ("Aquí tienes la receta..." o "Guardada en Jarvis/Recetas...") y comenta solo lo específico que te pregunte.',
@@ -619,6 +618,7 @@ export default async function handler(req, res) {
         '',
         '7. MEMORIA VIVA Y OTROS SERVICIOS:',
         '   - En actualizar_bloque_memoria pasa siempre topic, kind ("tema" o "area"), title, summary y details consolidados respecto a hoy ' + fechaLegible + '.',
+        '   - HIGIENE DE MEMORIA: Guarda en la memoria ÚNICAMENTE datos estables (horarios de clase, entregas fijas, reglas y preferencias del usuario). PROHIBIDO guardar el reparto diario de tareas ("HOY X", "4 dic: ...", "5 dic: ...") porque caduca y genera ruido; eso vive solo en Google Tasks.',
         '   - Si hay error de conexión con Google, muéstralo exactamente.',
         '   - STRAVA: usa consultar_entrenos_strava solo si pregunta por entrenos, carreras, bici, gimnasio o rendimiento.',
         '   - NUTRICIÓN/PESO: usa las herramientas de comidas y peso solo cuando el usuario mencione SU propia comida o peso.'
@@ -794,9 +794,12 @@ export default async function handler(req, res) {
 
       const pidioOrganizar = /reorgani|repart|distribuy|muev|pospon|cambi.*fecha|organ[ií]zame|no me ha dado tiempo/i.test(message);
       const terminoPreguntando = /\?|quieres que|prefieres|especifica|dime qué|cómo quieres/i.test(response.text || '');
+      const pideConfirmacionGenerica = /(?:¿|\b)(?:quieres que|te parece si|prefieres que|confirmo|lo aplico|lo creo|lo guardo|lo reorganizo)\b/i.test(response.text || '');
+      const preguntaDudasConcretas = /duda|confirmar estos puntos|antes de (?:crear|organizar|repartir)|necesito saber/i.test(response.text || '');
       const ejecutoEnGoogle = actionsExecuted.some(a => a.type === 'TASKS' || a.type === 'CALENDAR' || a.type === 'DRIVE');
 
-      if (!esSoloConsulta && (usarPensamiento || pidioOrganizar) && terminoPreguntando && !ejecutoEnGoogle && (Date.now() - inicioReq) < 360000) {
+      
+      if (!esSoloConsulta && (usarPensamiento || pidioOrganizar) && pideConfirmacionGenerica && !preguntaDudasConcretas && !ejecutoEnGoogle && (Date.now() - inicioReq) < 360000) {
         if (response.candidates && response.candidates[0] && response.candidates[0].content) {
           contents.push(response.candidates[0].content);
         }

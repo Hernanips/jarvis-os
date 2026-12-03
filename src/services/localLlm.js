@@ -195,35 +195,35 @@ export async function extraerInventarioPeticion(
   const model = (process.env.LOCAL_LLM_MODEL || 'qwen3.5:9b').trim();
 
   const promptExtractor = [
-    'Eres un extractor exhaustivo de planificación a partir de mensajes de voz desordenados en español. Devuelve SOLO JSON válido sin texto extra.',
-    'Tu misión es NO DEJARTE NI UN SOLO ELEMENTO mencionado por el usuario, resolviendo autocorrecciones del audio.',
+    'Eres un extractor exhaustivo de planificación a partir de mensajes de voz o texto en español. Devuelve SOLO JSON válido sin texto extra.',
     '',
     'REGLAS CRÍTICAS:',
-    '1. El usuario suele hablar de forma natural y desordenada (sin nombrar listas ni separar tareas de eventos). Deduce la lista de Tasks objetivo comparando con las listas disponibles (ej: si habla de asignaturas/entregas/UPV -> "UPV").',
-    '2. Extrae CADA bloque pendiente por separado en "items_pendientes": dibujos/páginas (con su cantidad_total numérica exacta), actividades/modelos, trabajos grupales, trabajos individuales, transcripciones de audios, estudio para exámenes, preparación de apuntes y entregas que aún requieran trabajo.',
-    '3. Si algo tiene una parte hecha y otra pendiente (ej: "tengo los diagramas por escenas, faltan los fondos"), mete SOLO la parte pendiente ("Fondos") con su fecha_limite.',
-    '4. Si algo ya está completamente hecho (ej: "la entrega del día 8 ya está hecha"), ponlo en "items_ya_hechos_descartar" y NO en "items_pendientes".',
-    '5. Si menciona una actividad a medias dentro de un total (ej: "me quedan 7 libres aunque llevo 1 a mitad"), pon cantidad_total: 7 e indícalo en notas ("1 en curso + 6 nuevos").',
-    '6. Para "eventos_nuevos_calendar": revisa "EVENTOS YA EN CALENDAR". Si un examen/entrega/carrera ya figura ahí (aunque con nombre parecido), NO lo incluyas (deja el array vacío si todos los hitos ya existen). Solo añade hitos genuinamente nuevos y, si son de una asignatura, usa el horario real de clase de la MEMORIA (jamás inventes 09:00).',
+    '1. PRIORIDAD ABSOLUTA DEL MENSAJE ACTUAL: Usa ÚNICAMENTE las cantidades, subtipos y tareas que mencione el mensaje actual. NUNCA inventes subcategorías ni arrastres cifras viejas de la memoria si el usuario da otras nuevas.',
+    '2. Deduce "lista_tasks_objetivo" según las listas disponibles. Si es un volcado general para organizar la semana/entregas, pon "reemplazar_lista_completa": true.',
+    '3. Extrae cada bloque pendiente en "items_pendientes" con su cantidad_total numérica exacta. Si menciona un examen próximo, añade un ítem de sesiones de estudio/repaso para los días previos.',
+    '4. Si algo ya está hecho, ponlo en "items_ya_hechos_descartar".',
+    '5. "dudas_criticas": array de strings. Añade una pregunta breve SOLO si hay una ambigüedad real que impide planificar bien (ej: un proyecto grande sin saber cómo dividirlo, o entregas que el usuario deja en el aire). Si con lo dicho se puede planificar todo con sentido común, déjalo vacío [].',
+    '6. "eventos_nuevos_calendar": revisa "EVENTOS YA EN CALENDAR". Si un hito ya figura ahí (aunque con nombre parecido), NO lo incluyas. Si hay uno genuinamente nuevo, usa el horario real de la MEMORIA.',
     '',
     'ESQUEMA JSON EXACTO:',
     '{',
-    '  "lista_tasks_objetivo": "UPV",',
+    '  "lista_tasks_objetivo": "nombre_lista",',
     '  "reemplazar_lista_completa": true,',
     '  "dias_libres": ["YYYY-MM-DD"],',
     '  "restricciones": ["string"],',
     '  "items_pendientes": [',
     '    {',
-    '      "asignatura": "string",',
-    '      "descripcion": "string concreta",',
+    '      "categoria": "string",',
+    '      "descripcion": "string literal sin inventar subtipos",',
     '      "cantidad_total": 1,',
-    '      "unidad": "páginas|modelos|trabajos|sesiones|tarea",',
+    '      "unidad": "hojas|ejercicios|sesiones|bloques|tarea",',
     '      "fecha_limite": "YYYY-MM-DD o null",',
     '      "dia_preferido": "YYYY-MM-DD o null",',
     '      "notas": "string opcional"',
     '    }',
     '  ],',
     '  "items_ya_hechos_descartar": ["string"],',
+    '  "dudas_criticas": [],',
     '  "eventos_nuevos_calendar": []',
     '}'
   ].join('\n');
@@ -237,10 +237,10 @@ export async function extraerInventarioPeticion(
     'LISTAS DE GOOGLE TASKS DISPONIBLES: ' + JSON.stringify(listasTasks),
     'EVENTOS YA EN CALENDAR: ' + JSON.stringify(eventosCalendar),
     '',
-    'MEMORIA DEL USUARIO (horarios de clase y contexto):',
+    'MEMORIA DEL USUARIO (solo horarios fijos, entregas fijas y preferencias; las cantidades del MENSAJE ACTUAL mandan siempre):',
     String(memoria || '').slice(0, 3500),
     '',
-    'MENSAJE DEL USUARIO (transcripción de voz o texto):',
+    'MENSAJE ACTUAL DEL USUARIO:',
     String(mensaje || '')
   ].join('\n');
 
@@ -279,7 +279,8 @@ export async function extraerInventarioPeticion(
     const parsed = JSON.parse(raw);
 
     const nItems = Array.isArray(parsed.items_pendientes) ? parsed.items_pendientes.length : 0;
-    console.log('📋 [EXTRACTOR] ' + (Date.now() - t0) + 'ms -> ' + nItems + ' ítems pendientes, lista=' + (parsed.lista_tasks_objetivo || '?'));
+    const nDudas = Array.isArray(parsed.dudas_criticas) ? parsed.dudas_criticas.length : 0;
+    console.log('📋 [EXTRACTOR] ' + (Date.now() - t0) + 'ms -> ' + nItems + ' ítems, ' + nDudas + ' dudas, lista=' + (parsed.lista_tasks_objetivo || '?'));
     return parsed;
   } catch (e) {
     console.warn('⚠️ Extractor falló, continuando directo:', (e && e.message) || e);
@@ -297,17 +298,15 @@ export async function auditarPlanEjecutado(
   const model = (process.env.LOCAL_LLM_MODEL || 'qwen3.5:9b').trim();
 
   const promptAuditor = [
-    'Eres un auditor estricto de planificación. Compara el INVENTARIO PENDIENTE del usuario contra las TAREAS REALMENTE CREADAS en Google Tasks.',
-    'Devuelve SOLO JSON válido con este formato exacto:',
-    '{"ok": true, "problemas": [], "instrucciones_correccion": ""}',
+    'Eres un auditor preciso de planificación. Compara el INVENTARIO PENDIENTE contra las TAREAS REALMENTE CREADAS.',
+    'Devuelve SOLO JSON válido: {"ok": true, "problemas": [], "instrucciones_correccion": ""}',
     '',
-    'Comprueba punto por punto:',
-    '1. COBERTURA: ¿Falta algún ítem de items_pendientes sin crear? (ej: figuras, fondos, transcribir audios, estudiar examen, preparar apuntes, trabajos individuales/grupales, TE, etc.).',
-    '2. SUMAS EXACTAS: Para cada ítem con cantidad_total > 1 (ej: 6 anatomía, 7 libres, 9 perspectiva, 5 modelos TA4), suma los números de las tareas creadas para ese bloque. Si falta aunque sea 1 página/unidad, repórtalo exactamente (ej: "Perspectiva suma 6 páginas y deben ser 9: faltan 3 páginas").',
-    '3. FECHAS LÍMITE Y DÍAS PREFERIDOS: ¿Alguna tarea quedó DESPUÉS de su fecha_limite? ¿Alguna con dia_preferido quedó en otro día?',
+    'REGLAS DE AUDITORÍA:',
+    '1. FORMATO ATÓMICO Y CONTEO EXACTO: El usuario prefiere 1 tarea individual por unidad (ej: "Tema A 1/6"..."6/6"). Cuenta cuántas tareas reales existen para cada ítem de items_pendientes (si alguna tarea agrupa varias unidades, suma esas unidades para no duplicar jamás). Reporta si faltan unidades O si se han duplicado.',
+    '2. COBERTURA: Reporta cualquier ítem pendiente que falte (incluidas sesiones de estudio antes de exámenes).',
+    '3. ANTICIPACIÓN Y FECHAS LÍMITE: Reporta si alguna tarea cayó DESPUÉS de su fecha_limite, o si un trabajo grande se puso el mismo día de su entrega teniendo días previos libres.',
     '4. HORARIO HOY: Si horaNum >= 21, no debe haber tareas de trabajo puestas en hoyIso.',
-    '5. Si TODO cumple (o las diferencias son mínimas de redacción sin faltar ítems ni unidades ni pasarse de fecha), devuelve {"ok": true, "problemas": [], "instrucciones_correccion": ""}.',
-    '6. Si falta algo o hay fechas mal, pon "ok": false, enumera cada fallo concreto en "problemas" y redacta en "instrucciones_correccion" exactamente qué tareas crear o mover (sin borrar las que ya están bien).'
+    '5. Si todo cuadra sin omisiones, duplicados ni fechas fuera de plazo, devuelve {"ok": true, "problemas": [], "instrucciones_correccion": ""}.'
   ].join('\n');
 
   const userContent = [
