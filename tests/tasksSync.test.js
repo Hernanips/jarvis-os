@@ -1,3 +1,4 @@
+import { database } from './helpers/tasksDatabase.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -10,42 +11,6 @@ const local = {id: randomUUID(), user_id: user, google_task_id: 'g1', titulo: 'H
   inicio_planificado: '2026-12-09T08:00:00.000Z', creacion_pendiente: false, updated_at: '1'}
 const remote = {id: 'g1', title: 'Historia', lista: 'clases', due: '2026-12-09T00:00:00Z', status: 'needsAction'}
 
-function database(initial = [local]) {
-  const records = structuredClone(initial)
-  let version = 1
-  function from(name) {
-    assert.equal(name, 'tasks_state')
-    const filters = []
-    let update, insert, unique, single = false, limit = Infinity
-    return {
-      select() { return this },
-      eq(key, value) { filters.push(r => r[key] === value); return this },
-      gt(key, value) { filters.push(r => r[key] > value); return this },
-      limit(n) { limit = n; return this },
-      order(key) { assert.equal(key, 'id'); return this },
-      maybeSingle() { single = true; return this },
-      upsert(row, options) { insert = row; unique = options.onConflict.split(','); return this },
-      update(patch) { update = patch; return this },
-      then(resolve, reject) {
-        try {
-          let found = records.filter(r => filters.every(f => f(r))).sort((a,b) => a.id.localeCompare(b.id)).slice(0,limit)
-          if (insert) {
-            found = []
-            if (!records.some(r => unique.every(k => r[k] === insert[k]))) {
-              const row = {id: randomUUID(), estado: 'pending', updated_at: String(++version), ...insert}
-              records.push(row)
-              found.push(row)
-            }
-          }
-          if (update) for (const r of found) Object.assign(r, update, {updated_at: String(++version)})
-          if (single) assert.ok(found.length <= 1)
-          resolve({data: structuredClone(single ? found[0] ?? null : found), error: null})
-        } catch (error) { reject(error) }
-      },
-    }
-  }
-  return {from, records}
-}
 
 test('completar en el móvil actualiza solo al propietario y la segunda lectura no cambia nada', async () => {
   const other = {...local, id: randomUUID(), user_id: randomUUID()}
@@ -60,7 +25,7 @@ test('completar en el móvil actualiza solo al propietario y la segunda lectura 
 })
 
 test('mover o quitar la fecha desde Google conserva la entrega académica', async () => {
-  const db = database()
+  const db = database([local])
   for (const day of ['2026-12-11', null]) {
     const {estado} = await reconciliarDesdeGoogle(db, user, [{...remote, due: day && day + 'T00:00:00Z'}])
     assert.equal(estado[0].fecha_planificada, day)
@@ -71,7 +36,7 @@ test('mover o quitar la fecha desde Google conserva la entrega académica', asyn
 
 test('solo una lectura completa o una baja explícita permite detectar borrados', async () => {
   for (const snapshot of [[], {tasks: [{id:'g1', deleted:true}], complete:false}]) {
-    const db = database()
+    const db = database([local])
     await reconciliarDesdeGoogle(db, user, {tasks:[], complete:false})
     assert.equal(db.records[0].estado, 'pending')
     await reconciliarDesdeGoogle(db, user, snapshot)
@@ -86,7 +51,7 @@ function approved() {
 }
 
 test('aplicar el diff real dos veces emite un POST y un PATCH por ID', async () => {
-  const db = database(), calls = [], diff = approved()
+  const db = database([local]), calls = [], diff = approved()
   assert.equal(diff.toCreate.length, 1)
   assert.equal(diff.toMove.length, 1)
   async function google(action, args) {
