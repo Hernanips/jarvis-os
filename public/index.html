@@ -143,6 +143,7 @@
     </div>
 
     <div class="input-wrapper">
+        <label class="plan-mode"><input type="checkbox" id="planMode"> Preparar un plan</label>
         <div class="input-area" id="inputArea">
             <textarea id="userInput" rows="1" placeholder="Mensaje a Jarvis..."></textarea>
             <div class="waveform-slot" id="waveformBars"></div>
@@ -168,11 +169,17 @@
 
     <script>
       (function () {
-        const LOCAL_API = 'https://nzxt.tail754582.ts.net/api';
+        // Local static frontend and Node backend may run on different ports.
+        // Deployed pages always use their own /api, including Vercel Preview.
+        if (!['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) return;
+        const port = localStorage.getItem('jarvis_local_api_port');
+        if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) return;
+        const localApi = new URL('/api', location.origin);
+        localApi.port = port;
         const origFetch = window.fetch.bind(window);
         window.fetch = (input, init) => {
           if (typeof input === 'string' && (input === '/api' || input.startsWith('/api?'))) {
-            return origFetch(LOCAL_API + input.slice(4), init);
+            return origFetch(localApi.href + input.slice(4), init);
           }
           return origFetch(input, init);
         };

@@ -1,0 +1,140 @@
+const zone = 'Europe/Madrid';
+const dayKey = new Intl.DateTimeFormat('sv-SE', { timeZone: zone });
+const dayLabel = new Intl.DateTimeFormat('es-ES', { timeZone: zone, dateStyle: 'full' });
+const hour = new Intl.DateTimeFormat('es-ES', { timeZone: zone, timeStyle: 'short' });
+
+function append(parent, tag, text) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  parent.appendChild(node);
+  return node;
+}
+
+function button(parent, text, click) {
+  const node = append(parent, 'button', text);
+  node.type = 'button';
+  node.addEventListener('click', click);
+  return node;
+}
+
+function dayText(day) {
+  return dayLabel.format(new Date(day + 'T12:00:00Z'));
+}
+
+function title(row) {
+  return (row.title || row.titulo || row.id) + (row.unit ? ' · ' + row.unit : '');
+}
+
+function changeText(entry) {
+  const edits = entry.cambios || {};
+  const details = [];
+  if (entry.importada) details.push('añadida desde Google');
+  if (edits.estado) details.push(({ completed: 'completada', deleted: 'eliminada', pending: 'pendiente' })[edits.estado]);
+  if (Object.hasOwn(edits, 'fecha_planificada')) details.push(edits.fecha_planificada ? 'movida al ' + dayText(edits.fecha_planificada) : 'fecha retirada');
+  if (edits.titulo) details.push('título actualizado');
+  if (edits.lista) details.push('lista actualizada');
+  return details.join(' · ') || 'actualizada';
+}
+
+function conflictText(c) {
+  if (c.reason === 'dependency') return 'Dependencias pendientes: ' + c.dependencies.join(', ');
+  if (c.reason === 'fragmentation') return 'Necesita un hueco continuo de ' + c.requiredMinutes + ' min.';
+  const hours = Math.floor(c.missingMinutes / 60), minutes = c.missingMinutes % 60;
+  return 'Faltan ' + [hours && hours + ' h', minutes && minutes + ' min'].filter(Boolean).join(' ') + '.';
+}
+
+export function mostrarPropuesta(card, data, { apply, revise }) {
+  card.classList.add('plan-card');
+  const { diff, planId } = data;
+  const questions = data.questions ?? diff.questions ?? [];
+  const conflicts = data.conflicts ?? diff.conflicts ?? [];
+  append(card, 'h3', 'Propuesta de planificación');
+  append(card, 'p', diff.toCreate.length + ' por crear · ' + diff.toMove.length + ' por mover');
+  const names = new Map([...diff.unchanged, ...diff.toCreate, ...diff.toMove].map(t => [t.id, title(t)]));
+  const rows = [...diff.toCreate.map(task => ({ task, action: 'Crear' })), ...diff.toMove.map(task => ({ task, action: 'Mover' }))];
+  rows.sort((a,b) => Date.parse(a.task.start) - Date.parse(b.task.start));
+  let currentDay, list;
+  for (const { task, action } of rows) {
+    const start = new Date(task.start), day = dayKey.format(start);
+    if (day !== currentDay) {
+      append(card, 'h4', dayText(day));
+      list = append(card, 'ul', '');
+      currentDay = day;
+    }
+    const item = append(list, 'li', action + ' · ' + hour.format(start) + '–' + hour.format(new Date(task.end)) + ' · ' + title(task));
+    if (task.due_date) append(item, 'small', 'Entrega el ' + dayText(task.due_date));
+  }
+  function section(label, lines) {
+    if (!lines.length) return;
+    append(card, 'h4', label);
+    const ul = append(card, 'ul', '');
+    for (const line of lines) append(ul, 'li', line);
+  }
+  section('Cambios en Google Tasks', (data.cambiosExternos?.cambios ?? []).map(e =>
+    (e.cambios?.titulo || names.get(e.id) || e.id) + ' · ' + changeText(e)));
+  section('Por aclarar', questions);
+  section('Conflictos', conflicts.map(c => (names.get(c.id) || c.id) + ' · ' + conflictText(c)));
+
+  const status = append(card, 'p', '');
+  status.setAttribute('role','status');
+  const actions = append(card, 'div', '');
+  actions.className = 'plan-actions';
+  let timer, applying = false;
+  function discard() {
+    clearTimeout(timer);
+    card.replaceChildren();
+    append(card, 'p', 'Propuesta descartada.');
+  }
+  function reviseButton() {
+    button(actions, 'Revisar petición', () => { discard(); revise(); });
+  }
+  function blocked(message) {
+    clearTimeout(timer);
+    actions.replaceChildren();
+    status.textContent = message;
+    reviseButton();
+    button(actions, 'Descartar', discard);
+  }
+  if (questions.length || conflicts.length || !planId || !rows.length) {
+    blocked(questions.length || conflicts.length ? 'Resuelve los puntos pendientes y vuelve a pedir el plan.' :
+      !rows.length ? 'No hay tareas que crear o mover.' : 'Falta una propuesta aplicable. Vuelve a pedir el plan.');
+    return;
+  }
+  // Only for the countdown. The backend verifies the signature, user and expiry.
+  let expires;
+  try {
+    const payload = planId.split('.')[0].replace(/-/g,'+').replace(/_/g,'/');
+    expires = JSON.parse(atob(payload)).expires;
+  } catch { /* Invalid previews cannot be applied. */ }
+  const expire = () => blocked('La propuesta ha caducado. Pide una nueva para actualizar tareas y horarios.');
+  if (!Number.isFinite(expires) || expires <= Date.now()) { expire(); return; }
+  function armExpiry() { timer = setTimeout(expire, Math.max(0,expires - Date.now())); }
+  status.textContent = 'Disponible hasta las ' + hour.format(expires) + ' (Madrid).';
+  const applyButton = button(actions, 'Aplicar plan', async () => {
+    if (applying) return;
+    if (Date.now() >= expires) { expire(); return; }
+    applying = true;
+    clearTimeout(timer);
+    for (const b of actions.children) b.disabled = true;
+    status.textContent = 'Aplicando el plan…';
+    try {
+      const { receipts } = await apply(planId);
+      if (!Array.isArray(receipts)) throw new Error('No se han recibido los recibos de Google Tasks.');
+      actions.replaceChildren();
+      status.textContent = 'Plan aplicado.';
+      section('Recibos de Google Tasks', receipts.map(r =>
+        [r.titulo, r.fecha_planificada && dayText(r.fecha_planificada), r.google_task_id].filter(Boolean).join(' · ')));
+    } catch (e) {
+      if (e.status === 409 || Date.now() >= expires) { expire(); return; }
+      if (e.status === 400) { blocked('La propuesta ya no es válida. Vuelve a pedir el plan.'); return; }
+      status.textContent = 'No se pudo confirmar la aplicación. ' + e.message;
+      applyButton.textContent = 'Reintentar aplicación';
+      for (const b of actions.children) b.disabled = false;
+      if (actions.children.length === 2) reviseButton();
+      applying = false;
+      armExpiry();
+    }
+  });
+  button(actions, 'Descartar', discard);
+  armExpiry();
+}

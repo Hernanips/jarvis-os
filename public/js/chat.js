@@ -10,6 +10,26 @@ import { estaGrabando, finalizarAudioYTranscribir } from './voice.js';
 import { abrirModalMemorias } from './memory.js';
 import { leerSiActivo, hablarTexto, detenerVoz } from './tts.js';
 import { adjuntarDocCards } from './docsViewer.js';
+import { mostrarPropuesta } from './planCard.js';
+
+function headersApi(session) {
+  return {
+    'Content-Type': 'application/json',
+    'Authorization': 'Bearer ' + session.access_token,
+    'X-Google-Token': session.provider_token || localStorage.getItem('jarvis_google_token') || '',
+    'X-Google-Refresh-Token': session.provider_refresh_token || localStorage.getItem('jarvis_google_refresh_token') || ''
+  };
+}
+
+async function aplicarPlan(planId) {
+  const session = await obtenerSesionActiva();
+  if (!session) throw new Error('Inicia sesión para continuar.');
+  const res = await fetch('/api', { method:'POST', headers:headersApi(session),
+    body:JSON.stringify({ mode:'plan_apply', planId }) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(typeof data.error === 'string' ? data.error : 'Error HTTP ' + res.status), {status:res.status});
+  return data;
+}
 
 export function ajustarAlturaInput() {
   const userInput = document.getElementById('userInput');
@@ -397,6 +417,23 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
 
   const text = (textoForzado !== null ? textoForzado : userInput.value).trim();
   if (!text) return;
+  const planMode = document.getElementById('planMode');
+  const preview = planMode.checked || /^(?:planif[ií]ca(?:me)?|replanifica|prep[aá]rame un plan|hazme un plan)\b/i.test(text);
+  const revise = () => {
+    planMode.checked = true;
+    userInput.value = text;
+    ajustarAlturaInput();
+    userInput.focus();
+  };
+  const previewError = () => {
+    const el = agregarMensajeChat('No se pudo preparar la propuesta. ');
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'msg-edit-save';
+    retry.textContent = 'Volver a pedirla';
+    retry.addEventListener('click', revise);
+    el.appendChild(retry);
+  };
 
   vibrar(14);
   detenerVoz();
@@ -436,22 +473,14 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
     chatBox.appendChild(loadingDiv);
     chatBox.scrollTop = chatBox.scrollHeight;
 
-    const googleToken = sesionActiva.provider_token || localStorage.getItem('jarvis_google_token') || '';
-    const googleRefreshToken = sesionActiva.provider_refresh_token || localStorage.getItem('jarvis_google_refresh_token') || '';
-
-    const payloadBody = { message: text, history: state.historial };
+    const payloadBody = preview ? {mode:'plan_preview', message:text} : { message: text, history: state.historial };
     if (opciones && opciones.truncateFromIso) {
       payloadBody.truncateFromIso = opciones.truncateFromIso;
     }
 
     const res = await fetch('/api', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + sesionActiva.access_token,
-        'X-Google-Token': googleToken,
-        'X-Google-Refresh-Token': googleRefreshToken
-      },
+      headers: headersApi(sesionActiva),
       body: JSON.stringify(payloadBody)
     });
 
@@ -469,6 +498,7 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
     }
 
     if (!res.ok) {
+      if (preview) { previewError(); return; }
       const msgError = data.error || (res.status === 504
         ? 'Tiempo de espera agotado (504). El servidor tardó demasiado en completar todas las acciones.'
         : 'Error del servidor (HTTP ' + res.status + ').');
@@ -480,6 +510,12 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
       userMsgEl.dataset.serverCreatedAt = data.turnCreatedAt;
     }
 
+    if (data.diff) {
+      planMode.checked = false;
+      mostrarPropuesta(agregarMensajeChat(''), data, {apply:aplicarPlan, revise});
+      return;
+    }
+    if (preview) { previewError(); return; }
     const reply = data.reply || data.error || 'Sin respuesta del servidor.';
     const recibosHtml = renderizarRecibosHtml(data.actions);
 
@@ -498,7 +534,8 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
     if (state.historial.length > 10) state.historial = state.historial.slice(-10);
   } catch (err) {
     document.getElementById(loadingId)?.remove();
-    agregarMensajeChat('Error de conexión: ' + escapeHtml(err.message), { esError: true });
+    if (preview) previewError();
+    else agregarMensajeChat('Error de conexión: ' + escapeHtml(err.message), { esError: true });
   } finally {
     setEstadoGenerando(false);
     chatBox.scrollTop = chatBox.scrollHeight;
