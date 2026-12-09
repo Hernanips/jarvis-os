@@ -29,7 +29,7 @@ function scenario({newItems = [item], dudas_criticas = []} = {}) {
         assert.doesNotMatch(body, /Historia|PRIVADO|obsoleta/)
         assert.match(body, /Inglés/)
         if (new URL(url).hostname === 'generativelanguage.googleapis.com') return {ok:false, status:429}
-        return {ok:true, json:async () => ({choices:[{message:{content:JSON.stringify({newItems, dudas_criticas})}}]})}
+        return {ok:true, json:async () => ({choices:[{message:{content:JSON.stringify({newItems, dudas_criticas, replanTaskIds:[rows[1].id]})}}]})}
       },
     },
     async ejecutarAccionGoogleFn(action, args) {
@@ -47,7 +47,7 @@ function scenario({newItems = [item], dudas_criticas = []} = {}) {
     },
   }
   return {google, db, writes, rows,
-    prepare: () => prepararPropuestaPlan({mensaje:'Planifica las tareas', userId, contexto, deps}),
+    prepare: () => prepararPropuestaPlan({mensaje:'Planifica la traducción y reprograma Inglés', userId, contexto, deps}),
     apply: diffPlan => aplicarPropuestaPlan({userId, diffPlan, deps})}
 }
 

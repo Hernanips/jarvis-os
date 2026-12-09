@@ -74,10 +74,11 @@ function rank(priority = 'medium') {
  * Supply stable item IDs for cross-item dependencies. Anonymous items use
  * their input position as a preview ID. A group dependency requires all units.
  * busyBlocks are external commitments, excluding the tasks being planned.
+ * Only pending tasks named in replanTaskIds with a known duration may move.
  * A task already in progress stays in place. Completed dependencies are satisfied.
  * Defaults: 09:00–21:00, cutoff 21:00, seven days or through the last supplied date.
  */
-export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = [],
+export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = [], replanTaskIds = [],
   dudas_criticas = [], config = {}}) {
   const diff = {toCreate: [], toMove: [], unchanged: [], conflicts: [], questions: [...dudas_criticas]}
   function finish() {
@@ -96,6 +97,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   const lead = integer(config.leadDays ?? 2, 1, 3)
   const large = integer(config.largeTaskMinutes ?? 120, 1)
   const ids = new Set()
+  const selected = new Set(replanTaskIds), preservedBlocks = []
   const groups = new Map(), done = new Map(), jobs = []
   let last = shift(today, 6)
   function register(id) {
@@ -117,6 +119,15 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     }
     if (row.status !== 'pending') throw new TypeError('Estado desconocido')
     const minutes = row.estimated_minutes_per_unit ?? (row.start && row.end && (instant(row.end) - instant(row.start)))
+    if (!selected.has(row.id) || !minutes) {
+      diff.unchanged.push(row)
+      if (row.start && row.end) {
+        const block = interval(row)
+        preservedBlocks.push(block)
+        if (block[1] > current) done.set(row.id, block[1])
+      }
+      continue
+    }
     job(row, row.id, minutes, true, minutes >= large)
   }
   const sourceIds = new Set(newItems.map(item => item.id).filter(id => id != null))
@@ -145,8 +156,10 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     const start = Math.max(Math.ceil(current), boundary(day, opening, false))
     const end = boundary(day, closing, true)
     let slots = start < end ? [[start, end]] : []
+    for (const [a, b] of preservedBlocks) slots = cut(slots, Math.floor(a), Math.ceil(b))
+    const used = Math.max(0, end - start) - slots.reduce((sum,[a,b]) => sum + b - a, 0)
     for (const [a, b] of occupied) slots = cut(slots, Math.floor(a), Math.ceil(b))
-    days.push({day, slots, used: 0})
+    days.push({day, slots, used})
   }
   for (const j of jobs) {
     j.deps = (j.row.dependencies ?? []).flatMap(id => groups.get(id) ?? [id])

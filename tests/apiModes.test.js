@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { database } from './helpers/tasksDatabase.js'
 
@@ -8,7 +8,7 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   // The production client imports dotenv/config. Point it at the empty template.
   const settings = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
     SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
-    VERCEL:'1',LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'',GEMINI_MODEL:'models/plan',
+    VERCEL:'1',LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'',GEMINI_MODEL:'models/gemini-3.8-flash',
     GEMINI_API_KEY:'fixture',GOOGLE_CLIENT_SECRET:'fixture',STT_PROVIDER:'groq',GROQ_API_KEY:'fixture',GROQ_STT_MODEL:'whisper-test'}
   for (const [k,v] of Object.entries(settings)) {
     const old = process.env[k]
@@ -17,13 +17,23 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   }
   const userId = randomUUID(), posts = []
   const googleMethods = []
+  const backlog = Array.from({length:16}, (_, i) => ({
+    id:randomUUID(), user_id:userId, google_task_id:'old-'+i, lista:'backlog', estado:'pending',
+    titulo:['Vender en Vinted/Wallapop','Organizar armario','Menús'][i] ?? 'Pendiente '+i,
+    minutos_estimados:null, fecha_planificada:null, creacion_pendiente:false
+  }))
+  const db = database(backlog)
   const dictado = 'Organízame esto a partir de mañana jueves 10: a las 11:30 tengo que ir a secretaría a que me verifiquen la nota del grado superior (calcula unos 45 minutos), mañana también quiero terminar mi parte del trabajo de Color (calcula unas 2 horas, entrega el 15) y necesito comprar una carpeta para la entrega de Fundamentos del Dibujo del miércoles 16 (unos 30 minutos).'
   t.mock.method(globalThis,'fetch',async (url,init) => {
     if (new URL(url).hostname.endsWith('googleapis.com') && !url.includes('generativelanguage')) googleMethods.push(init.method)
-    if (url.includes('calendarList') || url.includes('users/@me/lists?')) return Response.json({})
-    if (url.includes('/models/plan:')) {
+    if (url.includes('calendarList')) return Response.json({})
+    if (url.includes('users/@me/lists?')) return Response.json({items:[{id:'backlog',title:'Personal'}]})
+    if (url.includes('/lists/backlog/tasks?')) return Response.json({items:backlog.map(r =>
+      ({id:r.google_task_id,title:r.titulo,status:'needsAction'}))})
+    if (url.includes('/models/gemini-3.8-flash:')) {
       const request = JSON.parse(init.body)
       assert.equal(request.generationConfig.responseMimeType,'application/json')
+      assert.doesNotMatch(request.contents[0].parts[0].text,/Vinted|Organizar armario|Menús/)
       const items = request.contents[0].parts[0].text.includes('secretaría') ?
         [['Secretaría',45],['Trabajo de Color',120],['Comprar carpeta',30]] : [['Repasar',20]]
       const text = JSON.stringify({newItems:items.map(([title,minutes]) => ({
@@ -39,7 +49,7 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   const {supabase} = await import('../src/config/clients.js')
   const {default:handler} = await import('../api/index.js')
   t.mock.method(supabase.auth,'getUser',async () => ({data:{user:{id:userId}}}))
-  t.mock.method(supabase,'from',database().from)
+  t.mock.method(supabase,'from',db.from)
   async function post(body,auth = true) {
     const res = {status(code) { this.code = code; return this },json(payload) { this.payload = payload; return this }}
     const headers = auth ? {authorization:'Bearer test','x-google-token':'fixture'} : {}
@@ -51,7 +61,12 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     assert.equal(automatic.code,200)
     assert.equal(automatic.payload.mode,'plan_preview')
     assert.deepEqual(automatic.payload.diff.toCreate.map(r => r.title).sort(),['Comprar carpeta','Secretaría','Trabajo de Color'])
-    assert.ok(automatic.payload.planId)
+    const [payload, signature] = automatic.payload.planId.split('.')
+    assert.equal(signature,createHmac('sha256',settings.GOOGLE_CLIENT_SECRET).update('jarvis:plan:v1:'+payload).digest('base64url'))
+    assert.deepEqual(JSON.parse(Buffer.from(payload,'base64url')).diff.toCreate,automatic.payload.diff.toCreate)
+    assert.deepEqual(automatic.payload.diff.toMove,[])
+    assert.deepEqual(automatic.payload.diff.unchanged.map(r => r.id).sort(),backlog.map(r => r.id).sort())
+    assert.deepEqual(db.records,backlog)
     assert.deepEqual(automatic.payload.questions,[])
     assert.deepEqual(automatic.payload.conflicts,[])
     assert.ok(googleMethods.length >= 2 && googleMethods.every(method => method === 'GET'))

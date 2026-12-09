@@ -33,12 +33,6 @@ export async function prepararPropuestaPlan({mensaje, userId, contexto, deps}) {
   const input = await extraerPlanificacion(mensaje, {...contexto, existingTasks}, deps.llm)
   if (input.error) return {diff: null, cambiosExternos: resumen, questions: [], conflicts: [], providerUsed: null, error: input.error}
 
-  // Imported Google tasks can have a date but no duration. A preview must not invent one.
-  for (const task of existingTasks) {
-    if (task.status === 'pending' && !task.estimated_minutes_per_unit) {
-      input.dudas_criticas.push('¿Cuántos minutos necesitas para «' + task.title + '»?')
-    }
-  }
   const diff = {...planTasks(input), plan_id: randomUUID(), user_id: userId}
   return {diff, cambiosExternos: resumen, questions: diff.questions, conflicts: diff.conflicts, providerUsed: input.providerUsed}
 }

@@ -6,7 +6,7 @@ import {planTasks} from '../src/services/planner.js'
 const now = '2026-12-09T08:00:00+01:00'
 const env = {LLM_PRIMARY_PROVIDER: 'gemini', LLM_FALLBACK_PROVIDER: 'groq',
   GEMINI_MODEL: 'mock-primary', GROQ_MODEL: 'mock-backup', GEMINI_API_KEY: 'key-one', GROQ_API_KEY: 'key-two'}
-const mensaje = 'Tengo dos ejercicios de historia de diez minutos cada uno.'
+const mensaje = 'Reprograma Repasar antes de mis dos ejercicios de historia de diez minutos cada uno.'
 const secret = 'dato-privado-de-prueba'
 const context = {now, historial: [secret], tokens: {refresh: secret}, drive: [{notes: secret}], peso: secret,
   tablaCalendario: '- 2026-12-09 = miércoles (HOY)\n' + secret,
@@ -16,7 +16,7 @@ const context = {now, historial: [secret], tokens: {refresh: secret}, drive: [{n
   config: {cutoff: '21:00', informe: secret}}
 const extraction = {newItems: [{id:'ejercicio', title:'Ejercicio de historia', quantity:2,
   estimated_minutes_per_unit:10, estimated:false, due_date:'2026-12-10', preferred_date:null,
-  priority:'medium', dependencies:['otra']}], dudas_criticas:[]}
+  priority:'medium', dependencies:['otra']}], replanTaskIds:['otra'], dudas_criticas:[]}
 const answer = (provider, content = extraction) => ({ok:true, json: async () => provider === 'gemini' ?
   {candidates:[{content:{parts:[{text:JSON.stringify(content)}]}}]} :
   {choices:[{message:{content:JSON.stringify(content)}}]}})

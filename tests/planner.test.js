@@ -53,12 +53,25 @@ test('replanifica solo las dos pendientes vencidas y conserva el resto', () => {
   }))
   existingTasks.push({id: 'otra', status: 'pending', ...block('09:00','10:00')})
   const before = structuredClone(existingTasks)
-  const diff = run({existingTasks})
+  const diff = run({existingTasks, replanTaskIds:['pendiente-a','pendiente-b']})
   assert.deepEqual(existingTasks, before)
   assert.deepEqual(diff.unchanged, [before[0], before[3]])
   assert.deepEqual(diff.toMove.map(r => r.id), ['pendiente-a','pendiente-b'])
   assert.ok(diff.toMove.every(r => Date.parse(r.start) >= Date.parse(now)))
   checkIntervals([...diff.toMove, before[3]])
+})
+
+test('una pendiente seleccionada sin duración no impide crear y se respetan las reservas ajenas', () => {
+  const existingTasks = [
+    {id:'sin-minutos',status:'pending',estimated_minutes_per_unit:null},
+    {id:'reservada',status:'pending',...block('09:00','10:00')},
+  ]
+  const diff = run({existingTasks,replanTaskIds:['sin-minutos'],newItems:[item('nueva',1,{preferred_date:day})]})
+  assert.deepEqual(diff.unchanged,existingTasks)
+  assert.deepEqual(diff.questions,[])
+  assert.deepEqual(diff.toMove,[])
+  assert.equal(diff.toCreate.length,1)
+  checkIntervals([existingTasks[1],diff.toCreate[0]])
 })
 
 test('el corte nocturno incluye exactamente las 21:00 de Madrid', () => {

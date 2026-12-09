@@ -46,7 +46,7 @@ test('solo una lectura completa o una baja explícita permite detectar borrados'
 
 function approved() {
   return planTasks({now:'2026-12-10T08:00:00+01:00',
-    existingTasks:[{id:local.id, title:local.titulo, status:'pending', estimated_minutes_per_unit:30}],
+    replanTaskIds:[local.id], existingTasks:[{id:local.id, title:local.titulo, status:'pending', estimated_minutes_per_unit:30}],
     newItems:[{id:'tema', title:'Repasar tema', quantity:1, estimated_minutes_per_unit:30}]})
 }
 

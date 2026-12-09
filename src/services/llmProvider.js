@@ -2,7 +2,9 @@ import { llamarOllamaLocal, transcribirAudioLocal } from './localLlm.js'
 
 const instruction = [
   'Extrae solo las tareas nuevas del mensaje actual. No repartas tareas ni calcules horarios.',
-  'Usa Europe/Madrid. Devuelve únicamente JSON con newItems y dudas_criticas (array de preguntas).',
+  'Usa Europe/Madrid. Devuelve JSON con newItems, replanTaskIds y dudas_criticas (array de preguntas).',
+  'En replanTaskIds incluye solo IDs existentes que el usuario pida reprogramar. Para tareas nuevas usa [].',
+  'No dupliques en newItems las tareas que se reprograman. No preguntes por duraciones del inventario existente.',
   'Cada ítem tiene id único, title, quantity y estimated_minutes_per_unit (enteros positivos),',
   'estimated (true para una duración inferida), due_date y preferred_date (YYYY-MM-DD o null),',
   'priority (high, medium o low) y dependencies (IDs). Conserva cantidades y dependencias.',
@@ -20,6 +22,7 @@ const planSchema = strictObject({
     estimated:{type:'boolean'}, due_date:nullableDate, preferred_date:nullableDate,
     priority:{type:'string',enum:['high','medium','low']}, dependencies:{type:'array',items:{type:'string'}}
   })},
+  replanTaskIds:{type:'array',items:{type:'string'}},
   dudas_criticas:{type:'array',items:{type:'string'}}
 })
 const dayPattern = /^\d{4}-\d{2}-\d{2}$/
@@ -58,14 +61,22 @@ export function minimizarContextoPlanificacion(raw = {}) {
   if (isDay(config.endDate)) limits.endDate = config.endDate
   const tasks = raw.existingTasks ?? raw.tareasPendientes ?? []
   const blocks = raw.busyBlocks ?? raw.bloquesOcupados ?? []
+  const mensaje = cleanText(raw.mensaje)
+  const mentioned = mensaje.toLocaleLowerCase('es')
+  function relevantTask(t) {
+    if ((t.status ?? t.estado) !== 'pending') return false
+    const title = cleanText(t.title ?? t.titulo).toLocaleLowerCase('es')
+    return positive(t.estimated_minutes_per_unit ?? t.minutos_estimados) ||
+      (isInstant(t.start) && isInstant(t.end)) || (title && mentioned.includes(title))
+  }
   return {
-    mensaje: cleanText(raw.mensaje), now: isInstant(raw.now) ? raw.now : null,
+    mensaje, now: isInstant(raw.now) ? raw.now : null,
     tablaCalendario: calendarDates(raw.tablaCalendario),
     busyBlocks: blocks.map(({start, end}) => {
       if (!isInstant(start) || !isInstant(end) || Date.parse(start) >= Date.parse(end)) throw new Error('Bloque inválido')
       return {start, end}
     }),
-    tareasPendientes: tasks.filter(t => (t.status ?? t.estado) === 'pending').map(t => ({
+    tareasPendientes: tasks.filter(relevantTask).map(t => ({
       id: cleanText(t.id), title: cleanText(t.title ?? t.titulo),
       due_date: isDay(t.due_date ?? t.fecha_limite) ? t.due_date ?? t.fecha_limite : null,
     })),
@@ -103,7 +114,10 @@ function normalize(raw, existingIds) {
     }
     return out
   })
-  return {newItems, dudas_criticas: parsed.dudas_criticas.map(q => q.trim())}
+  const requested = parsed.replanTaskIds ?? []
+  if (!Array.isArray(requested) || !requested.every(id => typeof id === 'string')) invalid()
+  const replanTaskIds = existingIds.filter(id => requested.includes(id))
+  return {newItems, replanTaskIds, dudas_criticas: parsed.dudas_criticas.map(q => q.trim())}
 }
 
 function httpFault(status) {

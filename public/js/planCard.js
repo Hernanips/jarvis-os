@@ -43,9 +43,20 @@ function conflictText(c) {
   return 'Faltan ' + [hours && hours + ' h', minutes && minutes + ' min'].filter(Boolean).join(' ') + '.';
 }
 
+export function esPropuestaPlan(data) {
+  return data.mode === 'plan_preview' || Boolean(data.diff) || Object.hasOwn(data,'planId');
+}
+
+export function mostrarSiEsPropuesta(data, crearTarjeta, handlers, manual = false) {
+  if (!manual && !esPropuestaPlan(data)) return false;
+  mostrarPropuesta(crearTarjeta(), data, handlers);
+  return true;
+}
+
 export function mostrarPropuesta(card, data, { apply, revise }) {
   card.classList.add('plan-card');
-  const { diff, planId } = data;
+  const { planId } = data;
+  const diff = {toCreate:[], toMove:[], unchanged:[], ...data.diff};
   const questions = data.questions ?? diff.questions ?? [];
   const conflicts = data.conflicts ?? diff.conflicts ?? [];
   append(card, 'h3', 'Propuesta de planificación');

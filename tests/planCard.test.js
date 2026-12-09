@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { mostrarPropuesta } from '../public/js/planCard.js';
+import { mostrarPropuesta, mostrarSiEsPropuesta } from '../public/js/planCard.js';
 
 class Element {
   children = [];
@@ -44,6 +44,21 @@ test('agrupa por día de Madrid, muestra entrega y cambios móviles y solo permi
   await pending;
   assert.equal(card.nodes().some(n => n.tag === 'button'),false);
   assert.ok(card.nodes().some(n => n.textContent.includes('google-id')));
+});
+
+test('el chat renderiza una propuesta con preguntas incluso sin diff ni firma', t => {
+  globalThis.document = {createElement:tag => new Element(tag)};
+  t.after(() => { delete globalThis.document; });
+  const question = '¿Cuál es la fecha de entrega?';
+  for (const extra of [{}, {diff:{toCreate:[],toMove:[],unchanged:[]}}]) {
+    const card = new Element('section');
+    const handled = mostrarSiEsPropuesta({mode:'plan_preview',planId:null,questions:[question],...extra},
+      () => card, {apply:assert.fail,revise() {}});
+    assert.equal(handled,true);
+    assert.ok(card.nodes().some(n => n.textContent.includes(question)));
+    assert.equal(card.button('Aplicar plan'),undefined);
+    assert.ok(card.button('Descartar'));
+  }
 });
 
 test('bloquea dudas, conflictos, ausencia de firma y propuestas caducadas', t => {

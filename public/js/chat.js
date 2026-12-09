@@ -11,7 +11,7 @@ import { estaGrabando, finalizarAudioYTranscribir } from './voice.js';
 import { abrirModalMemorias } from './memory.js';
 import { leerSiActivo, hablarTexto, detenerVoz } from './tts.js';
 import { adjuntarDocCards } from './docsViewer.js';
-import { mostrarPropuesta } from './planCard.js';
+import { esPropuestaPlan, mostrarSiEsPropuesta } from './planCard.js';
 
 function headersApi(session) {
   return {
@@ -498,10 +498,9 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
       return;
     }
 
-    const planResponse = preview || data.mode === 'plan_preview' || Boolean(data.diff || data.planId);
     if (!res.ok || data.error) {
       const msgError = formatearErrorApi(data.error,res.status);
-      if (planResponse) { previewError(msgError); return; }
+      if (preview || esPropuestaPlan(data)) { previewError(msgError); return; }
       agregarMensajeChat(escapeHtml(msgError), { esError: true });
       return;
     }
@@ -510,10 +509,8 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
       userMsgEl.dataset.serverCreatedAt = data.turnCreatedAt;
     }
 
-    if (planResponse) {
-      if (!data.diff) { previewError(); return; }
+    if (mostrarSiEsPropuesta(data, () => agregarMensajeChat(''), {apply:aplicarPlan, revise}, preview)) {
       planMode.setAttribute('aria-pressed', 'false');
-      mostrarPropuesta(agregarMensajeChat(''), data, {apply:aplicarPlan, revise});
       return;
     }
     const reply = data.reply || data.error || 'Sin respuesta del servidor.';
