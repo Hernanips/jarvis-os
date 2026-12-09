@@ -170,7 +170,7 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     try {
       const raw = await timedRequest(provider, payload, deps, timeoutMs)
       const extraction = normalize(raw, existingTasks.map(t => t.id))
-      return {now: minimal.now, busyBlocks: minimal.busyBlocks, config: minimal.config, existingTasks, ...extraction}
+      return {now: minimal.now, busyBlocks: minimal.busyBlocks, config: minimal.config, existingTasks, ...extraction, providerUsed: provider}
     } catch (failure) {
       attempts.push({provider, code: failure.retryable !== undefined ? failure.code : 'INVALID_RESPONSE'})
       if (!failure.retryable) break
