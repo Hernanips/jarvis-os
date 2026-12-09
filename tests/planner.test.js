@@ -1,0 +1,111 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {planTasks} from '../src/services/planner.js'
+
+const now = '2026-12-09T08:00:00+01:00'
+const day = '2026-12-09'
+const item = (id, quantity, extra = {}) => ({id, quantity, estimated_minutes_per_unit: 30,
+  estimated: true, due_date: '2026-12-15', dependencies: [], ...extra})
+const run = input => planTasks({now, ...input})
+const block = (start, end) => ({start: day + 'T' + start + ':00+01:00', end: day + 'T' + end + ':00+01:00'})
+function checkIntervals(rows) {
+  const sorted = rows.toSorted((a, b) => Date.parse(a.start) - Date.parse(b.start))
+  for (let i = 1; i < sorted.length; i++) assert.ok(Date.parse(sorted[i-1].end) <= Date.parse(sorted[i].start))
+}
+
+test('cinco unidades atómicas con duración, estimación y reparto equilibrado', () => {
+  const input = {newItems: [item('repaso', 5)]}
+  const diff = run(input)
+  assert.deepEqual(run(input), diff)
+  assert.deepEqual(diff.toCreate.map(r => r.unit), ['1/5','2/5','3/5','4/5','5/5'])
+  assert.equal(new Set(diff.toCreate.map(r => r.start.slice(0, 10))).size, 5)
+  for (const r of diff.toCreate) {
+    assert.equal(Date.parse(r.end) - Date.parse(r.start), 30 * 60000)
+    assert.equal(r.estimated, true)
+  }
+})
+
+test('veinte unidades desordenadas conservan cada origen y cada ID', () => {
+  const items = [item('tema-c', 7), item('tema-a', 4), item('tema-b', 9)]
+  const diff = run({newItems: items})
+  assert.equal(diff.toCreate.length, 20)
+  assert.equal(new Set(diff.toCreate.map(r => r.id)).size, 20)
+  for (const i of items) assert.equal(diff.toCreate.filter(r => r.source_id === i.id).length, i.quantity)
+  assert.deepEqual(diff.conflicts, [])
+  checkIntervals(diff.toCreate)
+})
+
+test('treinta unidades de tres asignaturas respetan sus entregas y el margen elegido', () => {
+  const items = ['11','13','15'].map((d, i) => item('asignatura-' + i, 10, {due_date: '2026-12-' + d}))
+  const diff = run({newItems: items, config: {leadDays: 2}})
+  assert.equal(diff.toCreate.length, 30)
+  for (const r of diff.toCreate) {
+    const target = Date.parse(r.due_date + 'T23:59:00+01:00') - 2 * 86400000
+    assert.ok(Date.parse(r.end) <= target)
+  }
+  checkIntervals(diff.toCreate)
+})
+
+test('replanifica solo las dos pendientes vencidas y conserva el resto', () => {
+  const old = {start: '2026-12-08T10:00:00+01:00', end: '2026-12-08T10:30:00+01:00'}
+  const existingTasks = ['hecha','pendiente-a','pendiente-b'].map((id, i) => ({
+    id, ...old, status: i ? 'pending' : 'completed',
+  }))
+  existingTasks.push({id: 'otra', status: 'pending', ...block('09:00','10:00')})
+  const before = structuredClone(existingTasks)
+  const diff = run({existingTasks})
+  assert.deepEqual(existingTasks, before)
+  assert.deepEqual(diff.unchanged, [before[0], before[3]])
+  assert.deepEqual(diff.toMove.map(r => r.id), ['pendiente-a','pendiente-b'])
+  assert.ok(diff.toMove.every(r => Date.parse(r.start) >= Date.parse(now)))
+  checkIntervals([...diff.toMove, before[3]])
+})
+
+test('el corte nocturno incluye exactamente las 21:00 de Madrid', () => {
+  for (const hour of [21, 22]) {
+    const diff = run({now: day + 'T' + hour + ':00:00+01:00', newItems: [item('tema', 1)],
+      config: {dayEnd: '23:59'}})
+    assert.equal(diff.toCreate[0].start, '2026-12-10T08:00:00.000Z')
+  }
+})
+
+test('descuenta clases, exámenes y entrenos aunque se solapen', () => {
+  const busyBlocks = [block('09:00','12:00'), block('11:30','13:30'), block('16:00','18:00')]
+  const diff = run({busyBlocks, newItems: [item('ejercicio', 5, {due_date: day, estimated_minutes_per_unit: 60})]})
+  assert.equal(diff.toCreate.length, 5)
+  for (const r of diff.toCreate) for (const busy of busyBlocks) {
+    assert.ok(Date.parse(r.end) <= Date.parse(busy.start) || Date.parse(r.start) >= Date.parse(busy.end))
+  }
+  checkIntervals(diff.toCreate)
+})
+
+test('cuarenta horas en doce disponibles dejan exactamente veintiocho de déficit', () => {
+  const diff = run({newItems: [item('examen', 40, {estimated_minutes_per_unit: 60, due_date: '2026-12-11'})],
+    config: {maxDailyMinutes: 240}})
+  assert.equal(diff.toCreate.length, 12)
+  assert.equal(diff.conflicts.length, 28)
+  assert.equal(diff.conflicts.reduce((sum, c) => sum + c.missingHours, 0), 28)
+})
+
+test('la ambigüedad devuelve las preguntas sin proponer escrituras', () => {
+  const preguntas = ['¿Qué día entregas el trabajo?']
+  const diff = run({dudas_criticas: preguntas, newItems: [item('trabajo', 1, {due_date: null})]})
+  assert.deepEqual(diff.questions, preguntas)
+  assert.deepEqual(diff.summary, {toCreate: 0, toMove: 0, unchanged: 0, conflicts: 0, questions: 1})
+})
+
+test('dependencias de un grupo y ciclos', () => {
+  const diff = run({newItems: [item('repasar', 1, {dependencies: ['leer']}), item('leer', 2),
+    item('a', 1, {dependencies: ['b']}), item('b', 1, {dependencies: ['a']})]})
+  const repaso = diff.toCreate.find(r => r.source_id === 'repasar')
+  assert.ok(diff.toCreate.filter(r => r.source_id === 'leer').every(r => r.end <= repaso.start))
+  assert.deepEqual(diff.conflicts.map(c => c.reason), ['dependency', 'dependency'])
+})
+
+test('identifica huecos fragmentados aunque sumen la duración pedida', () => {
+  const diff = run({busyBlocks: [block('09:30','10:30')], config: {dayEnd: '11:00'},
+    newItems: [item('examen', 1, {due_date: day, estimated_minutes_per_unit: 60})]})
+  assert.equal(diff.conflicts[0].reason, 'fragmentation')
+  assert.equal(diff.conflicts[0].missingHours, 0)
+  assert.equal(diff.toCreate.length, 0)
+})
