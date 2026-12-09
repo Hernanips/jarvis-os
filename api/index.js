@@ -2,12 +2,13 @@ import { supabase } from '../src/config/clients.js';
 import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta } from '../src/services/executor.js';
 import { intercambiarCodigoStrava } from '../src/services/stravaApi.js';
+import { ejecutarModoPlan } from '../src/services/planningApi.js';
+import { elegirAccionRapida, transcribirAudio } from '../src/services/llmProvider.js';
 import {
   llamarOllamaLocal,
   clasificarPeticionConContexto,
   extraerInventarioPeticion,
-  auditarPlanEjecutado,
-  transcribirAudioLocal
+  auditarPlanEjecutado
 } from '../src/services/localLlm.js';
 
 const HERRAMIENTAS_SOLO_LECTURA = new Set([
@@ -52,7 +53,7 @@ function filtrarHerramientas(mensaje = '', soloConsulta = false) {
   const esNutricion = /comid|com[ií]|cen[aeoé]|desayun|meriend|almuerz|kcal|calor|prote|macro|peso|kilo|\bkg\b|grasa|m[uú]scul|dieta/i.test(txt) && !/peces|perro|gato|mascota|arenero/i.test(txt);
   const esStrava = /strava|entren|corr[eioí]|carrera|bici|mtb|gimnasio|gym|pesas|pulsacion|ritmo|\bkm\b|marat[oó]n|\b5k\b|\b10k\b|\b21k\b|ciclismo/i.test(txt);
   const esCalendario = /calendario|evento|examen|cita|clase|hora|reuni[oó]n|quedada|cumple|recordatorio|agend|hoy|mañana|semana/i.test(txt);
-  const esTareas = /tarea|lista|upv|sketchbook|plan|reorgani|repart|pendiente|hecho|termin|acab|quit|borra|añad|crea|mueve|cambi|hoy|mañana|semana|entreg|trabaj|estudi|repas|ta4|\bte\b|peces|mascota|arenero|ya le|ya he/i.test(txt);
+  const esTareas = /tarea|tacha|completa|lista|upv|sketchbook|plan|reorgani|repart|pendiente|hecho|termin|acab|quit|borra|añad|crea|mueve|cambi|hoy|mañana|semana|entreg|trabaj|estudi|repas|ta4|\bte\b|peces|mascota|arenero|ya le|ya he/i.test(txt);
 
   if (esDrive) {
     ['listar_notas_drive', 'leer_nota_drive', 'crear_nota_drive', 'editar_nota_drive', 'organizar_nota_drive', 'borrar_nota_drive']
@@ -140,10 +141,10 @@ function construirToolsDesdeDominios(dominios = [], mensaje = '', soloConsulta =
 function formatearErrorAmigable(error) {
   const msg = String((error && error.message) || error || '');
   if (/ECONNREFUSED|fetch failed/i.test(msg)) {
-    return 'No se pudo conectar con Ollama o Whisper en el PC local. Comprueba que los servicios estén arrancados.';
+    return 'No se pudo conectar con el servicio configurado.';
   }
   if (/AbortError|aborted/i.test(msg)) {
-    return 'Ollama superó el tiempo máximo de espera para esta petición.';
+    return 'El servicio superó el tiempo máximo de espera para esta petición.';
   }
   return msg;
 }
@@ -274,6 +275,12 @@ export default async function handler(req, res) {
 
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
 
+      if (body.mode === 'plan_preview' || body.mode === 'plan_apply') {
+        const result = await ejecutarModoPlan(body, {userId, supabaseClient:supabase,
+          accessToken:googleToken, refreshToken:googleRefreshToken});
+        return res.status(result.status).json(result.body);
+      }
+
       if (body.syncTokenOnly) {
         const { data: st } = await supabase
           .from('user_strava_tokens')
@@ -386,13 +393,10 @@ export default async function handler(req, res) {
         });
       }
 
-      if (body.mode === 'transcribe' && body.audioBase64) {
+      if (body.mode === 'transcribe') {
+        if (!body.audioBase64) return res.status(400).json({error:'Falta el audio.'});
         const cleanMime = (body.mimeType || 'audio/webm').split(';')[0];
-        const localRes = await transcribirAudioLocal(body.audioBase64, cleanMime);
-        return res.status(200).json({
-          transcript: localRes.transcript,
-          provider: 'local'
-        });
+        return res.status(200).json(await transcribirAudio(body.audioBase64, cleanMime));
       }
 
       if (body.truncateFromIso) {
@@ -403,6 +407,29 @@ export default async function handler(req, res) {
           .gte('created_at', body.truncateFromIso);
       }
 
+      const localChat = process.env.LLM_PRIMARY_PROVIDER === 'local' ||
+        (!process.env.VERCEL && !process.env.LLM_PRIMARY_PROVIDER);
+      if (!localChat) {
+        const message = body.message;
+        if (typeof message !== 'string' || !message.trim()) return res.status(400).json({error:'Falta el mensaje.'});
+        const declarations = filtrarHerramientas(message)[0].functionDeclarations.filter(f =>
+          !/memoria|_lote$|limpiar_completadas|borrar_lista/.test(f.name));
+        const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
+        const {call,text} = await elegirAccionRapida(message,[{functionDeclarations:declarations}],today);
+        const result = call ? await ejecutarHerramienta(call.name,call.args ?? {},userId,googleToken,googleRefreshToken) : null;
+        const actions = result ? extraerRecibos(call.name,call.args ?? {},result) : [];
+        const docs = result?._docPreview ? [result._docPreview] : [];
+        // Render real tool data locally, including private Drive/nutrition results.
+        const details = result && Object.fromEntries(Object.entries(result).filter(([k]) => !k.startsWith('_') && k !== 'ok'));
+        const reply = result ? (result.error || result.mensaje || actions.map(a => a.label).join('\n') ||
+          JSON.stringify(details,null,2)) : (text || 'Indica la acción que quieres realizar.');
+        const turnCreatedAt = new Date().toISOString();
+        await supabase.from('chat_messages').insert([
+          {user_id:userId,role:'user',content:message,created_at:turnCreatedAt},
+          {user_id:userId,role:'model',content:reply,created_at:new Date(Date.parse(turnCreatedAt)+1).toISOString()}]);
+        return res.status(200).json({reply,actions,docs,turnCreatedAt,provider:'gemini',
+          newGoogleToken:result?._newGoogleAccessToken ?? null});
+      }
       const hace3Horas = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
 
       const [memRes, ctxRes] = await Promise.all([
@@ -695,10 +722,11 @@ export default async function handler(req, res) {
           delete limpioModelo._docPreview;
         }
 
-        if ((call.name === 'borrar_tarea' || call.name === 'borrar_tareas_lote') && limpioModelo && Array.isArray(limpioModelo.tareas_borradas)) {
+        if ((call.name === 'borrar_tarea' || call.name === 'borrar_tareas_lote' || call.name === 'vaciar_tareas_lista') && limpioModelo && Array.isArray(limpioModelo.tareas_borradas)) {
           const borradasOk = limpioModelo.tareas_borradas.filter(t => t.ok).length;
+          const fallidas = limpioModelo.tareas_borradas.filter(t => !t.ok).length;
           delete limpioModelo.tareas_borradas;
-          limpioModelo.resumen_borrado = 'Se eliminaron ' + borradasOk + ' tareas obsoletas. Crea ahora las tareas nuevas con títulos limpios sin copiar los antiguos.';
+          limpioModelo.resumen_borrado = 'Se eliminaron ' + borradasOk + ' tareas' + (fallidas > 0 ? ' (fallaron ' + fallidas + ')' : '') + '. Si el usuario solo pidió borrar, confírmalo brevemente sin crear nada nuevo.';
         }
 
         if (resultadoBD && resultadoBD._docPreview && limpioModelo && typeof limpioModelo === 'object') {
@@ -797,9 +825,9 @@ export default async function handler(req, res) {
       const pideConfirmacionGenerica = /(?:¿|\b)(?:quieres que|te parece si|prefieres que|confirmo|lo aplico|lo creo|lo guardo|lo reorganizo)\b/i.test(response.text || '');
       const preguntaDudasConcretas = /duda|confirmar estos puntos|antes de (?:crear|organizar|repartir)|necesito saber/i.test(response.text || '');
       const ejecutoEnGoogle = actionsExecuted.some(a => a.type === 'TASKS' || a.type === 'CALENDAR' || a.type === 'DRIVE');
+      const esSoloBorrado = /^(?:borra|elimina|vac[ií]a|limpia)\b/i.test(message.trim()) && !pidioOrganizar;
 
-      
-      if (!esSoloConsulta && (usarPensamiento || pidioOrganizar) && pideConfirmacionGenerica && !preguntaDudasConcretas && !ejecutoEnGoogle && (Date.now() - inicioReq) < 360000) {
+      if (!esSoloConsulta && !esSoloBorrado && (usarPensamiento || pidioOrganizar) && huboBorradoTareas && !huboCreacionTareas && (Date.now() - inicioReq) < 360000) {
         if (response.candidates && response.candidates[0] && response.candidates[0].content) {
           contents.push(response.candidates[0].content);
         }

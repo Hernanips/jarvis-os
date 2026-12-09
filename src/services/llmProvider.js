@@ -1,4 +1,4 @@
-import { llamarOllamaLocal } from './localLlm.js'
+import { llamarOllamaLocal, transcribirAudioLocal } from './localLlm.js'
 
 const instruction = [
   'Extrae solo las tareas nuevas del mensaje actual. No repartas tareas ni calcules horarios.',
@@ -97,9 +97,13 @@ function httpFault(status) {
   return fault('HTTP_' + status, status === 429 || (status >= 500 && status < 600))
 }
 
-async function request(provider, payload, deps, signal, timeoutMs) {
+function geminiModel(env, lite) {
+  return ((lite && env.GEMINI_LITE_MODEL) || env.GEMINI_MODEL || '').trim().replace(/^models\//, '')
+}
+
+async function request(provider, payload, deps, signal, timeoutMs, lite) {
   const env = deps.env ?? process.env
-  const model = {local: env.LOCAL_LLM_MODEL, gemini: env.GEMINI_MODEL, groq: env.GROQ_MODEL}[provider]
+  const model = {local: env.LOCAL_LLM_MODEL, gemini: geminiModel(env, lite), groq: env.GROQ_MODEL}[provider]
   if (!model?.trim()) throw fault('MISSING_MODEL')
   const contents = [{role: 'user', parts: [{text: payload}]}]
   if (provider === 'local') {
@@ -123,14 +127,20 @@ async function request(provider, payload, deps, signal, timeoutMs) {
   const body = gemini ? {contents, systemInstruction: {parts: [{text: instruction}]},
     generationConfig: {responseMimeType: 'application/json'}} : {
     model, messages: [{role: 'system', content: instruction}, {role: 'user', content: payload}],
-    response_format: {type: 'json_object'},
+    response_format: {type: 'json_object'}, max_completion_tokens: 1200,
+  }
+  if (!gemini) {
+    // UTF-8 bytes conservatively bound text tokens; reserve output and protocol overhead too.
+    const budget = Buffer.byteLength(JSON.stringify(body)) + body.max_completion_tokens + 256
+    if (budget >= 8000) throw fault('HTTP_413', true)
+    if (deps.reserveGroq && !await deps.reserveGroq(budget)) throw fault('HTTP_429', true)
   }
   let response
   try {
     response = await (deps.fetch ?? fetch)(url, {method: 'POST', redirect: 'error', signal,
       headers: {...headers, 'Content-Type': 'application/json'}, body: JSON.stringify(body)})
   } catch { throw fault('NETWORK', true) }
-  if (!response.ok) throw httpFault(response.status)
+  if (!response.ok) throw !gemini && response.status === 413 ? fault('HTTP_413', true) : httpFault(response.status)
   let result
   try { result = await response.json() } catch (error) {
     throw error instanceof SyntaxError ? fault('INVALID_RESPONSE') : fault('NETWORK', true)
@@ -139,7 +149,7 @@ async function request(provider, payload, deps, signal, timeoutMs) {
     result?.choices?.[0]?.message?.content
 }
 
-async function timedRequest(provider, payload, deps, timeoutMs) {
+async function timedRequest(provider, payload, deps, timeoutMs, lite) {
   const controller = new AbortController()
   let timer
   const deadline = new Promise((_, reject) => {
@@ -148,7 +158,7 @@ async function timedRequest(provider, payload, deps, timeoutMs) {
       controller.abort()
     }, timeoutMs)
   })
-  try { return await Promise.race([request(provider, payload, deps, controller.signal, timeoutMs), deadline]) }
+  try { return await Promise.race([request(provider, payload, deps, controller.signal, timeoutMs, lite), deadline]) }
   finally { clearTimeout(timer) }
 }
 
@@ -168,13 +178,70 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
   const existingTasks = contexto.existingTasks ?? []
   for (const provider of selected) {
     try {
-      const raw = await timedRequest(provider, payload, deps, timeoutMs)
+      const raw = await timedRequest(provider, payload, deps, timeoutMs, attempts.length > 0)
       const extraction = normalize(raw, existingTasks.map(t => t.id))
       return {now: minimal.now, busyBlocks: minimal.busyBlocks, config: minimal.config, existingTasks, ...extraction, providerUsed: provider}
     } catch (failure) {
       attempts.push({provider, code: failure.retryable !== undefined ? failure.code : 'INVALID_RESPONSE'})
+      if (provider === 'groq' && ['HTTP_429','HTTP_413'].includes(failure.code)) {
+        const triedGemini = attempts.some(a => a.provider === 'gemini')
+        if (!triedGemini || geminiModel(env,true) !== geminiModel(env,false)) {
+          selected.splice(selected.indexOf(provider) + 1, 1, 'gemini')
+        }
+      }
       if (!failure.retryable) break
     }
   }
   return error('EXTRACTION_FAILED')
+}
+
+// Fast actions are selected from this turn only. Tool results stay on the backend.
+export async function elegirAccionRapida(message, tools, now, deps = {}) {
+  const env = deps.env ?? process.env
+  const model = geminiModel(env, true)
+  if (!model || !env.GEMINI_API_KEY) throw fault('GEMINI_CONFIGURATION')
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent'
+  const res = await (deps.fetch ?? fetch)(url, {method:'POST', redirect:'error', signal:AbortSignal.timeout(30000),
+    headers:{'Content-Type':'application/json','x-goog-api-key':env.GEMINI_API_KEY},
+    body:JSON.stringify({tools, systemInstruction:{parts:[{text:'Fecha de Madrid: ' + now +
+      '. Usa una única herramienta para la petición actual. Pide aclaración si falta un dato. Nunca confirmes una acción antes de ejecutarla.'}]},
+      contents:[{role:'user',parts:[{text:cleanText(message)}]}]})})
+  if (!res.ok) throw httpFault(res.status)
+  const parts = (await res.json()).candidates?.[0]?.content?.parts ?? []
+  const calls = parts.filter(p => p.functionCall).map(p => p.functionCall)
+  if (calls.length > 1 || calls.some(c => !tools[0].functionDeclarations.some(f => f.name === c.name))) {
+    return {text:'Indica una sola acción para ejecutarla.'}
+  }
+  return {call:calls[0], text:parts.filter(p => !p.thought).map(p => p.text).join('')}
+}
+
+export async function transcribirAudio(audioBase64, mime, deps = {}) {
+  const env = deps.env ?? process.env
+  const local = deps.transcribirAudioLocal ?? transcribirAudioLocal
+  const provider = env.STT_PROVIDER || (env.VERCEL ? 'groq' : 'local')
+  if (provider === 'local') return local(audioBase64, mime)
+  if (provider !== 'groq' || !env.GROQ_API_KEY || !env.GROQ_STT_MODEL) throw fault('STT_CONFIGURATION')
+  const extensions = {'audio/webm':'webm','audio/ogg':'ogg','audio/mp4':'m4a','audio/mpeg':'mp3',
+    'audio/wav':'wav','audio/x-wav':'wav','audio/flac':'flac','audio/m4a':'m4a'}
+  const type = mime.split(';')[0]
+  if (!Object.hasOwn(extensions,type) || typeof audioBase64 !== 'string' || !audioBase64.length) throw fault('INVALID_AUDIO')
+  const form = new FormData()
+  form.set('file', new Blob([Buffer.from(audioBase64,'base64')],{type}), 'audio.' + extensions[type])
+  form.set('model',env.GROQ_STT_MODEL)
+  form.set('language','es')
+  let res
+  try {
+    res = await (deps.fetch ?? fetch)('https://api.groq.com/openai/v1/audio/transcriptions',
+      {method:'POST',redirect:'error',headers:{Authorization:'Bearer ' + env.GROQ_API_KEY},body:form,signal:AbortSignal.timeout(45000)})
+  } catch {
+    if (env.WHISPER_URL) return local(audioBase64,mime)
+    throw fault('STT_NETWORK')
+  }
+  if (!res.ok) {
+    if (env.WHISPER_URL && (res.status === 429 || res.status === 413 || res.status >= 500)) return local(audioBase64,mime)
+    throw httpFault(res.status)
+  }
+  const {text} = await res.json()
+  if (typeof text !== 'string') throw fault('INVALID_TRANSCRIPT')
+  return {transcript:text.trim(),provider:'groq'}
 }

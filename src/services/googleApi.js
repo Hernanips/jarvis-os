@@ -88,7 +88,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     };
   }
 
-  async function gFetch(url, options = {}) {
+  async function gFetch(url, options = {}, intento = 0) {
     let res = await fetch(url, {
       ...options,
       headers: {
@@ -116,12 +116,30 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       }
     }
 
+    if ((res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503) && intento < 3) {
+      await new Promise(r => setTimeout(r, 400 * Math.pow(2, intento)));
+      return gFetch(url, options, intento + 1);
+    }
+
     if (res.status === 204) return {};
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.error?.message || `Error Google API (${res.status})`);
     }
     return data;
+  }
+
+  async function ejecutarEnLotes(items, fn, concurrencia = 5, pausaMs = 150) {
+    const resultados = [];
+    for (let i = 0; i < items.length; i += concurrencia) {
+      const bloque = items.slice(i, i + concurrencia);
+      const resBloque = await Promise.all(bloque.map(fn));
+      resultados.push(...resBloque);
+      if (i + concurrencia < items.length && pausaMs > 0) {
+        await new Promise(r => setTimeout(r, pausaMs));
+      }
+    }
+    return resultados;
   }
 
   try {
