@@ -51,6 +51,8 @@ test('¿Qué tengo pendiente hoy? devuelve prosa en /api aun con fallos y notas 
     const body = await handler({method:'POST',headers:{authorization:'Bearer test','x-google-token':'test'},
       body:{message:'¿Qué tengo pendiente hoy?'}},res)
     assert.equal(res.code,200)
+    assert.equal(body.diff,undefined)
+    assert.equal(body.planId,undefined)
     assert.equal(body.provider,scenario === 'success' ? 'gemini' : scenario === 'both' ? 'formateador' : 'groq')
     assert.match(body.reply,/Historia/)
     assert.match(body.reply,/entrenamiento/i)

@@ -16,10 +16,18 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     t.after(() => { if (old === undefined) delete process.env[k]; else process.env[k] = old })
   }
   const userId = randomUUID(), posts = []
+  const googleMethods = []
+  const dictado = 'Organízame esto a partir de mañana jueves 10: a las 11:30 tengo que ir a secretaría a que me verifiquen la nota del grado superior (calcula unos 45 minutos), mañana también quiero terminar mi parte del trabajo de Color (calcula unas 2 horas, entrega el 15) y necesito comprar una carpeta para la entrega de Fundamentos del Dibujo del miércoles 16 (unos 30 minutos).'
   t.mock.method(globalThis,'fetch',async (url,init) => {
+    if (new URL(url).hostname.endsWith('googleapis.com') && !url.includes('generativelanguage')) googleMethods.push(init.method)
     if (url.includes('calendarList') || url.includes('users/@me/lists?')) return Response.json({})
     if (url.includes('/models/plan:')) {
-      const text = JSON.stringify({newItems:[{title:'Repasar',quantity:1,estimated:true,estimated_minutes_per_unit:20}],dudas_criticas:[]})
+      const request = JSON.parse(init.body)
+      assert.equal(request.generationConfig.responseMimeType,'application/json')
+      const items = request.contents[0].parts[0].text.includes('secretaría') ?
+        [['Secretaría',45],['Trabajo de Color',120],['Comprar carpeta',30]] : [['Repasar',20]]
+      const text = JSON.stringify({newItems:items.map(([title,minutes]) => ({
+        title,quantity:1,estimated:true,estimated_minutes_per_unit:minutes})),dudas_criticas:[]})
       return Response.json({candidates:[{content:{parts:[{text}]}}]})
     }
     if (url.endsWith('lists/@default')) return Response.json({id:'lista'})
@@ -38,6 +46,16 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     return handler({method:'POST',headers,body},res)
   }
   assert.equal((await post({mode:'plan_apply'},false)).code,401)
+  await t.test('un POST normal con el dictado devuelve la tarjeta sin escribir en Google', async () => {
+    const automatic = await post({message:dictado})
+    assert.equal(automatic.code,200)
+    assert.equal(automatic.payload.mode,'plan_preview')
+    assert.deepEqual(automatic.payload.diff.toCreate.map(r => r.title).sort(),['Comprar carpeta','Secretaría','Trabajo de Color'])
+    assert.ok(automatic.payload.planId)
+    assert.deepEqual(automatic.payload.questions,[])
+    assert.deepEqual(automatic.payload.conflicts,[])
+    assert.ok(googleMethods.length >= 2 && googleMethods.every(method => method === 'GET'))
+  })
   const preview = await post({mode:'plan_preview',message:'Repasar'})
   assert.equal(preview.code,200)
   assert.equal(preview.payload.diff.toCreate.length,1)

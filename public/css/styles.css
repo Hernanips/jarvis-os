@@ -489,7 +489,18 @@ header {
     font-size: .85rem;
     color: var(--text-main);
 }
-.plan-mode input { accent-color: var(--nothing-red); }
+.plan-mode button {
+    min-height: 44px;
+    padding: 0 1em;
+    border: 1px solid var(--border-strong);
+    border-radius: 22px;
+    background: var(--bg-card);
+    color: var(--text-main);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+.plan-mode button[aria-pressed="true"] { background: var(--text-main); color: var(--bg-main); }
 .plan-card { overflow-wrap: anywhere; }
 .plan-card h3 { margin: 0; font-size: 1.1rem; }
 .plan-card h4 { margin: 1em 0 .35em; }

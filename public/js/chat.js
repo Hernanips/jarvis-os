@@ -418,9 +418,9 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
   const text = (textoForzado !== null ? textoForzado : userInput.value).trim();
   if (!text) return;
   const planMode = document.getElementById('planMode');
-  const preview = planMode.checked || /^(?:planif[ií]ca(?:me)?|replanifica|prep[aá]rame un plan|hazme un plan)\b/i.test(text);
+  const preview = planMode.getAttribute('aria-pressed') === 'true';
   const revise = () => {
-    planMode.checked = true;
+    planMode.setAttribute('aria-pressed', 'true');
     userInput.value = text;
     ajustarAlturaInput();
     userInput.focus();
@@ -497,8 +497,9 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
       return;
     }
 
+    const planResponse = preview || data.mode === 'plan_preview' || Boolean(data.diff || data.planId);
     if (!res.ok) {
-      if (preview) { previewError(); return; }
+      if (planResponse) { previewError(); return; }
       const msgError = data.error || (res.status === 504
         ? 'Tiempo de espera agotado (504). El servidor tardó demasiado en completar todas las acciones.'
         : 'Error del servidor (HTTP ' + res.status + ').');
@@ -510,12 +511,12 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
       userMsgEl.dataset.serverCreatedAt = data.turnCreatedAt;
     }
 
-    if (data.diff) {
-      planMode.checked = false;
+    if (planResponse) {
+      if (!data.diff) { previewError(); return; }
+      planMode.setAttribute('aria-pressed', 'false');
       mostrarPropuesta(agregarMensajeChat(''), data, {apply:aplicarPlan, revise});
       return;
     }
-    if (preview) { previewError(); return; }
     const reply = data.reply || data.error || 'Sin respuesta del servidor.';
     const recibosHtml = renderizarRecibosHtml(data.actions);
 
@@ -545,6 +546,17 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
 export function initChat() {
   const userInput = document.getElementById('userInput');
   const chatBox = document.getElementById('chat-box');
+  const planMode = document.getElementById('planMode');
+  planMode?.addEventListener('click', () => {
+    if (state.isGenerating) return;
+    if (userInput.value.trim() || estaGrabando()) {
+      planMode.setAttribute('aria-pressed', 'true');
+      enviarMensaje();
+    } else {
+      planMode.setAttribute('aria-pressed', String(planMode.getAttribute('aria-pressed') !== 'true'));
+      userInput.focus();
+    }
+  });
 
   userInput?.addEventListener('input', ajustarAlturaInput);
   userInput?.addEventListener('keydown', (e) => {

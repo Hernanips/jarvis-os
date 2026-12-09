@@ -1,0 +1,20 @@
+// Decide only whether to prepare a read-only preview. Explicit API modes bypass this check.
+export function pidePlanificacion(message) {
+  if (typeof message !== 'string') return false
+  const text = message.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
+    .replace(/^[\s¿¡]+/, '').replace(/^(?:oye[, ]+)?(?:jarvis[, ]+)?(?:por favor[, ]+)?/, '').trim()
+  const request = text.replace(/^(?:(?:me )?(?:puedes|podrias)|(?:quiero|necesito) que (?:me )?)\s+/, '')
+  if (/^(?:que (?:hay|tengo|tareas|eventos|entregas)|cuando|cuanto|cuales|como|dime|muestra(?:me)?|consulta|lista(?:me)?|resume(?:me)?|no\b)/.test(request)) return false
+  if (/^(?:tacha|marca|completa|registra|anota|guarda|abre|busca|lee|mide|pesa)\b/.test(request)) return false
+  if (/^(?:organiza(?:me|r)?|ordena(?:me|r)?|reparte(?:me)?)\s+(?:(?:mi[s]?|la[s]?|el|los|una?)\s+)?(?:notas?|archivos?|carpetas?|documentos?|recetas?)\b/.test(request)) return false
+  if (/^(?:(?:re)?planific(?:a|ar|ame|arme|es)|(?:re)?organiz(?:a|ar|ame|arme|es)|reprogram(?:a|ar|ame|arme|es)|repart(?:e|ir|eme|irme|as)|distribu(?:ye|ir|yeme|yas))\b/.test(request) ||
+      /^(?:hazme|preparame|prepara|quiero|necesito) (?:un |el )?plan\b/.test(request)) return true
+
+  // An unstructured dictation needs both distinct work items and timing evidence.
+  const clauses = request.split(/[,;.!?\n]+|\s+(?:y|tambien|despues|luego)\s+/)
+  const jobs = clauses.filter(c => /\b(?:estudiar|repasar|preparar|terminar|comprar|entregar|hacer|ir a|escribir|dibujar|revisar|practicar|leer)\b/.test(c) ||
+    /\b(?:tema|trabajo|lamina|ejercicio|examen|practica|entrega)\b/.test(c))
+  const durations = text.match(/\b(?:\d+|una?|dos|tres|media)\s*(?:h(?:oras?)?|min(?:utos?)?)\b/g) ?? []
+  const temporal = /\b(?:hoy|manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|semana|entregas?|antes del?)\b/.test(text)
+  return temporal && (jobs.length >= 2 || (durations.length >= 2 && /\b(?:tareas|entregas|tengo que|necesito)\b/.test(text)))
+}

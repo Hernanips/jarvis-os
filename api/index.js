@@ -3,6 +3,7 @@ import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta } from '../src/services/executor.js';
 import { intercambiarCodigoStrava } from '../src/services/stravaApi.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
+import { pidePlanificacion } from '../src/services/planningIntent.js';
 import { elegirAccionRapida, redactarLecturaRapida, transcribirAudio } from '../src/services/llmProvider.js';
 import {
   llamarOllamaLocal,
@@ -275,10 +276,12 @@ export default async function handler(req, res) {
 
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
 
-      if (body.mode === 'plan_preview' || body.mode === 'plan_apply') {
-        const result = await ejecutarModoPlan(body, {userId, supabaseClient:supabase,
+      const mode = !body.mode && !body.syncTokenOnly && pidePlanificacion(body.message)
+        ? 'plan_preview' : body.mode;
+      if (mode === 'plan_preview' || mode === 'plan_apply') {
+        const result = await ejecutarModoPlan({...body, mode}, {userId, supabaseClient:supabase,
           accessToken:googleToken, refreshToken:googleRefreshToken});
-        return res.status(result.status).json(result.body);
+        return res.status(result.status).json(mode === 'plan_preview' ? {...result.body, mode} : result.body);
       }
 
       if (body.syncTokenOnly) {
