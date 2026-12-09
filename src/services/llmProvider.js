@@ -1,0 +1,180 @@
+import { llamarOllamaLocal } from './localLlm.js'
+
+const instruction = [
+  'Extrae solo las tareas nuevas del mensaje actual. No repartas tareas ni calcules horarios.',
+  'Usa Europe/Madrid. Devuelve únicamente JSON con newItems y dudas_criticas (array de preguntas).',
+  'Cada ítem tiene id único, title, quantity y estimated_minutes_per_unit (enteros positivos),',
+  'estimated (true para una duración inferida), due_date y preferred_date (YYYY-MM-DD o null),',
+  'priority (high, medium o low) y dependencies (IDs). Conserva cantidades y dependencias.',
+  'Usa null para fechas no indicadas. Ante ambigüedad crítica pregunta en vez de inventar.',
+].join(' ')
+const providers = new Set(['gemini', 'groq', 'local'])
+const dayPattern = /^\d{4}-\d{2}-\d{2}$/
+const timePattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/
+const isInstant = value => typeof value === 'string' && timePattern.test(value) && Number.isFinite(Date.parse(value))
+const isDay = value => typeof value === 'string' && dayPattern.test(value) &&
+  Number.isFinite(Date.parse(value)) && new Date(value).toISOString().startsWith(value)
+const positive = value => Number.isSafeInteger(value) && value > 0
+
+function cleanText(value) {
+  if (typeof value !== 'string') return ''
+  return value.trim()
+    .replace(/\bBearer\s+[^\s,;]+/gi, '[credencial]')
+    .replace(/\b(?:access_token|refresh_token|api[_-]?key|password|token)\s*[:=]\s*[^\s,;]+/gi, '[credencial]')
+    .replace(/\b(?:eyJ[\w-]+\.[\w-]+\.[\w-]+|ya29\.[\w.-]+|AIza[\w-]{25,}|gsk_[\w-]+)\b/g, '[credencial]')
+}
+
+function calendarDates(table) {
+  if (typeof table === 'string') return table.split(/\r?\n/).flatMap(line => {
+    const match = /^\s*-?\s*(\d{4}-\d{2}-\d{2})(?:\s*=\s*(?:lunes|martes|miércoles|jueves|viernes|sábado|domingo)(?: \((?:HOY|MAÑANA)\))?)?\s*$/i.exec(line)
+    return match && isDay(match[1]) ? [match[1]] : []
+  })
+  return Array.isArray(table) ? table.map(row => row?.fecha ?? row?.date ?? row).filter(isDay) : []
+}
+
+/** Project nested records explicitly; free-form calendar descriptions and memory are private. */
+export function minimizarContextoPlanificacion(raw = {}) {
+  const config = raw.config ?? raw.restriccionesHorarias ?? {}
+  const limits = {}
+  for (const key of ['dayStart', 'dayEnd', 'cutoff']) {
+    if (typeof config[key] === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(config[key])) limits[key] = config[key]
+  }
+  for (const key of ['maxDailyMinutes', 'largeTaskMinutes', 'leadDays']) {
+    if (positive(config[key])) limits[key] = config[key]
+  }
+  if (isDay(config.endDate)) limits.endDate = config.endDate
+  const tasks = raw.existingTasks ?? raw.tareasPendientes ?? []
+  const blocks = raw.busyBlocks ?? raw.bloquesOcupados ?? []
+  return {
+    mensaje: cleanText(raw.mensaje), now: isInstant(raw.now) ? raw.now : null,
+    tablaCalendario: calendarDates(raw.tablaCalendario),
+    busyBlocks: blocks.map(({start, end}) => {
+      if (!isInstant(start) || !isInstant(end) || Date.parse(start) >= Date.parse(end)) throw new Error('Bloque inválido')
+      return {start, end}
+    }),
+    tareasPendientes: tasks.filter(t => (t.status ?? t.estado) === 'pending').map(t => ({
+      id: cleanText(t.id), title: cleanText(t.title ?? t.titulo),
+      due_date: isDay(t.due_date ?? t.fecha_limite) ? t.due_date ?? t.fecha_limite : null,
+    })),
+    config: limits,
+  }
+}
+
+function fault(code, retryable = false) {
+  return Object.assign(new Error(code), {code, retryable})
+}
+
+function normalize(raw, existingIds) {
+  const invalid = () => { throw fault('INVALID_RESPONSE') }
+  let parsed
+  try { parsed = JSON.parse(raw) } catch { invalid() }
+  if (!Array.isArray(parsed?.newItems) || !Array.isArray(parsed.dudas_criticas) ||
+      !parsed.dudas_criticas.every(q => typeof q === 'string' && q.trim())) invalid()
+  const ids = new Set(existingIds)
+  const newItems = parsed.newItems.map(item => {
+    if (!item || !positive(item.quantity) || !positive(item.estimated_minutes_per_unit) ||
+        typeof item.estimated !== 'boolean') invalid()
+    const title = cleanText(item.title ?? item.titulo)
+    const priority = item.priority ?? 'medium'
+    const dependencies = item.dependencies ?? []
+    if (!title || !['high', 'medium', 'low'].includes(priority) ||
+        !Array.isArray(dependencies) || !dependencies.every(d => typeof d === 'string' && d.trim())) invalid()
+    for (const day of [item.due_date, item.preferred_date]) if (day != null && !isDay(day)) invalid()
+    const out = {title, quantity: item.quantity, estimated_minutes_per_unit: item.estimated_minutes_per_unit,
+      estimated: item.estimated, due_date: item.due_date ?? null, preferred_date: item.preferred_date ?? null,
+      priority, dependencies}
+    if (item.id != null) {
+      if (typeof item.id !== 'string' || !item.id.trim() || ids.has(item.id) || item.id.includes('/')) invalid()
+      ids.add(item.id)
+      out.id = item.id
+    }
+    return out
+  })
+  return {newItems, dudas_criticas: parsed.dudas_criticas.map(q => q.trim())}
+}
+
+function httpFault(status) {
+  return fault('HTTP_' + status, status === 429 || (status >= 500 && status < 600))
+}
+
+async function request(provider, payload, deps, signal, timeoutMs) {
+  const env = deps.env ?? process.env
+  const model = {local: env.LOCAL_LLM_MODEL, gemini: env.GEMINI_MODEL, groq: env.GROQ_MODEL}[provider]
+  if (!model?.trim()) throw fault('MISSING_MODEL')
+  const contents = [{role: 'user', parts: [{text: payload}]}]
+  if (provider === 'local') {
+    try {
+      const call = deps.llamarOllamaLocal ?? llamarOllamaLocal
+      return (await call({contents, config: {systemInstruction: instruction}}, {timeoutMs, think: false})).text
+    } catch (error) {
+      const status = /^OLLAMA_HTTP_(\d{3}):/.exec(error.message)
+      if (status) throw httpFault(Number(status[1]))
+      if (error instanceof SyntaxError) throw fault('INVALID_RESPONSE')
+      throw fault('NETWORK', true)
+    }
+  }
+  const gemini = provider === 'gemini'
+  const key = gemini ? env.GEMINI_API_KEY : env.GROQ_API_KEY
+  if (!key?.trim()) throw fault('MISSING_API_KEY')
+  const url = gemini
+    ? 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent'
+    : 'https://api.groq.com/openai/v1/chat/completions'
+  const headers = gemini ? {'x-goog-api-key': key} : {Authorization: 'Bearer ' + key}
+  const body = gemini ? {contents, systemInstruction: {parts: [{text: instruction}]},
+    generationConfig: {responseMimeType: 'application/json'}} : {
+    model, messages: [{role: 'system', content: instruction}, {role: 'user', content: payload}],
+    response_format: {type: 'json_object'},
+  }
+  let response
+  try {
+    response = await (deps.fetch ?? fetch)(url, {method: 'POST', redirect: 'error', signal,
+      headers: {...headers, 'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+  } catch { throw fault('NETWORK', true) }
+  if (!response.ok) throw httpFault(response.status)
+  let result
+  try { result = await response.json() } catch (error) {
+    throw error instanceof SyntaxError ? fault('INVALID_RESPONSE') : fault('NETWORK', true)
+  }
+  return gemini ? result?.candidates?.[0]?.content?.parts?.filter(p => !p.thought).map(p => p.text).join('') :
+    result?.choices?.[0]?.message?.content
+}
+
+async function timedRequest(provider, payload, deps, timeoutMs) {
+  const controller = new AbortController()
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(fault('TIMEOUT', true))
+      controller.abort()
+    }, timeoutMs)
+  })
+  try { return await Promise.race([request(provider, payload, deps, controller.signal, timeoutMs), deadline]) }
+  finally { clearTimeout(timer) }
+}
+
+/** Success is a planner input. On failure check result.error before previewing. */
+export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
+  const env = deps.env ?? process.env
+  const selected = [env.LLM_PRIMARY_PROVIDER]
+  if (env.LLM_FALLBACK_PROVIDER && env.LLM_FALLBACK_PROVIDER !== selected[0]) selected.push(env.LLM_FALLBACK_PROVIDER)
+  const attempts = []
+  const error = code => ({error: {code, attempts}})
+  const timeoutMs = deps.timeoutMs ?? 30000
+  if (!selected.every(p => providers.has(p)) || !positive(timeoutMs)) return error('INVALID_CONFIGURATION')
+  let minimal
+  try { minimal = minimizarContextoPlanificacion({...contexto, mensaje}) } catch { return error('INVALID_CONTEXT') }
+  if (!minimal.now || !minimal.mensaje) return error('INVALID_CONTEXT')
+  const payload = JSON.stringify(minimal)
+  const existingTasks = contexto.existingTasks ?? []
+  for (const provider of selected) {
+    try {
+      const raw = await timedRequest(provider, payload, deps, timeoutMs)
+      const extraction = normalize(raw, existingTasks.map(t => t.id))
+      return {now: minimal.now, busyBlocks: minimal.busyBlocks, config: minimal.config, existingTasks, ...extraction}
+    } catch (failure) {
+      attempts.push({provider, code: failure.retryable !== undefined ? failure.code : 'INVALID_RESPONSE'})
+      if (!failure.retryable) break
+    }
+  }
+  return error('EXTRACTION_FAILED')
+}
