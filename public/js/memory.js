@@ -1,3 +1,4 @@
+import { fetchApi } from './apiClient.js';
 import { vibrar, escapeHtml } from './state.js';
 import { obtenerSesionActiva } from './auth.js';
 
@@ -114,7 +115,7 @@ async function cargarListaMemoriasUI() {
     const sesionActiva = await obtenerSesionActiva();
     if (!sesionActiva) return;
 
-    const res = await fetch('/api', {
+    const res = await fetchApi({
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -137,7 +138,7 @@ async function borrarMemoriaUI(id) {
     const sesionActiva = await obtenerSesionActiva();
     if (!sesionActiva) return;
 
-    await fetch('/api', {
+    await fetchApi({
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -171,7 +172,7 @@ async function enviarEdicionMemoria(event) {
     const sesionActiva = await obtenerSesionActiva();
     if (!sesionActiva) return;
 
-    const res = await fetch('/api', {
+    const res = await fetchApi({
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

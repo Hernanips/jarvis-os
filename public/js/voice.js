@@ -1,3 +1,4 @@
+import { fetchApi } from './apiClient.js';
 import { state, vibrar, agregarMensajeChat } from './state.js';
 import { obtenerSesionActiva } from './auth.js';
 import { detenerVoz } from './tts.js';
@@ -180,7 +181,7 @@ export async function finalizarAudioYTranscribir() {
     const sesionActiva = await obtenerSesionActiva();
     if (!sesionActiva) return '';
 
-    const res = await fetch('/api', {
+    const res = await fetchApi({
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

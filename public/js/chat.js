@@ -1,3 +1,4 @@
+import { fetchApi, formatearErrorApi } from './apiClient.js';
 import {
   state,
   vibrar,
@@ -24,10 +25,10 @@ function headersApi(session) {
 async function aplicarPlan(planId) {
   const session = await obtenerSesionActiva();
   if (!session) throw new Error('Inicia sesión para continuar.');
-  const res = await fetch('/api', { method:'POST', headers:headersApi(session),
+  const res = await fetchApi({ method:'POST', headers:headersApi(session),
     body:JSON.stringify({ mode:'plan_apply', planId }) });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(typeof data.error === 'string' ? data.error : 'Error HTTP ' + res.status), {status:res.status});
+  if (!res.ok || data.error) throw Object.assign(new Error(formatearErrorApi(data.error,res.status)), {status:res.status});
   return data;
 }
 
@@ -425,8 +426,8 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
     ajustarAlturaInput();
     userInput.focus();
   };
-  const previewError = () => {
-    const el = agregarMensajeChat('No se pudo preparar la propuesta. ');
+  const previewError = (reason = 'No se pudo preparar la propuesta.') => {
+    const el = agregarMensajeChat(escapeHtml(reason) + ' ');
     const retry = document.createElement('button');
     retry.type = 'button';
     retry.className = 'msg-edit-save';
@@ -478,7 +479,7 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
       payloadBody.truncateFromIso = opciones.truncateFromIso;
     }
 
-    const res = await fetch('/api', {
+    const res = await fetchApi({
       method: 'POST',
       headers: headersApi(sesionActiva),
       body: JSON.stringify(payloadBody)
@@ -492,17 +493,15 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
     }
 
     if (res.status === 401) {
-      agregarMensajeChat(escapeHtml(data.error || 'Sesión expirada.'), { esError: true });
+      agregarMensajeChat(escapeHtml(formatearErrorApi(data.error,res.status)), { esError: true });
       if (authModal) authModal.style.display = 'flex';
       return;
     }
 
     const planResponse = preview || data.mode === 'plan_preview' || Boolean(data.diff || data.planId);
-    if (!res.ok) {
-      if (planResponse) { previewError(); return; }
-      const msgError = data.error || (res.status === 504
-        ? 'Tiempo de espera agotado (504). El servidor tardó demasiado en completar todas las acciones.'
-        : 'Error del servidor (HTTP ' + res.status + ').');
+    if (!res.ok || data.error) {
+      const msgError = formatearErrorApi(data.error,res.status);
+      if (planResponse) { previewError(msgError); return; }
       agregarMensajeChat(escapeHtml(msgError), { esError: true });
       return;
     }

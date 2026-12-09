@@ -9,6 +9,19 @@ const instruction = [
   'Usa null para fechas no indicadas. Ante ambigüedad crítica pregunta en vez de inventar.',
 ].join(' ')
 const providers = new Set(['gemini', 'groq', 'local'])
+// Groq strict outputs require all object properties to be required and closed.
+function strictObject(properties) {
+  return {type:'object', properties, required:Object.keys(properties), additionalProperties:false}
+}
+const nullableDate = {type:['string','null']}
+const planSchema = strictObject({
+  newItems:{type:'array',items:strictObject({
+    id:{type:'string'}, title:{type:'string'}, quantity:{type:'integer'}, estimated_minutes_per_unit:{type:'integer'},
+    estimated:{type:'boolean'}, due_date:nullableDate, preferred_date:nullableDate,
+    priority:{type:'string',enum:['high','medium','low']}, dependencies:{type:'array',items:{type:'string'}}
+  })},
+  dudas_criticas:{type:'array',items:{type:'string'}}
+})
 const dayPattern = /^\d{4}-\d{2}-\d{2}$/
 const timePattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/
 const isInstant = value => typeof value === 'string' && timePattern.test(value) && Number.isFinite(Date.parse(value))
@@ -97,6 +110,19 @@ function httpFault(status) {
   return fault('HTTP_' + status, status === 429 || (status >= 500 && status < 600))
 }
 
+async function extractionHttpFault(response, key, provider) {
+  const error = provider === 'groq' && response.status === 413 ? fault('HTTP_413',true) : httpFault(response.status)
+  let message
+  try { message = (await response.json()).error?.message } catch { /* No diagnostic body. */ }
+  if (typeof message === 'string') {
+    // Drop echoed payloads, URLs, credentials and header dumps before truncation.
+    const safe = message.replaceAll(key,'[oculto]').split(/(?:\b(?:headers?|authorization|cookie|x-api-key|x-goog-api-key|api[_ -]?key|failed_generation|request body)\s*["']?\s*[:=]|https?:\/\/|[{}])/i)[0]
+    error.detail = cleanText(safe).replace(/[\x00-\x1f\x7f]+/g,' ').replace(/\s+/g,' ').trim().slice(0,180)
+  }
+  error.detail ||= 'El proveedor devolvió HTTP ' + response.status + '.'
+  return error
+}
+
 function geminiModel(env, lite) {
   return ((lite && env.GEMINI_LITE_MODEL) || env.GEMINI_MODEL || '').trim().replace(/^models\//, '')
 }
@@ -127,7 +153,10 @@ async function request(provider, payload, deps, signal, timeoutMs, lite) {
   const body = gemini ? {contents, systemInstruction: {parts: [{text: instruction}]},
     generationConfig: {responseMimeType: 'application/json'}} : {
     model, messages: [{role: 'system', content: instruction}, {role: 'user', content: payload}],
-    response_format: {type: 'json_object'}, max_completion_tokens: 1200,
+    response_format: model === 'openai/gpt-oss-120b'
+      ? {type:'json_schema',json_schema:{name:'planificacion',strict:true,schema:planSchema}}
+      : {type:'json_object'},
+    max_completion_tokens: 1200,
   }
   if (!gemini) {
     // UTF-8 bytes conservatively bound text tokens; reserve output and protocol overhead too.
@@ -140,7 +169,7 @@ async function request(provider, payload, deps, signal, timeoutMs, lite) {
     response = await (deps.fetch ?? fetch)(url, {method: 'POST', redirect: 'error', signal,
       headers: {...headers, 'Content-Type': 'application/json'}, body: JSON.stringify(body)})
   } catch { throw fault('NETWORK', true) }
-  if (!response.ok) throw !gemini && response.status === 413 ? fault('HTTP_413', true) : httpFault(response.status)
+  if (!response.ok) throw await extractionHttpFault(response,key,provider)
   let result
   try { result = await response.json() } catch (error) {
     throw error instanceof SyntaxError ? fault('INVALID_RESPONSE') : fault('NETWORK', true)
@@ -169,7 +198,7 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
   if (env.LLM_FALLBACK_PROVIDER && env.LLM_FALLBACK_PROVIDER !== selected[0]) selected.push(env.LLM_FALLBACK_PROVIDER)
   const attempts = []
   const error = code => ({error: {code, attempts}})
-  const timeoutMs = deps.timeoutMs ?? 30000
+  const timeoutMs = deps.timeoutMs ?? (Number(env.GEMINI_PLAN_TIMEOUT_MS || 45000))
   if (!selected.every(p => providers.has(p)) || !positive(timeoutMs)) return error('INVALID_CONFIGURATION')
   let minimal
   try { minimal = minimizarContextoPlanificacion({...contexto, mensaje}) } catch { return error('INVALID_CONTEXT') }
@@ -178,11 +207,14 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
   const existingTasks = contexto.existingTasks ?? []
   for (const provider of selected) {
     try {
-      const raw = await timedRequest(provider, payload, deps, timeoutMs, attempts.length > 0)
+      const deadline = provider === 'gemini' ? timeoutMs : deps.timeoutMs ?? 30000
+      const raw = await timedRequest(provider, payload, deps, deadline, attempts.length > 0)
       const extraction = normalize(raw, existingTasks.map(t => t.id))
       return {now: minimal.now, busyBlocks: minimal.busyBlocks, config: minimal.config, existingTasks, ...extraction, providerUsed: provider}
     } catch (failure) {
-      attempts.push({provider, code: failure.retryable !== undefined ? failure.code : 'INVALID_RESPONSE'})
+      const attempt = {provider, code: failure.retryable !== undefined ? failure.code : 'INVALID_RESPONSE'}
+      if (failure.detail) attempt.detail = failure.detail
+      attempts.push(attempt)
       if (provider === 'groq' && ['HTTP_429','HTTP_413'].includes(failure.code)) {
         const triedGemini = attempts.some(a => a.provider === 'gemini')
         if (!triedGemini || geminiModel(env,true) !== geminiModel(env,false)) {

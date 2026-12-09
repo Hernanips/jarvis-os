@@ -1,4 +1,4 @@
-const CACHE_NAME = 'jarvis-shell-v6';
+const CACHE_NAME = 'jarvis-shell-v7';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -7,7 +7,7 @@ self.addEventListener('install', () => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.map((k) => (k !== CACHE_NAME ? caches.delete(k) : null)))
+      Promise.all(keys.filter(k => k.startsWith('jarvis-shell-') && k !== CACHE_NAME).map(k => caches.delete(k)))
     ).then(() => self.clients.claim())
   );
 });
@@ -15,21 +15,21 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  if (event.request.method !== 'GET' || url.pathname.startsWith('/api')) {
+  if (url.origin !== self.location.origin || event.request.method !== 'GET' || url.pathname.startsWith('/api')) {
     return;
   }
 
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, {cache:'no-cache'})
       .then((res) => {
         if (res.ok && url.origin === self.location.origin) {
           const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)));
         }
         return res;
       })
       .catch(async () => {
-        const cached = await caches.match(event.request);
+        const cached = await (await caches.open(CACHE_NAME)).match(event.request);
         return cached || new Response('Offline', { status: 408 });
       })
   );

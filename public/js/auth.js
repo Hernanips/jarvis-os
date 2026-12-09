@@ -1,3 +1,4 @@
+import { fetchApi } from './apiClient.js';
 import {
   state,
   vibrar,
@@ -64,7 +65,7 @@ async function sincronizarRefreshTokenEnServidor(accessToken) {
       state.pendingStravaCode = null;
       window.history.replaceState(null, '', window.location.pathname);
 
-      const resSt = await fetch('/api', {
+      const resSt = await fetchApi({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -80,7 +81,7 @@ async function sincronizarRefreshTokenEnServidor(accessToken) {
     }
 
     const rToken = localStorage.getItem('jarvis_google_refresh_token') || '';
-    const res = await fetch('/api', {
+    const res = await fetchApi({
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -136,7 +137,7 @@ export async function cargarConfigYAuth() {
 
   try {
     mostrarErrorAuth('');
-    const res = await fetch('/api');
+    const res = await fetchApi();
     if (!res.ok) throw new Error('El servidor respondió con HTTP ' + res.status + ' en /api');
 
     const config = await res.json();

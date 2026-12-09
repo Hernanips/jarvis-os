@@ -71,7 +71,7 @@ for (const cause of ['429','timeout','network']) {
   })
 }
 
-test('dos fallos devuelven únicamente códigos y proveedores', async () => {
+test('dos fallos devuelven diagnósticos sin filtrar excepciones de red', async () => {
   let calls = 0
   const result = await extraerPlanificacion(mensaje, context, {env, fetch: async () => {
     calls++
@@ -80,7 +80,30 @@ test('dos fallos devuelven únicamente códigos y proveedores', async () => {
   }})
   assert.equal(calls, 2)
   assert.deepEqual(result, {error:{code:'EXTRACTION_FAILED', attempts:[
-    {provider:'gemini',code:'HTTP_503'}, {provider:'groq',code:'NETWORK'}]}})
+    {provider:'gemini',code:'HTTP_503',detail:'El proveedor devolvió HTTP 503.'}, {provider:'groq',code:'NETWORK'}]}})
+})
+
+test('GPT-OSS usa el contrato JSON estricto y conserva solo el diagnóstico saneado del 400', async () => {
+  let body
+  const result = await extraerPlanificacion(mensaje,context,{
+    env:{...env,LLM_PRIMARY_PROVIDER:'groq',LLM_FALLBACK_PROVIDER:'',GROQ_MODEL:'openai/gpt-oss-120b'},
+    fetch:async (url,init) => {
+      body = JSON.parse(init.body)
+      return Response.json({error:{message:'Invalid schema. Headers: Authorization: Bearer ' + env.GROQ_API_KEY,
+        failed_generation:secret}}, {status:400})
+    },
+  })
+  assert.deepEqual(Object.keys(body).sort(),['max_completion_tokens','messages','model','response_format'])
+  assert.equal(body.model,'openai/gpt-oss-120b')
+  assert.match(body.messages[0].content,/JSON/)
+  assert.equal(body.response_format.type,'json_schema')
+  const {strict,schema} = body.response_format.json_schema
+  assert.equal(strict,true)
+  for (const object of [schema,schema.properties.newItems.items]) {
+    assert.equal(object.additionalProperties,false)
+    assert.deepEqual(object.required,Object.keys(object.properties))
+  }
+  assert.deepEqual(result.error.attempts,[{provider:'groq',code:'HTTP_400',detail:'Invalid schema.'}])
 })
 
 test('un error de autenticación o un ítem inválido termina en el primer intento', async () => {

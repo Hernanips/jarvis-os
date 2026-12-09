@@ -6,14 +6,6 @@ import { initChat, ajustarAlturaInput, enviarRapido } from './chat.js';
 import { initAuth } from './auth.js';
 import { initTTS } from './tts.js';
 
-if ('caches' in window) {
-  caches.keys().then((keys) => {
-    keys.forEach((k) => {
-      if (k !== 'jarvis-shell-v6') caches.delete(k);
-    });
-  });
-}
-
 initTheme();
 initVoice({ onResize: ajustarAlturaInput });
 initShortcuts({ onSelectPrompt: enviarRapido });
@@ -24,7 +16,7 @@ initTTS();
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js')
+    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
       .then((reg) => reg.update())
       .catch((err) => console.log('Error al registrar el Service Worker:', err));
   });

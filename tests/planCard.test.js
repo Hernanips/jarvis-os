@@ -65,15 +65,34 @@ test('una respuesta de aplicación incierta permite reintentar la misma propuest
   card.button('Descartar').click();
 });
 
-test('el script de la PWA conserva /api en Production y Preview aunque exista una preferencia local', () => {
+test('la PWA mantiene fetch nativo y /api en Production y Preview incluso con Tailscale en localStorage', async t => {
+  const { fetchApi } = await import('../public/js/apiClient.js');
   const html = readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-  for (const origin of ['https://jarvis.vercel.app','https://jarvis-git-v2-abc.vercel.app','http://localhost:8080']) {
+  for (const origin of ['https://jarvis.vercel.app','https://jarvis-git-v2-abc.vercel.app','https://jarvis.example.org','http://localhost:8080']) {
     const requests = [];
-    const window = {fetch:(url,init) => requests.push([url,init.body])};
-    runInNewContext(script,{window,URL,location:new URL(origin),localStorage:{getItem:() => '11435'}});
-    for (const mode of ['plan_preview','plan_apply','transcribe']) window.fetch('/api',{body:mode});
-    const expected = origin.startsWith('http:') ? 'http://localhost:11435/api' : '/api';
-    assert.deepEqual(requests.map(r => r[0]),[expected,expected,expected]);
+    const native = (url,init) => requests.push(String(url));
+    const window = {fetch:native};
+    const location = new URL(origin);
+    globalThis.window = window;
+    globalThis.location = location;
+    t.after(() => {delete globalThis.window; delete globalThis.location;});
+    const localStorage = {getItem:key => key === 'jarvis_local_api_port' ? '11435' : 'https://stale.ts.net/api'};
+    runInNewContext(script,{window,URL,location,localStorage});
+    assert.equal(window.fetch,native);
+    window.fetch('/api');
+    for (const mode of ['plan_preview','plan_apply','transcribe']) fetchApi({body:mode});
+    const expected = origin.startsWith('http:') ? 'http://localhost:11435/api' : origin + '/api';
+    assert.deepEqual(requests,['/api',expected,expected,expected]);
   }
+});
+
+test('el 502 de planificación muestra los dos intentos en texto legible', async () => {
+  const {formatearErrorApi} = await import('../public/js/apiClient.js');
+  const message = formatearErrorApi({code:'EXTRACTION_FAILED',attempts:[
+    {provider:'gemini',code:'TIMEOUT'},{provider:'groq',code:'HTTP_400',detail:'Invalid schema.'}]},502);
+  assert.match(message,/Gemini: se agotó el tiempo/);
+  assert.match(message,/Groq: petición rechazada \(HTTP 400\).*Invalid schema/);
+  assert.doesNotMatch(message,/\[object Object\]/);
+  assert.equal(formatearErrorApi({code:{},attempts:[{},null]},502),'No se pudo completar la petición (HTTP 502).');
 });
