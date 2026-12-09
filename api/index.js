@@ -3,7 +3,7 @@ import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta } from '../src/services/executor.js';
 import { intercambiarCodigoStrava } from '../src/services/stravaApi.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
-import { elegirAccionRapida, transcribirAudio } from '../src/services/llmProvider.js';
+import { elegirAccionRapida, redactarLecturaRapida, transcribirAudio } from '../src/services/llmProvider.js';
 import {
   llamarOllamaLocal,
   clasificarPeticionConContexto,
@@ -415,19 +415,29 @@ export default async function handler(req, res) {
         const declarations = filtrarHerramientas(message)[0].functionDeclarations.filter(f =>
           !/memoria|_lote$|limpiar_completadas|borrar_lista/.test(f.name));
         const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
-        const {call,text} = await elegirAccionRapida(message,[{functionDeclarations:declarations}],today);
+        const {call,text} = await elegirAccionRapida(message,[{functionDeclarations:declarations}],today)
+          .catch(error => {
+            // Recover only an unambiguous, read-only daily status request.
+            if (/^\s*¿?\s*(?:qu[eé] (?:tareas? )?tengo(?: pendientes?)?|cu[aá]les son mis tareas pendientes)(?: para)? hoy\s*[?!.]*\s*$/i.test(message)) {
+              return {call:{name:'consultar_estado_dia',args:{}}};
+            }
+            throw error;
+          });
         const result = call ? await ejecutarHerramienta(call.name,call.args ?? {},userId,googleToken,googleRefreshToken) : null;
         const actions = result ? extraerRecibos(call.name,call.args ?? {},result) : [];
         const docs = result?._docPreview ? [result._docPreview] : [];
-        // Render real tool data locally, including private Drive/nutrition results.
-        const details = result && Object.fromEntries(Object.entries(result).filter(([k]) => !k.startsWith('_') && k !== 'ok'));
-        const reply = result ? (result.error || result.mensaje || actions.map(a => a.label).join('\n') ||
-          JSON.stringify(details,null,2)) : (text || 'Indica la acción que quieres realizar.');
+        const reading = HERRAMIENTAS_SOLO_LECTURA.has(call?.name)
+          ? await redactarLecturaRapida(call.name,result,message,today,{reserveGroq:async amount => {
+            const {data,error} = await supabase.rpc('reserve_groq_tokens',{amount});
+            return !error && data === true;
+          }}) : null;
+        const reply = reading?.reply || (result ? (result.error || result.mensaje || actions.map(a => a.label).join('\n') ||
+          'Acción completada.') : (text || 'Indica la acción que quieres realizar.'));
         const turnCreatedAt = new Date().toISOString();
         await supabase.from('chat_messages').insert([
           {user_id:userId,role:'user',content:message,created_at:turnCreatedAt},
           {user_id:userId,role:'model',content:reply,created_at:new Date(Date.parse(turnCreatedAt)+1).toISOString()}]);
-        return res.status(200).json({reply,actions,docs,turnCreatedAt,provider:'gemini',
+        return res.status(200).json({reply,actions,docs,turnCreatedAt,provider:reading?.provider ?? 'gemini',
           newGoogleToken:result?._newGoogleAccessToken ?? null});
       }
       const hace3Horas = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
