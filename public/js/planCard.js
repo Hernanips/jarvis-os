@@ -22,7 +22,8 @@ function dayText(day) {
 }
 
 function title(row) {
-  return (row.title || row.titulo || row.id) + (row.unit ? ' · ' + row.unit : '');
+  const label = row.title || row.titulo || row.id;
+  return row.unit && !label.endsWith(' (' + row.unit + ')') ? label + ' · ' + row.unit : label;
 }
 
 function changeText(entry) {
@@ -74,6 +75,7 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
     }
     const item = append(list, 'li', action + ' · ' + hour.format(start) + '–' + hour.format(new Date(task.end)) + ' · ' + title(task));
     if (task.due_date) append(item, 'small', '\nEntrega el ' + dayText(task.due_date));
+    if (task.lista_nombre || action === 'Crear') append(item, 'small', '\nLista: ' + (task.lista_nombre || 'Predeterminada'));
   }
   function section(label, lines) {
     if (!lines.length) return;

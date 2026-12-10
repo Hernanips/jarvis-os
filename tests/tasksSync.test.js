@@ -73,6 +73,7 @@ test('si Google crea la tarea y se pierde la respuesta, la reconciliación recup
   async function google(action, args) {
     assert.equal(action, 'crear_tarea')
     posts++
+    assert.match(args.description,/^Estimado: 30 min\n\n\[jarvis-task:[a-f0-9-]+\]$/)
     task = {id:'g2', title:args.title, notes:args.description, due:args.due_date}
     throw Object.assign(new Error('respuesta perdida'), {status:503})
   }

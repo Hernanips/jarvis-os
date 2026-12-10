@@ -24,15 +24,17 @@ test('recorre todas las páginas de listas y tareas conservando IDs, fechas y ba
     assert.equal(searchParams.get('showDeleted'), 'true')
     assert.equal(searchParams.get('showCompleted'), 'true')
     return response(page ? {items:[{id:'T2',deleted:true}]} : {items:[{id:'T1',title:'Repasar',
-      status:'completed',due:'2026-12-11T00:00:00Z',updated}],nextPageToken:'t/2'})
+      status:'completed',due:'2026-12-11T00:00:00Z',updated,notes:'Estimado: 20 min\n\n[jarvis-task:abc]'}],nextPageToken:'t/2'})
   }})
-  const {tasks, complete} = await deps.leerTareasGoogle()
+  const {tasks, lists, complete} = await deps.leerTareasGoogle()
   assert.equal(complete, true)
+  assert.deepEqual(lists, [{id:'L1',title:'Clase'}, {id:'L2',title:'Clase'}])
   assert.equal(calls.length, 5)
   assert.deepEqual(calls.map(c => c[1]), [null,'l+2',null,'t/2',null])
   assert.deepEqual(tasks.map(t => [t.google_task_id,t.list_id,t.lista,t.estado]), [
     ['T1','L1','L1','completed'], ['T2','L1','L1','deleted']])
   assert.deepEqual([tasks[0].titulo,tasks[0].fecha_planificada,tasks[0].updated], ['Repasar','2026-12-11',updated])
+  assert.equal(tasks[0].notes,'[jarvis-task:abc]')
 })
 
 test('reintenta tras 429 y renueva tras 401 con el refresh token del usuario', async () => {
@@ -101,7 +103,7 @@ test('el workflow reconcilia una baja de pendientes y aplica una sola alta aun c
       return response({id:'created'})
     }
     if (pathname === listPath) return response({items:[{id:'L',title:'Clases'}]})
-    if (pathname === listPath + '/@default') return response({id:'L'})
+    if (pathname === listPath + '/@default') return response({id:'L',title:'Clases'})
     assert.equal(pathname,'/tasks/v1/lists/L/tasks')
     return response({items:[{id:'old',title:'Historia',status:'completed'}]})
   }})
@@ -110,8 +112,10 @@ test('el workflow reconcilia una baja de pendientes y aplica una sola alta aun c
   assert.deepEqual(writes,[])
   assert.equal(diff.unchanged[0].status,'completed')
   assert.equal(diff.toCreate.length,1)
+  assert.equal(diff.toCreate[0].lista,'L')
+  assert.equal(diff.toCreate[0].lista_nombre,'Clases')
   for (let i=0; i<2; i++) await aplicarPropuestaPlan({userId,diffPlan:diff,deps})
   assert.equal(writes.length,1)
-  assert.match(writes[0].notes,/^\[jarvis-task:/)
+  assert.match(writes[0].notes,/^Estimado: 20 min\n\n\[jarvis-task:[a-f0-9-]+\]$/)
   assert.deepEqual(db.records.map(r => r.google_task_id),['old','created'])
 })

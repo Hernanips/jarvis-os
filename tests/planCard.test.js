@@ -19,12 +19,16 @@ class Element {
 
 function render(t, overrides = {}, apply = assert.fail) {
   globalThis.document = {createElement:tag => new Element(tag)};
-  t.after(() => { delete globalThis.document; });
-  const task = {id:'T',title:'Historia',unit:'1/3',start:'2026-12-10T23:15:00Z',end:'2026-12-10T23:45:00Z',due_date:'2026-12-14'};
+  const task = {id:'T',title:'Historia (1/3)',unit:'1/3',lista:'upv-id',lista_nombre:'UPV',
+    start:'2026-12-10T23:15:00Z',end:'2026-12-10T23:45:00Z',due_date:'2026-12-14'};
   const data = {diff:{toCreate:[task],toMove:[],unchanged:[{id:'H',title:'Inglés'}]},
     cambiosExternos:{cambios:[{id:'H',cambios:{estado:'completed'}}]},
     planId:Buffer.from(JSON.stringify({expires:Date.now()+1800000})).toString('base64url')+'.mock',...overrides};
   const card = new Element('section');
+  t.after(() => {
+    card.button('Descartar')?.click();
+    delete globalThis.document;
+  });
   mostrarPropuesta(card,data,{apply,revise() {}});
   return card;
 }
@@ -34,17 +38,18 @@ test('agrupa por día de Madrid, muestra entrega y cambios móviles y solo permi
   const card = render(t,{},() => { calls++; return new Promise(r => { resolve = r; }); });
   assert.ok(card.nodes().some(n => n.tag === 'h4' && n.textContent.includes('11 de diciembre')));
   const taskText = card.nodes().find(n => n.tag === 'li' && n.textContent.includes('Historia'));
-  assert.match(taskText.nodes().map(n => n.textContent).join(''), /1\/3\s+Entrega el lunes, 14 de diciembre/);
+  assert.match(taskText.nodes().map(n => n.textContent).join(''),
+    /Historia \(1\/3\)\s+Entrega el lunes, 14 de diciembre de 2026\s+Lista: UPV/);
   assert.ok(card.nodes().some(n => n.textContent === 'Inglés · completada'));
   const apply = card.button('Aplicar plan');
   const pending = apply.click();
   assert.equal(apply.disabled,true);
   await apply.click();
   assert.equal(calls,1);
-  resolve({receipts:[{titulo:'Historia',google_task_id:'google-id'}]});
+  resolve({receipts:[{titulo:'Historia (1/3)',google_task_id:'google-id'}]});
   await pending;
   assert.equal(card.nodes().some(n => n.tag === 'button'),false);
-  assert.ok(card.nodes().some(n => n.textContent.includes('google-id')));
+  assert.ok(card.nodes().some(n => n.textContent === 'Historia (1/3) · google-id'));
 });
 
 test('el chat renderiza una propuesta con preguntas incluso sin diff ni firma', t => {

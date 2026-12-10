@@ -97,7 +97,8 @@ export function crearGoogleTasksAdapter({userId, supabaseClient, accessToken, re
 
   async function leerTareasGoogle() {
     const tasks = []
-    for (const list of await pages(lists)) {
+    const catalog = (await pages(lists)).map(list => ({id:id(list.id), title:list.title}))
+    for (const list of catalog) {
       const rows = await pages(collection(list.id), {showCompleted:'true', showHidden:'true', showDeleted:'true', showAssigned:'true'})
       for (const row of rows) {
         tasks.push({id:id(row.id), google_task_id:row.id, list_id:list.id, lista:list.id, lista_nombre:list.title,
@@ -107,7 +108,12 @@ export function crearGoogleTasksAdapter({userId, supabaseClient, accessToken, re
           notes:row.notes?.match(/^\[jarvis-task:[a-f0-9-]+\]$/m)?.[0]})
       }
     }
-    return {tasks, complete:true}
+    return {tasks, lists:catalog, complete:true}
+  }
+
+  async function leerListaPredeterminada() {
+    const list = await request(lists + '/@default')
+    return {id:id(list.id), title:list.title}
   }
 
   async function ejecutarAccionGoogleFn(action, args) {
@@ -115,7 +121,7 @@ export function crearGoogleTasksAdapter({userId, supabaseClient, accessToken, re
     if (!create && action !== 'actualizar_tarea_por_id') throw new TypeError('Acción de Google Tasks desconocida')
     const taskId = create ? null : id(args.google_task_id)
     let listId = args.list_id ?? args.lista
-    if (!listId || listId === '@default') listId = id((await request(lists + '/@default')).id)
+    if (!listId || listId === '@default') listId = (await leerListaPredeterminada()).id
     const body = {}
     if (args.title !== undefined) body.title = args.title
     if (args.due_date !== undefined) body.due = googleDate(args.due_date)
@@ -127,5 +133,5 @@ export function crearGoogleTasksAdapter({userId, supabaseClient, accessToken, re
     return {ok:true, id:resultId, google_task_id:resultId, list_id:listId}
   }
 
-  return {supabaseClient, llm, leerTareasGoogle, ejecutarAccionGoogleFn}
+  return {supabaseClient, llm, leerTareasGoogle, leerListaPredeterminada, ejecutarAccionGoogleFn}
 }

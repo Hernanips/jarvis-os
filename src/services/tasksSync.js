@@ -41,6 +41,13 @@ function changes(row, desired) {
 
 function marker(id) { return '[jarvis-task:' + id + ']' }
 
+function creationNotes(row) {
+  const details = []
+  if (row.fecha_limite) details.push('Entrega: ' + row.fecha_limite)
+  if (row.minutos_estimados > 0) details.push('Estimado: ' + row.minutos_estimados + ' min')
+  return [details.join(' · '), marker(row.id)].filter(Boolean).join('\n\n')
+}
+
 /**
  * An array represents a FULL snapshot of all lists/pages including completed
  * and hidden tasks. For partial reads pass {tasks, complete:false}. Explicit
@@ -145,7 +152,7 @@ function plannedFields(task, row, planId) {
 /**
  * Call only after approval. ID-based adapter contract:
  * crear_tarea({title,lista,due_date,description}) returns {id} and stores the
- * exact description marker. actualizar_tarea_por_id({google_task_id,lista,
+ * description marker on its own line. actualizar_tarea_por_id({google_task_id,lista,
  * title,due_date}) patches that task in its current list, including null due.
  * The adapter must throw on failure. Never match a title or recreate on 404.
  */
@@ -195,7 +202,7 @@ export async function sincronizarHaciaGoogle(db, userId, diff, fn) {
     }
     let result
     try {
-      result = await google(fn, 'crear_tarea', {...args, description: marker(row.id)})
+      result = await google(fn, 'crear_tarea', {...args, description: creationNotes(row)})
     } catch (error) {
       // A definitive client rejection means no task was created.
       if ([400,401,403,404,429].includes(status(error))) await update(db, row, {creacion_pendiente: false})

@@ -3,6 +3,33 @@ import { extraerPlanificacion } from './llmProvider.js'
 import { planTasks } from './planner.js'
 import { reconciliarDesdeGoogle, sincronizarHaciaGoogle } from './tasksSync.js'
 
+function nombreCanonico(title) {
+  return typeof title === 'string' ? title.trim().normalize('NFC').toLocaleLowerCase('es') : ''
+}
+
+async function prepararOperacionesGoogle(diff, catalog, deps) {
+  const byName = new Map(), byId = new Map()
+  for (const list of catalog) {
+    byId.set(list.id, list.title)
+    const key = nombreCanonico(list.title)
+    if (key) byName.set(key, byName.has(key) ? null : list)
+  }
+  const getList = task => byName.get(nombreCanonico(task.lista))
+  let fallback = byName.get('mis tareas')
+  if (!fallback && catalog.length && diff.toCreate.some(task => !getList(task))) {
+    fallback = await deps.leerListaPredeterminada?.()
+  }
+  for (const task of diff.toCreate) {
+    const destination = getList(task) ?? fallback
+    // Keep the approved ID in the signed diff for the later serverless apply.
+    task.lista = destination?.id ?? null
+    task.lista_nombre = destination?.title ?? byId.get(task.lista) ?? null
+    const suffix = task.unit && !task.unit.endsWith('/1') ? ' (' + task.unit + ')' : ''
+    if (suffix && !task.title.endsWith(suffix)) task.title += suffix
+  }
+  for (const task of diff.toMove) task.lista_nombre = byId.get(task.lista) ?? null
+}
+
 function tareaParaPlanificar(row) {
   const task = {
     id: row.id, google_task_id: row.google_task_id, title: row.titulo, status: row.estado,
@@ -29,11 +56,14 @@ function tareaParaPlanificar(row) {
 export async function prepararPropuestaPlan({mensaje, userId, contexto, deps}) {
   const {estado, resumen} = await reconciliarDesdeGoogle(deps.supabaseClient, userId, contexto.tareasGoogleActuales)
   const existingTasks = estado.filter(row => row.estado !== 'deleted').map(tareaParaPlanificar)
+  const catalog = contexto.tareasGoogleActuales.lists ?? []
   // extraerPlanificacion calls minimizarContextoPlanificacion before contacting a provider.
-  const input = await extraerPlanificacion(mensaje, {...contexto, existingTasks}, deps.llm)
+  const input = await extraerPlanificacion(mensaje, {...contexto, existingTasks,
+    listasGoogle:catalog.map(list => list.title)}, deps.llm)
   if (input.error) return {diff: null, cambiosExternos: resumen, questions: [], conflicts: [], providerUsed: null, error: input.error}
 
   const diff = {...planTasks(input), plan_id: randomUUID(), user_id: userId}
+  await prepararOperacionesGoogle(diff, catalog, deps)
   return {diff, cambiosExternos: resumen, questions: diff.questions, conflicts: diff.conflicts, providerUsed: input.providerUsed}
 }
 

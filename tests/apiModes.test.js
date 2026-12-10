@@ -19,6 +19,9 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   }
   const userId = randomUUID(), posts = []
   const googleMethods = []
+  const catalog = [{id:'backlog',title:'Personal'}, {id:'lista',title:'Mis tareas'},
+    {id:'academic-list-fixture',title:'UPV'}, {id:'pets-list-fixture',title:'Mascotas'},
+    {id:'jarvis-list-fixture',title:'Project Jarvis'}, {id:'obscura-list-fixture',title:'Project OBSCURA'}]
   const backlog = Array.from({length:16}, (_, i) => ({
     id:randomUUID(), user_id:userId, google_task_id:'old-'+i, lista:'backlog', estado:'pending',
     titulo:['Vender en Vinted/Wallapop','Organizar armario','Menús'][i] ?? 'Pendiente '+i,
@@ -27,13 +30,16 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   const db = database(backlog)
   const dictado = 'Organízame esto a partir de mañana jueves 10: a las 11:30 tengo que ir a secretaría a que me verifiquen la nota del grado superior (calcula unos 45 minutos), mañana también quiero terminar mi parte del trabajo de Color (calcula unas 2 horas, entrega el 15) y necesito comprar una carpeta para la entrega de Fundamentos del Dibujo del miércoles 16 (unos 30 minutos).'
   const deadline = new Date(Date.now() + 3 * 86400000).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'})
-  const dictadoCinco = 'Organízame tres TA de 45 minutos cada uno, un repaso de 25 minutos y una lámina de una hora que entrego el ' + deadline + '.'
+  const dictadoCinco = 'Organízame tres TA de Programación de 45 minutos cada uno, un repaso de Color de 25 minutos y una lámina de Dibujo de una hora que entrego el ' + deadline + '.'
   t.mock.method(globalThis,'fetch',async (url,init) => {
     if (new URL(url).hostname.endsWith('googleapis.com') && !url.includes('generativelanguage')) googleMethods.push(init.method)
     if (url.includes('calendarList')) return Response.json({})
-    if (url.includes('users/@me/lists?')) return Response.json({items:[{id:'backlog',title:'Personal'}]})
+    if (url.includes('users/@me/lists?')) return Response.json({items:catalog})
     if (url.includes('/lists/backlog/tasks?')) return Response.json({items:backlog.map(r =>
       ({id:r.google_task_id,title:r.titulo,status:'needsAction'}))})
+    const listId = new URL(url).pathname.match(/\/lists\/([^/]+)\/tasks$/)?.[1]
+    if (listId && init.method === 'GET') return Response.json({items:posts.filter(row => row.listId === listId)
+      .map(row => ({id:row.id,title:row.title,notes:row.notes,due:row.due,status:'needsAction'}))})
     if (url.includes('/models/gemini-3.8-flash:')) {
       const request = JSON.parse(init.body)
       assert.equal(init.headers['x-goog-api-key'],'gemini-fixture')
@@ -42,10 +48,12 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
       assert.doesNotMatch(input,/Vinted|Organizar armario|Menús/)
       if (input.includes(dictadoCinco)) {
         assert.match(request.systemInstruction.parts[0].text,/usa "medium"/)
+        assert.deepEqual(JSON.parse(input).listasGoogle,catalog.map(list => list.title))
+        assert.doesNotMatch(input,/academic-list-fixture|pets-list-fixture/)
         const newItems = [
-          {title:'TA',quantity:3,estimated_minutes_per_unit:45,estimated:false},
-          {title:'Repaso',quantity:1,estimated_minutes_per_unit:25,estimated:false},
-          {title:'Lámina',quantity:1,estimated_minutes_per_unit:60,estimated:false,due_date:deadline},
+          {title:'TA de Programación',quantity:3,estimated_minutes_per_unit:45,estimated:false,lista:' UPV '},
+          {title:'Repaso de Color',quantity:1,estimated_minutes_per_unit:25,estimated:false,lista:'UPV'},
+          {title:'Lámina de Dibujo',quantity:1,estimated_minutes_per_unit:60,estimated:false,due_date:deadline,lista:'upv'},
         ]
         const text = JSON.stringify({newItems,dudas_criticas:[
           '¿Qué prioridad tienen los TA?', '¿Cuál es la `due_date` del repaso?',
@@ -59,11 +67,13 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
         title,quantity:1,estimated:true,estimated_minutes_per_unit:minutes})),dudas_criticas:[]})
       return Response.json({candidates:[{content:{parts:[{text}]}}]})
     }
-    if (url.endsWith('lists/@default')) return Response.json({id:'lista'})
     if (url.endsWith('/chat/completions')) {
       assert.equal(init.headers.Authorization,'Bearer groq-fixture')
-      assert.equal(JSON.parse(init.body).model,'groq-plan')
-      const text = JSON.stringify({newItems:[{title:'Repasar',quantity:1,estimated_minutes_per_unit:20,estimated:true}],
+      const request = JSON.parse(init.body)
+      assert.equal(request.model,'groq-plan')
+      assert.deepEqual(JSON.parse(request.messages[1].content).listasGoogle,catalog.map(list => list.title))
+      const text = JSON.stringify({newItems:[{title:'Repasar',quantity:1,estimated_minutes_per_unit:20,
+        estimated:true,lista:'Lista inventada'}],
         dudas_criticas:[]})
       return Response.json({choices:[{message:{content:text}}]})
     }
@@ -72,9 +82,10 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
       assert.equal(init.body.get('model'),'whisper-test')
       return Response.json({text:'Repasar'})
     }
-    assert.ok(url.endsWith('/lists/lista/tasks') && init.method === 'POST')
-    posts.push(init.body)
-    return Response.json({id:'real-mock-id'})
+    assert.ok(['lista','academic-list-fixture'].includes(listId) && init.method === 'POST')
+    const id = listId === 'lista' ? 'real-mock-id' : 'upv-task-' + posts.length
+    posts.push({listId,id,...JSON.parse(init.body)})
+    return Response.json({id})
   })
   const {supabase} = await import('../src/config/clients.js')
   const {default:handler} = await import('../api/index.js')
@@ -101,7 +112,7 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     assert.deepEqual(automatic.payload.conflicts,[])
     assert.ok(googleMethods.length >= 2 && googleMethods.every(method => method === 'GET'))
   })
-  await t.test('el dictado con campos opcionales omitidos propone cinco unidades y devuelve un plan firmado', async () => {
+  await t.test('el dictado académico propone cinco tareas para UPV y aplica los títulos numerados por ID de lista', async () => {
     const preview = await post({message:dictadoCinco})
     assert.equal(preview.code,200)
     assert.equal(preview.payload.mode,'plan_preview')
@@ -110,26 +121,42 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     assert.equal(toCreate.length,5)
     for (const task of toCreate) {
       assert.equal(task.priority,'medium')
-      assert.equal(task.due_date,task.title === 'Lámina' ? deadline : null)
+      assert.equal(task.due_date,task.title === 'Lámina de Dibujo' ? deadline : null)
       assert.equal(task.preferred_date,null)
-      assert.equal(task.lista,null)
+      assert.equal(task.lista,'academic-list-fixture')
+      assert.equal(task.lista_nombre,'UPV')
       assert.equal(task.asignatura,null)
     }
     const [payload, signature] = preview.payload.planId.split('.')
     assert.equal(signature,createHmac('sha256',settings.GOOGLE_CLIENT_SECRET).update('jarvis:plan:v1:'+payload).digest('base64url'))
     assert.deepEqual(JSON.parse(Buffer.from(payload,'base64url')).diff.toCreate,toCreate)
     assert.equal(posts.length,0)
+    const titles = ['Lámina de Dibujo','Repaso de Color','TA de Programación (1/3)',
+      'TA de Programación (2/3)','TA de Programación (3/3)']
+    for (let i=0;i<2;i++) {
+      const applied = await post({mode:'plan_apply',planId:preview.payload.planId})
+      assert.equal(applied.code,200)
+      assert.deepEqual(applied.payload.receipts.map(row => row.titulo).sort(),titles)
+      assert.ok(applied.payload.receipts.every(row => row.lista === 'academic-list-fixture'))
+    }
+    assert.deepEqual(posts.map(row => row.title).sort(),titles)
+    assert.ok(posts.every(row => row.listId === 'academic-list-fixture'))
+    const drawing = posts.find(row => row.title === 'Lámina de Dibujo')
+    assert.ok(drawing.notes.startsWith('Entrega: ' + deadline + ' · Estimado: 60 min'))
+    assert.match(drawing.notes,/\n\n\[jarvis-task:[a-f0-9-]+\]$/)
   })
   const preview = await post({mode:'plan_preview',message:'Repasar'})
   assert.equal(preview.code,200)
   assert.equal(preview.payload.diff.toCreate.length,1)
-  assert.equal(posts.length,0)
+  assert.equal(posts.length,5)
+  assert.equal(preview.payload.diff.toCreate[0].lista_nombre,'Mis tareas')
   for (let i=0;i<2;i++) {
     const applied = await post({mode:'plan_apply',planId:preview.payload.planId})
     assert.equal(applied.code,200)
     assert.equal(applied.payload.receipts[0].google_task_id,'real-mock-id')
   }
-  assert.equal(posts.length,1)
+  assert.equal(posts.length,6)
+  assert.equal(posts.at(-1).listId,'lista')
   assert.deepEqual((await post({mode:'transcribe',audioBase64:'YQ==',mimeType:'audio/webm'})).payload,
     {transcript:'Repasar',provider:'groq'})
   await t.test('plan_preview usa Groq si falta el modelo de Gemini y Groq está completo', async t => {
@@ -143,6 +170,7 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     assert.equal(onlyGroq.code,200)
     assert.equal(onlyGroq.payload.providerUsed,'groq')
     assert.ok(onlyGroq.payload.planId)
+    assert.equal(onlyGroq.payload.diff.toCreate[0].lista_nombre,'Mis tareas')
   })
   await t.test('el 502 de configuración conserva el diagnóstico seguro hasta el chat', async () => {
     process.env.GEMINI_MODEL = ''
