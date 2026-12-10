@@ -7,20 +7,25 @@ const instruction = [
   'No dupliques en newItems las tareas que se reprograman. No preguntes por duraciones del inventario existente.',
   'Cada ítem tiene id único, title, quantity y estimated_minutes_per_unit (enteros positivos),',
   'estimated (true para una duración inferida), due_date y preferred_date (YYYY-MM-DD o null),',
-  'priority (high, medium o low) y dependencies (IDs). Conserva cantidades y dependencias.',
-  'Usa null para fechas no indicadas. Ante ambigüedad crítica pregunta en vez de inventar.',
+  'priority (high, medium o low), lista (ID de lista explícito o null), asignatura (texto o null) y dependencies (IDs).',
+  'Conserva cantidades y dependencias. Si no se indica priority, usa "medium". Si no se indican due_date,',
+  'preferred_date, lista o asignatura, usa null. No preguntes por ninguno de esos campos solo porque falte.',
+  'Incluye dudas_criticas únicamente si no puedes planificar, por ejemplo si no puedes inferir la duración,',
+  'si la cantidad es contradictoria o si se indica una fecha imposible. Omite el ítem bloqueado y explica',
+  'en la pregunta qué dato impide planificar. Escribe las preguntas en español natural, sin nombres técnicos del esquema.',
 ].join(' ')
 const providers = new Set(['gemini', 'groq', 'local'])
 // Groq strict outputs require all object properties to be required and closed.
 function strictObject(properties) {
   return {type:'object', properties, required:Object.keys(properties), additionalProperties:false}
 }
-const nullableDate = {type:['string','null']}
+const nullableString = {type:['string','null']}
 const planSchema = strictObject({
   newItems:{type:'array',items:strictObject({
     id:{type:'string'}, title:{type:'string'}, quantity:{type:'integer'}, estimated_minutes_per_unit:{type:'integer'},
-    estimated:{type:'boolean'}, due_date:nullableDate, preferred_date:nullableDate,
-    priority:{type:'string',enum:['high','medium','low']}, dependencies:{type:'array',items:{type:'string'}}
+    estimated:{type:'boolean'}, due_date:nullableString, preferred_date:nullableString,
+    priority:{type:'string',enum:['high','medium','low']}, lista:nullableString, asignatura:nullableString,
+    dependencies:{type:'array',items:{type:'string'}}
   })},
   replanTaskIds:{type:'array',items:{type:'string'}},
   dudas_criticas:{type:'array',items:{type:'string'}}
@@ -88,6 +93,29 @@ function fault(code, retryable = false) {
   return Object.assign(new Error(code), {code, retryable})
 }
 
+const questionLabels = {
+  id:'identificador', title:'título', quantity:'cantidad', estimated_minutes_per_unit:'duración por unidad',
+  estimated:'duración estimada', due_date:'fecha de entrega', preferred_date:'día preferido',
+  priority:'prioridad', lista:'lista', asignatura:'asignatura', dependencies:'dependencias', newitems:'tareas nuevas',
+  replantaskids:'tareas por reprogramar', dudas_criticas:'dudas',
+}
+const schemaLabels = new RegExp('`?\\b(' + Object.keys(questionLabels).join('|') + ')\\b`?', 'gi')
+
+function normalizeQuestions(questions, hasSchedulableItems) {
+  const optional = /\b(?:prioridad|que urgencia|fecha (?:de (?:entrega|vencimiento)|limite|preferida)|dia preferido|lista|asignatura|cuando (?:es la entrega|vence|entregas?)|que dia (?:entregas?|vence)|para cuando)\b/
+  const contradiction = /\b(?:contradic\w*|incompatib\w*|imposible|invalid[ao]s?|no (?:existen?|coinciden?|es valid[ao])|ya paso|o (?:el |la )?(?:\d+|hoy|manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo))\b/
+  const required = /\b(?:cantidad|duracion|cuant[oa]s?|dependencias?)\b/
+  const cleaned = questions.map(question => cleanText(question)
+    .replace(schemaLabels, (_, field) => questionLabels[field.toLowerCase()]))
+  if (!hasSchedulableItems) return cleaned
+  // Only ignore requests for optional metadata. Keep explicit contradictions,
+  // invalid dates and mixed questions about time or quantity.
+  return cleaned.filter(question => {
+    const plain = question.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase()
+    return !optional.test(plain) || required.test(plain) || contradiction.test(plain)
+  })
+}
+
 function normalize(raw, existingIds) {
   const invalid = () => { throw fault('INVALID_RESPONSE') }
   let parsed
@@ -106,7 +134,7 @@ function normalize(raw, existingIds) {
     for (const day of [item.due_date, item.preferred_date]) if (day != null && !isDay(day)) invalid()
     const out = {title, quantity: item.quantity, estimated_minutes_per_unit: item.estimated_minutes_per_unit,
       estimated: item.estimated, due_date: item.due_date ?? null, preferred_date: item.preferred_date ?? null,
-      priority, dependencies}
+      priority, lista: cleanText(item.lista) || null, asignatura: cleanText(item.asignatura) || null, dependencies}
     if (item.id != null) {
       if (typeof item.id !== 'string' || !item.id.trim() || ids.has(item.id) || item.id.includes('/')) invalid()
       ids.add(item.id)
@@ -117,7 +145,7 @@ function normalize(raw, existingIds) {
   const requested = parsed.replanTaskIds ?? []
   if (!Array.isArray(requested) || !requested.every(id => typeof id === 'string')) invalid()
   const replanTaskIds = existingIds.filter(id => requested.includes(id))
-  return {newItems, replanTaskIds, dudas_criticas: parsed.dudas_criticas.map(q => q.trim())}
+  return {newItems, replanTaskIds, dudas_criticas: normalizeQuestions(parsed.dudas_criticas, newItems.length > 0)}
 }
 
 function httpFault(status) {

@@ -98,17 +98,17 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   const large = integer(config.largeTaskMinutes ?? 120, 1)
   const ids = new Set()
   const selected = new Set(replanTaskIds), preservedBlocks = []
-  const groups = new Map(), done = new Map(), jobs = []
+  const groups = new Map(), scheduledUnits = new Map(), done = new Map(), jobs = []
   let last = shift(today, 6)
   function register(id) {
     if (typeof id !== 'string' || !id || ids.has(id)) throw new TypeError('ID vacío o duplicado')
     ids.add(id)
   }
-  function job(row, id, duration, existing, big) {
+  function job(row, id, duration, existing, big, unit = 0) {
     if (row.due_date) last = [last, date(row.due_date)].sort().at(-1)
     if (row.preferred_date) last = [last, date(row.preferred_date)].sort().at(-1)
     if (existing && row.start) last = [last, local(instant(row.start)).slice(0, 10)].sort().at(-1)
-    jobs.push({row, id, duration: integer(duration, 1), existing, big, priority: rank(row.priority)})
+    jobs.push({row, id, duration: integer(duration, 1), existing, big, unit, priority: rank(row.priority)})
   }
   for (const row of existingTasks) {
     register(row.id)
@@ -145,9 +145,10 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
       register(id)
       units.push(id)
       const row = {...item, id, source_id: sourceId, quantity: 1, unit: unit + '/' + quantity, status: 'pending'}
-      job(row, id, minutes, false, minutes * quantity >= large)
+      job(row, id, minutes, false, minutes * quantity >= large, unit)
     }
     groups.set(sourceId, units)
+    scheduledUnits.set(sourceId, [])
   }
   if (config.endDate) last = date(config.endDate)
   const occupied = busyBlocks.map(interval)
@@ -170,6 +171,26 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     d.slots = cut(d.slots, start, end)
     d.used += end - start
     done.set(j.id, end)
+  }
+  function recordNewUnit(row) {
+    // Units of an item are interchangeable when allocating time. Insert each
+    // slot chronologically so existing unit IDs can only move earlier.
+    const units = scheduledUnits.get(row.source_id)
+    let {start, end} = row
+    for (const unit of units) {
+      if (unit.start <= start) continue
+      const previous = {start: unit.start, end: unit.end}
+      unit.start = start
+      unit.end = end
+      done.set(unit.id, instant(end))
+      start = previous.start
+      end = previous.end
+    }
+    row.start = start
+    row.end = end
+    done.set(row.id, instant(end))
+    units.push(row)
+    diff.toCreate.push(row)
   }
   // Keep valid appointments before distributing unscheduled work.
   const fixed = jobs.filter(j => j.existing && (j.row.start || j.row.end))
@@ -210,7 +231,8 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
       break
     }
     ready.sort((a, b) => compare(a.j.deadline, b.j.deadline) || b.j.priority - a.j.priority ||
-      a.choices.length - b.choices.length || b.j.duration - a.j.duration || compare(a.j.id, b.j.id))
+      a.choices.length - b.choices.length || b.j.duration - a.j.duration ||
+      compare(a.j.row.source_id ?? a.j.id, b.j.row.source_id ?? b.j.id) || a.j.unit - b.j.unit)
     const {j, choices} = ready[0]
     pending.splice(pending.indexOf(j), 1)
     choices.sort((x, y) => Number(x.d.day > j.target) - Number(y.d.day > j.target) ||
@@ -222,7 +244,9 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     }
     const {d, a} = choices[0], b = a + j.duration
     reserve(d, a, b, j)
-    diff[j.existing ? 'toMove' : 'toCreate'].push({...j.row, start: iso(a), end: iso(b)})
+    const row = {...j.row, start: iso(a), end: iso(b)}
+    if (j.existing) diff.toMove.push(row)
+    else recordNewUnit(row)
   }
   // Account for residual capacity once across all rejected units. Fragmented
   // minutes count toward capacity but cannot be used for an indivisible block.

@@ -83,10 +83,10 @@ test('una segunda aprobación de la misma propuesta conserva los IDs y no repite
 
 for (const kind of ['dudas', 'sobrecarga']) {
   test(kind + ' impide aplicar incluso si hay cambios parciales', async () => {
-    const s = scenario(kind === 'dudas' ? {dudas_criticas:['¿Qué día es la entrega?']} :
+    const s = scenario(kind === 'dudas' ? {dudas_criticas:['¿La fecha de entrega es el 10 o el 12?']} :
       {newItems:[{...item, estimated_minutes_per_unit:1440}]})
     const proposal = await s.prepare()
-    if (kind === 'dudas') assert.deepEqual(proposal.questions, ['¿Qué día es la entrega?'])
+    if (kind === 'dudas') assert.deepEqual(proposal.questions, ['¿La fecha de entrega es el 10 o el 12?'])
     else {
       assert.ok(proposal.conflicts[0].missingHours > 0)
       assert.equal(proposal.diff.toMove.length, 1)

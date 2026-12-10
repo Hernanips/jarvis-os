@@ -16,7 +16,7 @@ const context = {now, historial: [secret], tokens: {refresh: secret}, drive: [{n
   config: {cutoff: '21:00', informe: secret}}
 const extraction = {newItems: [{id:'ejercicio', title:'Ejercicio de historia', quantity:2,
   estimated_minutes_per_unit:10, estimated:false, due_date:'2026-12-10', preferred_date:null,
-  priority:'medium', dependencies:['otra']}], replanTaskIds:['otra'], dudas_criticas:[]}
+  priority:'medium', lista:null, asignatura:null, dependencies:['otra']}], replanTaskIds:['otra'], dudas_criticas:[]}
 const answer = (provider, content = extraction) => ({ok:true, json: async () => provider === 'gemini' ?
   {candidates:[{content:{parts:[{text:JSON.stringify(content)}]}}]} :
   {choices:[{message:{content:JSON.stringify(content)}}]}})
@@ -46,6 +46,23 @@ test('la extracción de Gemini se pasa directamente a planTasks', async () => {
   assert.deepEqual(diff.conflicts, [])
   assert.equal(diff.unchanged[0].id, 'hecha')
   assert.ok(diff.toCreate.every(r => r.start >= diff.toMove[0].end))
+})
+
+test('mantiene dudas bloqueantes en español y elimina las preguntas sobre datos opcionales', async () => {
+  const result = await extraerPlanificacion(mensaje,context,{
+    env, fetch:async () => answer('gemini',{...extraction,dudas_criticas:[
+      '¿Cuál es la `priority` de Historia?',
+      '¿Qué `preferred_date` prefieres?',
+      'La `due_date` 2026-02-31 no existe. ¿Qué día querías indicar?',
+      '¿Cuál es la `quantity` correcta, 3 o 4?',
+      '¿Cuál es la `estimated_minutes_per_unit`? No puedo inferirla.',
+    ]}),
+  })
+  assert.deepEqual(planTasks(result).questions,[
+    'La fecha de entrega 2026-02-31 no existe. ¿Qué día querías indicar?',
+    '¿Cuál es la cantidad correcta, 3 o 4?',
+    '¿Cuál es la duración por unidad? No puedo inferirla.',
+  ])
 })
 
 test('normaliza selectores, claves y modelos pegados con comillas y CR', async () => {

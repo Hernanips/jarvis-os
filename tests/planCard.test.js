@@ -20,7 +20,7 @@ class Element {
 function render(t, overrides = {}, apply = assert.fail) {
   globalThis.document = {createElement:tag => new Element(tag)};
   t.after(() => { delete globalThis.document; });
-  const task = {id:'T',title:'Historia',start:'2026-12-10T23:15:00Z',end:'2026-12-10T23:45:00Z',due_date:'2026-12-14'};
+  const task = {id:'T',title:'Historia',unit:'1/3',start:'2026-12-10T23:15:00Z',end:'2026-12-10T23:45:00Z',due_date:'2026-12-14'};
   const data = {diff:{toCreate:[task],toMove:[],unchanged:[{id:'H',title:'Inglés'}]},
     cambiosExternos:{cambios:[{id:'H',cambios:{estado:'completed'}}]},
     planId:Buffer.from(JSON.stringify({expires:Date.now()+1800000})).toString('base64url')+'.mock',...overrides};
@@ -33,7 +33,8 @@ test('agrupa por día de Madrid, muestra entrega y cambios móviles y solo permi
   let resolve, calls = 0;
   const card = render(t,{},() => { calls++; return new Promise(r => { resolve = r; }); });
   assert.ok(card.nodes().some(n => n.tag === 'h4' && n.textContent.includes('11 de diciembre')));
-  assert.ok(card.nodes().some(n => n.textContent.includes('Entrega el lunes, 14 de diciembre')));
+  const taskText = card.nodes().find(n => n.tag === 'li' && n.textContent.includes('Historia'));
+  assert.match(taskText.nodes().map(n => n.textContent).join(''), /1\/3\s+Entrega el lunes, 14 de diciembre/);
   assert.ok(card.nodes().some(n => n.textContent === 'Inglés · completada'));
   const apply = card.button('Aplicar plan');
   const pending = apply.click();

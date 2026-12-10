@@ -25,6 +25,20 @@ test('cinco unidades atómicas con duración, estimación y reparto equilibrado'
   }
 })
 
+test('tres TA de 45 minutos conservan el orden cronológico al repartirse entre viernes y sábado', () => {
+  const diff = run({now:'2026-12-11T08:00:00+01:00',
+    newItems:[item('ta',3,{estimated_minutes_per_unit:45,due_date:null})],
+    config:{dayEnd:'10:30',endDate:'2026-12-12'}})
+  const chronological = diff.toCreate.toSorted((a, b) => Date.parse(a.start) - Date.parse(b.start))
+  assert.deepEqual(diff.conflicts,[])
+  assert.deepEqual(chronological.map(r => [r.id, r.unit, r.start]), [
+    ['ta/1','1/3','2026-12-11T08:00:00.000Z'],
+    ['ta/2','2/3','2026-12-11T08:45:00.000Z'],
+    ['ta/3','3/3','2026-12-12T08:00:00.000Z'],
+  ])
+  checkIntervals(chronological)
+})
+
 test('veinte unidades desordenadas conservan cada origen y cada ID', () => {
   const items = [item('tema-c', 7), item('tema-a', 4), item('tema-b', 9)]
   const diff = run({newItems: items})
@@ -39,6 +53,10 @@ test('treinta unidades de tres asignaturas respetan sus entregas y el margen ele
   const items = ['11','13','15'].map((d, i) => item('asignatura-' + i, 10, {due_date: '2026-12-' + d}))
   const diff = run({newItems: items, config: {leadDays: 2}})
   assert.equal(diff.toCreate.length, 30)
+  for (const i of items) {
+    const units = diff.toCreate.filter(r => r.source_id === i.id).toSorted((a, b) => Date.parse(a.start) - Date.parse(b.start))
+    assert.deepEqual(units.map(r => r.unit), Array.from({length:10}, (_, index) => (index + 1) + '/10'))
+  }
   for (const r of diff.toCreate) {
     const target = Date.parse(r.due_date + 'T23:59:00+01:00') - 2 * 86400000
     assert.ok(Date.parse(r.end) <= target)

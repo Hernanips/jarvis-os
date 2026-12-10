@@ -26,6 +26,8 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   }))
   const db = database(backlog)
   const dictado = 'Organízame esto a partir de mañana jueves 10: a las 11:30 tengo que ir a secretaría a que me verifiquen la nota del grado superior (calcula unos 45 minutos), mañana también quiero terminar mi parte del trabajo de Color (calcula unas 2 horas, entrega el 15) y necesito comprar una carpeta para la entrega de Fundamentos del Dibujo del miércoles 16 (unos 30 minutos).'
+  const deadline = new Date(Date.now() + 3 * 86400000).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'})
+  const dictadoCinco = 'Organízame tres TA de 45 minutos cada uno, un repaso de 25 minutos y una lámina de una hora que entrego el ' + deadline + '.'
   t.mock.method(globalThis,'fetch',async (url,init) => {
     if (new URL(url).hostname.endsWith('googleapis.com') && !url.includes('generativelanguage')) googleMethods.push(init.method)
     if (url.includes('calendarList')) return Response.json({})
@@ -36,8 +38,22 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
       const request = JSON.parse(init.body)
       assert.equal(init.headers['x-goog-api-key'],'gemini-fixture')
       assert.equal(request.generationConfig.responseMimeType,'application/json')
-      assert.doesNotMatch(request.contents[0].parts[0].text,/Vinted|Organizar armario|Menús/)
-      const items = request.contents[0].parts[0].text.includes('secretaría') ?
+      const input = request.contents[0].parts[0].text
+      assert.doesNotMatch(input,/Vinted|Organizar armario|Menús/)
+      if (input.includes(dictadoCinco)) {
+        assert.match(request.systemInstruction.parts[0].text,/usa "medium"/)
+        const newItems = [
+          {title:'TA',quantity:3,estimated_minutes_per_unit:45,estimated:false},
+          {title:'Repaso',quantity:1,estimated_minutes_per_unit:25,estimated:false},
+          {title:'Lámina',quantity:1,estimated_minutes_per_unit:60,estimated:false,due_date:deadline},
+        ]
+        const text = JSON.stringify({newItems,dudas_criticas:[
+          '¿Qué prioridad tienen los TA?', '¿Cuál es la `due_date` del repaso?',
+          '¿En qué lista los pongo?', '¿A qué asignatura pertenecen?',
+        ]})
+        return Response.json({candidates:[{content:{parts:[{text}]}}]})
+      }
+      const items = input.includes('secretaría') ?
         [['Secretaría',45],['Trabajo de Color',120],['Comprar carpeta',30]] : [['Repasar',20]]
       const text = JSON.stringify({newItems:items.map(([title,minutes]) => ({
         title,quantity:1,estimated:true,estimated_minutes_per_unit:minutes})),dudas_criticas:[]})
@@ -84,6 +100,25 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     assert.deepEqual(automatic.payload.questions,[])
     assert.deepEqual(automatic.payload.conflicts,[])
     assert.ok(googleMethods.length >= 2 && googleMethods.every(method => method === 'GET'))
+  })
+  await t.test('el dictado con campos opcionales omitidos propone cinco unidades y devuelve un plan firmado', async () => {
+    const preview = await post({message:dictadoCinco})
+    assert.equal(preview.code,200)
+    assert.equal(preview.payload.mode,'plan_preview')
+    assert.deepEqual(preview.payload.questions,[])
+    const {toCreate} = preview.payload.diff
+    assert.equal(toCreate.length,5)
+    for (const task of toCreate) {
+      assert.equal(task.priority,'medium')
+      assert.equal(task.due_date,task.title === 'Lámina' ? deadline : null)
+      assert.equal(task.preferred_date,null)
+      assert.equal(task.lista,null)
+      assert.equal(task.asignatura,null)
+    }
+    const [payload, signature] = preview.payload.planId.split('.')
+    assert.equal(signature,createHmac('sha256',settings.GOOGLE_CLIENT_SECRET).update('jarvis:plan:v1:'+payload).digest('base64url'))
+    assert.deepEqual(JSON.parse(Buffer.from(payload,'base64url')).diff.toCreate,toCreate)
+    assert.equal(posts.length,0)
   })
   const preview = await post({mode:'plan_preview',message:'Repasar'})
   assert.equal(preview.code,200)

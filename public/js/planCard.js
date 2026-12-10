@@ -73,7 +73,7 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
       currentDay = day;
     }
     const item = append(list, 'li', action + ' · ' + hour.format(start) + '–' + hour.format(new Date(task.end)) + ' · ' + title(task));
-    if (task.due_date) append(item, 'small', 'Entrega el ' + dayText(task.due_date));
+    if (task.due_date) append(item, 'small', '\nEntrega el ' + dayText(task.due_date));
   }
   function section(label, lines) {
     if (!lines.length) return;
