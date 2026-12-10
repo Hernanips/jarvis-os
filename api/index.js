@@ -418,7 +418,13 @@ export default async function handler(req, res) {
         const declarations = filtrarHerramientas(message)[0].functionDeclarations.filter(f =>
           !/memoria|_lote$|limpiar_completadas|borrar_lista/.test(f.name));
         const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
-        const {call,text} = await elegirAccionRapida(message,[{functionDeclarations:declarations}],today)
+        const accionSobreTareas = declarations.some(f => f.name === 'borrar_tarea') &&
+          /\b(?:borr|elimin|quit|suprim|tach|marc|complet|edit|cambi|muev|mov|cre|anad|añad|agreg)\p{L}*\b/iu.test(message) &&
+          /\b(?:tareas?|subtareas?|listas?|sketchbook|upv|tach\p{L}*|pendientes?|atrasad[ao]s?)\b/iu.test(message);
+        const catalogo = accionSobreTareas
+          ? await ejecutarHerramienta('listar_listas_tasks',{},userId,googleToken,googleRefreshToken) : null;
+        const {call,text} = await elegirAccionRapida(message,[{functionDeclarations:declarations}],today,
+          {listasGoogle:catalogo?.listas?.map(lista => lista.title)})
           .catch(error => {
             // Recover only an unambiguous, read-only daily status request.
             if (/^\s*¿?\s*(?:qu[eé] (?:tareas? )?tengo(?: pendientes?)?|cu[aá]les son mis tareas pendientes)(?: para)? hoy\s*[?!.]*\s*$/i.test(message)) {
@@ -426,7 +432,8 @@ export default async function handler(req, res) {
             }
             throw error;
           });
-        const result = call ? await ejecutarHerramienta(call.name,call.args ?? {},userId,googleToken,googleRefreshToken) : null;
+        const result = call ? await ejecutarHerramienta(call.name,call.args ?? {},userId,
+          catalogo?._newGoogleAccessToken || googleToken,googleRefreshToken,{mensaje:message,listas:catalogo?.listas}) : null;
         const actions = result ? extraerRecibos(call.name,call.args ?? {},result) : [];
         const docs = result?._docPreview ? [result._docPreview] : [];
         const reading = HERRAMIENTAS_SOLO_LECTURA.has(call?.name)
@@ -441,7 +448,7 @@ export default async function handler(req, res) {
           {user_id:userId,role:'user',content:message,created_at:turnCreatedAt},
           {user_id:userId,role:'model',content:reply,created_at:new Date(Date.parse(turnCreatedAt)+1).toISOString()}]);
         return res.status(200).json({reply,actions,docs,turnCreatedAt,provider:reading?.provider ?? 'gemini',
-          newGoogleToken:result?._newGoogleAccessToken ?? null});
+          newGoogleToken:result?._newGoogleAccessToken ?? catalogo?._newGoogleAccessToken ?? null});
       }
       const hace3Horas = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
 
@@ -637,7 +644,7 @@ export default async function handler(req, res) {
         '   - PROHIBIDO usar subtareas y PROHIBIDO agrupar varias unidades en un solo título (nada de "3 páginas" ni "A + B + C").',
         '   - 1 unidad/hoja/ejercicio/sesión = 1 tarea independiente numerada (ej: "Bloque X: 1/6", "Bloque X: 2/6"...) para que el usuario pueda tachar cada una según la termine y mover las restantes sin editar títulos.',
         '   - Usa SOLO las categorías y nombres que mencione el usuario; nunca inventes subtipos que no haya pedido.',
-        '   - Al usar borrar_tarea, borrar_tareas_lote o vaciar_tareas_lista, pasa SIEMPRE category para no tocar jamás otras listas.',
+        '   - Para borrar por palabras del título o por cantidad usa borrar_tarea con query, cantidad y filtros. Indica lista solo si el usuario nombra una lista real. Para borrar_tareas_lote indica category.',
         '   - En search_title pasa SOLO el campo "titulo" literal devuelto en las tareas actuales.',
         '',
         '4. PLANIFICACIÓN, DUDAS REALES, ANTICIPACIÓN Y EQUILIBRIO:',
@@ -708,7 +715,8 @@ export default async function handler(req, res) {
           call.args,
           userId,
           refreshedGoogleToken || googleToken,
-          googleRefreshToken
+          googleRefreshToken,
+          {mensaje:message}
         );
 
         if (resultadoBD && resultadoBD._newGoogleAccessToken) {

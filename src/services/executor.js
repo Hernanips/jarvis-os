@@ -21,18 +21,18 @@ function obtenerRangoDiaMadrid(fechaStr) {
   };
 }
 
-export async function ejecutarHerramienta(nombre, args, userId, googleToken, googleRefreshToken = null) {
+export async function ejecutarHerramienta(nombre, args, userId, googleToken, googleRefreshToken = null, contexto = {}) {
   // 1. ACCIONES DIRECTAS EN GOOGLE API OFICIAL (Multiusuario real)
   const accionesDirectas = [
     'crear_lista', 'editar_lista', 'borrar_lista', 'limpiar_completadas',
     'crear_calendario', 'editar_calendario', 'borrar_calendario',
     'crear_evento', 'editar_evento', 'borrar_evento', 'consultar_calendario',
     'crear_tarea', 'crear_tareas_lote', 'editar_tarea', 'reorganizar_tareas_lote',
-    'borrar_tarea', 'borrar_tareas_lote'
+    'borrar_tarea', 'borrar_tareas_lote', 'listar_listas_tasks'
   ];
 
   if (accionesDirectas.includes(nombre)) {
-    return await ejecutarAccionGoogle(nombre, args, googleToken, userId, googleRefreshToken);
+    return await ejecutarAccionGoogle(nombre, args, googleToken, userId, googleRefreshToken, contexto);
   }
 
   const accionesDrive = [

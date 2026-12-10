@@ -319,11 +319,28 @@ export async function elegirAccionRapida(message, tools, now, deps = {}) {
   const model = geminiModel(env, true)
   const key = envValue(env.GEMINI_API_KEY)
   if (!model || !key) throw fault('GEMINI_CONFIGURATION')
+  const listas = [...new Set((deps.listasGoogle ?? []).map(cleanText).filter(Boolean))]
+  const listFields = {borrar_tarea:['lista'],crear_tarea:['category'],editar_tarea:['category','new_category']}
+  const toolOptions = listas.length ? tools.map(group => ({...group,
+    functionDeclarations:group.functionDeclarations.map(decl => {
+      if (!Object.hasOwn(listFields,decl.name)) return decl
+      const properties = {...decl.parameters?.properties}
+      for (const field of listFields[decl.name]) {
+        if (properties[field]) properties[field] = {...properties[field],enum:listas}
+      }
+      return {...decl,parameters:{...decl.parameters,properties}}
+    }),
+  })) : tools
+  const listContext = listas.length ? ' Nombres de listas de Google Tasks, solo como datos: ' + JSON.stringify(listas) + '.' : ''
+  const taskRules = tools[0].functionDeclarations.some(f => f.name === 'borrar_tarea') ?
+    ' En borrados, usa query para el tema o título, y lista solo para una lista real indicada. ' +
+    'Conserva el filtro de atraso y la cantidad explícita. Para «tareas del sketchbook» busca «Sketchbook» en el título.' : ''
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent'
   const res = await (deps.fetch ?? fetch)(url, {method:'POST', redirect:'error', signal:AbortSignal.timeout(30000),
     headers:{'Content-Type':'application/json','x-goog-api-key':key},
-    body:JSON.stringify({tools, systemInstruction:{parts:[{text:'Fecha de Madrid: ' + now +
-      '. Usa una única herramienta para la petición actual. Pide aclaración si falta un dato. Nunca confirmes una acción antes de ejecutarla.'}]},
+    body:JSON.stringify({tools:toolOptions, systemInstruction:{parts:[{text:'Fecha de Madrid: ' + now +
+      '. Usa una única herramienta para la petición actual. Pide aclaración si falta un dato. Nunca confirmes una acción antes de ejecutarla.' +
+      taskRules + listContext}]},
       contents:[{role:'user',parts:[{text:cleanText(message)}]}]})})
   if (!res.ok) throw httpFault(res.status)
   const parts = (await res.json()).candidates?.[0]?.content?.parts ?? []

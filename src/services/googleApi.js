@@ -1,4 +1,5 @@
 import { supabase } from '../config/clients.js';
+import { reconciliarDesdeGoogle } from './tasksSync.js';
 
 const CAL_BASE = 'https://www.googleapis.com/calendar/v3';
 const TASKS_BASE = 'https://www.googleapis.com/tasks/v1';
@@ -21,6 +22,101 @@ function limpiarTituloBusqueda(texto) {
       .replace(/^↳\s*\(subtarea\)\s*/i, ' ')
       .replace(/\s+/g, ' ')
   );
+}
+
+const cantidades = new Map([
+  ['cero',0], ['un',1], ['una',1], ['uno',1], ['dos',2], ['tres',3], ['cuatro',4],
+  ['cinco',5], ['seis',6], ['siete',7], ['ocho',8], ['nueve',9], ['diez',10],
+  ['once',11], ['doce',12], ['trece',13], ['catorce',14], ['quince',15],
+  ['dieciseis',16], ['diecisiete',17], ['dieciocho',18], ['diecinueve',19], ['veinte',20],
+]);
+const numero = '(\\d+|' + [...cantidades.keys()].join('|') + ')';
+const cantidadTareas = new RegExp('\\b' + numero + '\\s+(?:tareas?|subtareas?|pendientes?|atrasad[ao]s?)\\b');
+const verboBorrar = '\\b(?:borr(?:a|ar|ame|es)|elimin(?:a|ar|ame|es)|quit(?:a|ar|ame|es)|suprim(?:e|ir|eme|as))\\b';
+const peticionBorrado = new RegExp(verboBorrar);
+const cantidadTrasVerbo = new RegExp(verboBorrar + '\\s+(?:(?:las?|los?)\\s+)?' + numero + '\\b');
+
+async function borrarTareasFiltradas(args, mensaje, listas, leerTareas, borrar, ejecutarEnLotes, userId) {
+  const texto = normalizar(mensaje);
+  if (!peticionBorrado.test(texto) || /\bno\s+(?:me\s+)?(?:borr|elimin|quit|suprim)\p{L}*\b/u.test(texto)) {
+    return {ok:false, error:'Indica explícitamente qué tareas quieres borrar.'};
+  }
+  const explicitCount = (cantidadTareas.exec(texto) ?? cantidadTrasVerbo.exec(texto))?.[1];
+  // The model's count cannot authorize a larger deletion than the current message.
+  const todas = /\btod[ao]s? (?:las |los |mis )?(?:tareas|subtareas|pendientes|atrasad[ao]s)\b/.test(texto);
+  const cantidad = explicitCount != null ? cantidades.get(explicitCount) ?? Number(explicitCount) : todas ? null : 1;
+  const listaPedida = normalizar(args.lista || args.category);
+  const listasExactas = listas.filter(lista => listaPedida && normalizar(lista.title) === listaPedida);
+  const titulo = limpiarTituloBusqueda(args.query || args.title || args.titulo);
+  const filtros = [titulo, listasExactas.length ? '' : listaPedida].filter(value => /[\p{L}\p{N}]/u.test(value));
+  if (!filtros.length) return {ok:false, error:'Indica el título o las palabras del título de las tareas que quieres borrar.'};
+
+  const atrasadas = args.solo_atrasadas === true || /\b(?:atrasad|vencid)[ao]s?\b/.test(texto);
+  const pendientes = atrasadas || /\bpendientes?\b/.test(texto);
+  const estado = !pendientes && args.estado === 'completed' ? 'completed' : 'needsAction';
+  const fecha = args.due_date ? String(args.due_date).slice(0, 10) : null;
+  const hoy = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
+  const catalogo = (await ejecutarEnLotes(listasExactas.length ? listasExactas : listas, async lista => {
+    const tareas = await leerTareas(lista.id);
+    return tareas.filter(t => !t.deleted && t.id).map(t => ({t, lista}));
+  })).flat();
+  const coincidencias = catalogo.filter(({t}) => {
+    const dia = t.due?.slice(0, 10);
+    return t.status === estado && (!fecha || dia === fecha) && (!atrasadas || (dia && dia < hoy)) &&
+      filtros.every(f => limpiarTituloBusqueda(t.title).includes(f));
+  });
+  if (!coincidencias.length) return {ok:false, error:'No encontré tareas que coincidan con el título y los filtros indicados.'};
+
+  const describir = ({t, lista}) => '[' + lista.title + '] ' + t.title;
+  const sinCantidadClara = explicitCount == null && !todas &&
+    (args.cantidad > 1 || /\b(?:tareas|subtareas)\b/.test(texto));
+  if (sinCantidadClara || (cantidad !== null && coincidencias.length !== cantidad)) {
+    const diferencia = sinCantidadClara ? 'Encontré ' + coincidencias.length + ' coincidencias.' :
+      'Pediste borrar ' + cantidad + ' y encontré ' + coincidencias.length + ' coincidencias.';
+    return {ok:false, requiere_confirmacion:true, mensaje:diferencia + ' No se ha borrado nada.\n\n' +
+      coincidencias.map(t => '• ' + describir(t)).join('\n') +
+      '\n\nPara confirmar el borrado de todas las coincidencias, vuelve a pedirlo indicando ' +
+      coincidencias.length + ' y los mismos filtros, o indica los títulos exactos que quieres borrar.'};
+  }
+
+  const clave = (lista, id) => JSON.stringify([lista.id,id]);
+  const seleccionadas = new Set(coincidencias.map(({t,lista}) => clave(lista,t.id)));
+  const conSubtareas = new Set();
+  for (const {t,lista} of catalogo) {
+    if (!t.parent || !seleccionadas.has(clave(lista,t.parent))) continue;
+    if (!seleccionadas.has(clave(lista,t.id))) {
+      return {ok:false,error:'Hay subtareas fuera del filtro bajo una tarea seleccionada. Indica también qué subtareas quieres borrar.'};
+    }
+    conSubtareas.add(clave(lista,t.parent));
+  }
+  const sinSubtareas = ({t,lista}) => !conSubtareas.has(clave(lista,t.id));
+  const tareas_borradas = [];
+  for (const grupo of [coincidencias.filter(sinSubtareas), coincidencias.filter(t => !sinSubtareas(t))]) {
+    tareas_borradas.push(...await ejecutarEnLotes(grupo, async ({t,lista}) => {
+      const recibo = {google_task_id:t.id,tarea:t.title,lista:lista.title,fecha:t.due?.slice(0, 10) ?? null};
+      try {
+        await borrar(lista.id, t.id);
+        return {...recibo,ok:true};
+      } catch {
+        return {...recibo,ok:false};
+      }
+    }));
+  }
+  const eliminadas = tareas_borradas.filter(t => t.ok);
+  const fallidas = tareas_borradas.filter(t => !t.ok);
+  let respuesta = eliminadas.length ? 'Tareas eliminadas de Google Tasks\n' +
+    eliminadas.map(t => '• [' + t.lista + '] ' + t.tarea).join('\n') : 'No se pudo confirmar ningún borrado.';
+  if (fallidas.length) respuesta += '\n\nBorrados sin confirmar\n' +
+    fallidas.map(t => '• [' + t.lista + '] ' + t.tarea).join('\n');
+  if (userId && eliminadas.length) {
+    try {
+      await reconciliarDesdeGoogle(supabase,userId,{complete:false,
+        tasks:eliminadas.map(t => ({id:t.google_task_id,deleted:true}))});
+    } catch {
+      respuesta += '\n\nLos borrados de Google quedan pendientes de reconciliar con Supabase.';
+    }
+  }
+  return {ok:eliminadas.length > 0,mensaje:respuesta,tareas_borradas};
 }
 
 function formatearFechaConDia(isoDate) {
@@ -72,7 +168,7 @@ async function renovarTokenGoogleSilencioso(userId, refreshTokenDirecto) {
   }
 }
 
-export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, userId = null, googleRefreshToken = null) {
+export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, userId = null, googleRefreshToken = null, contexto = {}) {
   let activeToken = googleTokenInicial;
   let tokenRenovadoEnEstaLlamada = null;
 
@@ -143,6 +239,29 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
   }
 
   try {
+    if (accion === 'listar_listas_tasks' || accion === 'borrar_tarea') {
+      async function leerPaginas(path, options = {}) {
+        const params = new URLSearchParams({maxResults:'100', ...options});
+        const items = [], tokens = new Set();
+        for (;;) {
+          const page = await gFetch(TASKS_BASE + path + '?' + params);
+          items.push(...(page.items || []));
+          if (!page.nextPageToken) return items;
+          if (tokens.has(page.nextPageToken)) throw new Error('Google repitió el token de paginación');
+          tokens.add(page.nextPageToken);
+          params.set('pageToken',page.nextPageToken);
+        }
+      }
+      const listas = contexto.listas ?? await leerPaginas('/users/@me/lists');
+      if (accion === 'listar_listas_tasks') return {ok:true,listas,_newGoogleAccessToken:tokenRenovadoEnEstaLlamada};
+      const path = lista => '/lists/' + encodeURIComponent(lista) + '/tasks';
+      const resultado = await borrarTareasFiltradas(args,contexto.mensaje,listas,
+        lista => leerPaginas(path(lista),{showCompleted:'true',showHidden:'true'}),
+        (lista,id) => gFetch(TASKS_BASE + path(lista) + '/' + encodeURIComponent(id),{method:'DELETE'}),
+        ejecutarEnLotes,userId);
+      return {...resultado,_newGoogleAccessToken:tokenRenovadoEnEstaLlamada};
+    }
+
     const [listasRes, calsRes] = await Promise.all([
       gFetch(`${TASKS_BASE}/users/@me/lists?maxResults=100`),
       gFetch(`${CAL_BASE}/users/me/calendarList`)
@@ -903,7 +1022,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       };
     }
 
-    if (accion === 'borrar_tarea' || accion === 'borrar_tareas_lote') {
+    if (accion === 'borrar_tareas_lote') {
       const catGlobal = args.category || args.lista || null;
       const listaGlobal = catGlobal ? buscarListaPorNombre(catGlobal) : null;
 
@@ -966,38 +1085,17 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       const objetivos = [];
       const usados = new Set();
 
-      if (accion === 'borrar_tarea') {
-        const q = limpiarTituloBusqueda(args.title);
-        const f = args.due_date ? String(args.due_date).substring(0, 10) : null;
-
-        if (args.delete_all_matches) {
-          const coincidencias = catalogo.filter(c =>
-            coincideSeguro(c, q) && (!f || c.fecha === f)
-          );
-          for (const c of coincidencias) {
-            usados.add(c.tarea.id);
-            objetivos.push(c);
-          }
-        } else {
-          const match = elegirCoincidenciaUnica(args.title, args.due_date, catGlobal, usados);
-          if (match) {
-            usados.add(match.tarea.id);
-            objetivos.push(match);
-          }
-        }
-      } else {
-        const listaPedida = Array.isArray(args.tareas) ? args.tareas : [];
-        for (const item of listaPedida) {
-          const match = elegirCoincidenciaUnica(
-            item?.title || item?.titulo,
-            item?.due_date || item?.fecha,
-            item?.category || item?.lista || catGlobal,
-            usados
-          );
-          if (match) {
-            usados.add(match.tarea.id);
-            objetivos.push(match);
-          }
+      const listaPedida = Array.isArray(args.tareas) ? args.tareas : [];
+      for (const item of listaPedida) {
+        const match = elegirCoincidenciaUnica(
+          item?.title || item?.titulo,
+          item?.due_date || item?.fecha,
+          item?.category || item?.lista || catGlobal,
+          usados
+        );
+        if (match) {
+          usados.add(match.tarea.id);
+          objetivos.push(match);
         }
       }
 

@@ -231,16 +231,18 @@ export const assistantTools = [
       },
       {
         name: 'borrar_tarea',
-        description: 'Elimina una o varias tareas de Google Tasks. Pasa SIEMPRE category con el nombre de la lista si el usuario la menciona para no tocar otras listas.',
+        description: 'Busca por título y elimina las tareas de Google Tasks que coincidan con los filtros y con la cantidad pedida.',
         parameters: {
           type: Type.OBJECT,
           properties: {
-            title: { type: Type.STRING, description: 'Título o texto clave de la tarea a borrar' },
-            category: { type: Type.STRING, description: 'Nombre exacto de la lista donde buscar (ej: "UPV"). Muy recomendado para evitar borrar en otras listas.' },
+            query: { type: Type.STRING, description: 'Título o palabras clave del título. Para «tareas del sketchbook», usa «Sketchbook».' },
+            lista: { type: Type.STRING, description: 'Opcional. Nombre exacto de una lista real indicada por el usuario. No uses aquí el tema de la tarea.' },
+            solo_atrasadas: { type: Type.BOOLEAN, description: 'True para tareas pendientes con fecha anterior a hoy.' },
+            estado: { type: Type.STRING, enum: ['pending','completed'], description: 'Estado de las tareas. Por defecto, pendientes.' },
+            cantidad: { type: Type.INTEGER, description: 'Cantidad exacta de tareas si el usuario la indicó. No recortes las coincidencias a esa cifra.' },
             due_date: { type: Type.STRING, description: 'Opcional: fecha concreta YYYY-MM-DD' },
-            delete_all_matches: { type: Type.BOOLEAN, description: 'Pon true para borrar TODAS las tareas pendientes que coincidan dentro de esa lista' }
           },
-          required: ['title']
+          required: ['query']
         }
       },
       {

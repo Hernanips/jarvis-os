@@ -5,7 +5,7 @@ export function pidePlanificacion(message) {
     .replace(/^[\s¿¡]+/, '').replace(/^(?:oye[, ]+)?(?:jarvis[, ]+)?(?:por favor[, ]+)?/, '').trim()
   const request = text.replace(/^(?:(?:me )?(?:puedes|podrias)|(?:quiero|necesito) que (?:me )?)\s+/, '')
   if (/^(?:que (?:hay|tengo|tareas|eventos|entregas)|cuando|cuanto|cuales|como|dime|muestra(?:me)?|consulta|lista(?:me)?|resume(?:me)?|no\b)/.test(request)) return false
-  if (/^(?:tacha|marca|completa|registra|anota|guarda|abre|busca|lee|mide|pesa)\b/.test(request)) return false
+  if (/^(?:tacha|marca|completa|borr(?:a|ar|ame)|elimin(?:a|ar|ame)|quit(?:a|ar|ame)|registra|anota|guarda|abre|busca|lee|mide|pesa)\b/.test(request)) return false
   if (/^(?:organiza(?:me|r)?|ordena(?:me|r)?|reparte(?:me)?)\s+(?:(?:mi[s]?|la[s]?|el|los|una?)\s+)?(?:notas?|archivos?|carpetas?|documentos?|recetas?)\b/.test(request)) return false
   if (/^(?:(?:re)?planific(?:a|ar|ame|arme|es)|(?:re)?organiz(?:a|ar|ame|arme|es)|reprogram(?:a|ar|ame|arme|es)|repart(?:e|ir|eme|irme|as)|distribu(?:ye|ir|yeme|yas))\b/.test(request) ||
       /^(?:hazme|preparame|prepara|quiero|necesito) (?:un |el )?plan\b/.test(request)) return true
