@@ -4,7 +4,7 @@ import { ejecutarHerramienta } from '../src/services/executor.js';
 import { intercambiarCodigoStrava } from '../src/services/stravaApi.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
 import { pidePlanificacion } from '../src/services/planningIntent.js';
-import { elegirAccionRapida, redactarLecturaRapida, transcribirAudio } from '../src/services/llmProvider.js';
+import { elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, transcribirAudio } from '../src/services/llmProvider.js';
 import {
   llamarOllamaLocal,
   clasificarPeticionConContexto,
@@ -410,8 +410,8 @@ export default async function handler(req, res) {
           .gte('created_at', body.truncateFromIso);
       }
 
-      const localChat = process.env.LLM_PRIMARY_PROVIDER === 'local' ||
-        (!process.env.VERCEL && !process.env.LLM_PRIMARY_PROVIDER);
+      const primaryProvider = normalizarProveedor(process.env.LLM_PRIMARY_PROVIDER);
+      const localChat = primaryProvider === 'local' || (!process.env.VERCEL && !primaryProvider);
       if (!localChat) {
         const message = body.message;
         if (typeof message !== 'string' || !message.trim()) return res.status(400).json({error:'Falta el mensaje.'});

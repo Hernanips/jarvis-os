@@ -8,8 +8,10 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   // The production client imports dotenv/config. Point it at the empty template.
   const settings = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
     SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
-    VERCEL:'1',LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'',GEMINI_MODEL:'models/gemini-3.8-flash',
-    GEMINI_API_KEY:'fixture',GOOGLE_CLIENT_SECRET:'fixture',STT_PROVIDER:'groq',GROQ_API_KEY:'fixture',GROQ_STT_MODEL:'whisper-test'}
+    VERCEL:'1',LLM_PRIMARY_PROVIDER:' " GEMINI " \r',LLM_FALLBACK_PROVIDER:'errata',
+    GEMINI_MODEL:" 'models/gemini-3.8-flash' ",GEMINI_LITE_MODEL:'',GEMINI_API_KEY:' "gemini-fixture" ',
+    GOOGLE_CLIENT_SECRET:'fixture',STT_PROVIDER:" 'GROQ' \r",GROQ_API_KEY:' "groq-fixture" ',
+    GROQ_MODEL:'',GROQ_STT_MODEL:" 'whisper-test' \r"}
   for (const [k,v] of Object.entries(settings)) {
     const old = process.env[k]
     process.env[k] = v
@@ -32,6 +34,7 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
       ({id:r.google_task_id,title:r.titulo,status:'needsAction'}))})
     if (url.includes('/models/gemini-3.8-flash:')) {
       const request = JSON.parse(init.body)
+      assert.equal(init.headers['x-goog-api-key'],'gemini-fixture')
       assert.equal(request.generationConfig.responseMimeType,'application/json')
       assert.doesNotMatch(request.contents[0].parts[0].text,/Vinted|Organizar armario|Menús/)
       const items = request.contents[0].parts[0].text.includes('secretaría') ?
@@ -41,7 +44,18 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
       return Response.json({candidates:[{content:{parts:[{text}]}}]})
     }
     if (url.endsWith('lists/@default')) return Response.json({id:'lista'})
-    if (url.endsWith('audio/transcriptions')) return Response.json({text:'Repasar'})
+    if (url.endsWith('/chat/completions')) {
+      assert.equal(init.headers.Authorization,'Bearer groq-fixture')
+      assert.equal(JSON.parse(init.body).model,'groq-plan')
+      const text = JSON.stringify({newItems:[{title:'Repasar',quantity:1,estimated_minutes_per_unit:20,estimated:true}],
+        dudas_criticas:[]})
+      return Response.json({choices:[{message:{content:text}}]})
+    }
+    if (url.endsWith('audio/transcriptions')) {
+      assert.equal(init.headers.Authorization,'Bearer groq-fixture')
+      assert.equal(init.body.get('model'),'whisper-test')
+      return Response.json({text:'Repasar'})
+    }
     assert.ok(url.endsWith('/lists/lista/tasks') && init.method === 'POST')
     posts.push(init.body)
     return Response.json({id:'real-mock-id'})
@@ -83,4 +97,27 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   assert.equal(posts.length,1)
   assert.deepEqual((await post({mode:'transcribe',audioBase64:'YQ==',mimeType:'audio/webm'})).payload,
     {transcript:'Repasar',provider:'groq'})
+  await t.test('plan_preview usa Groq si falta el modelo de Gemini y Groq está completo', async t => {
+    t.mock.method(supabase,'rpc',async name => {
+      assert.equal(name,'reserve_groq_tokens')
+      return {data:true}
+    })
+    process.env.GEMINI_MODEL = ''
+    process.env.GROQ_MODEL = " 'groq-plan' \r"
+    const onlyGroq = await post({mode:'plan_preview',message:'Repasar'})
+    assert.equal(onlyGroq.code,200)
+    assert.equal(onlyGroq.payload.providerUsed,'groq')
+    assert.ok(onlyGroq.payload.planId)
+  })
+  await t.test('el 502 de configuración conserva el diagnóstico seguro hasta el chat', async () => {
+    process.env.GEMINI_MODEL = ''
+    process.env.GROQ_MODEL = ''
+    const bad = await post({mode:'plan_preview',message:'Repasar'})
+    assert.equal(bad.code,502)
+    assert.equal(bad.payload.mode,'plan_preview')
+    assert.match(bad.payload.error.detail,/Falta GEMINI_MODEL/)
+    assert.doesNotMatch(JSON.stringify(bad.payload),/gemini-fixture|groq-fixture|errata/)
+    const {formatearErrorApi} = await import('../public/js/apiClient.js')
+    assert.match(formatearErrorApi(bad.payload.error,bad.code),/Falta GEMINI_MODEL/)
+  })
 })

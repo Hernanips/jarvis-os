@@ -48,6 +48,61 @@ test('la extracción de Gemini se pasa directamente a planTasks', async () => {
   assert.ok(diff.toCreate.every(r => r.start >= diff.toMove[0].end))
 })
 
+test('normaliza selectores, claves y modelos pegados con comillas y CR', async () => {
+  const calls = []
+  const result = await extraerPlanificacion(mensaje, context, {
+    env:{LLM_PRIMARY_PROVIDER:' " GEMINI " \r', LLM_FALLBACK_PROVIDER:" ' GrOq ' \r",
+      GEMINI_MODEL:" ' models/mock-primary ' \r", GEMINI_API_KEY:' " key-one " \r',
+      GEMINI_PLAN_TIMEOUT_MS:" ' 45000 ' \r", GROQ_MODEL:' " mock-backup " \r', GROQ_API_KEY:" ' key-two ' \r"},
+    fetch:async (url, init) => {
+      calls.push(new URL(url).hostname)
+      if (calls.length === 1) {
+        assert.match(url, /mock-primary:generateContent$/)
+        assert.equal(init.headers['x-goog-api-key'], env.GEMINI_API_KEY)
+        return {ok:false,status:503}
+      }
+      assert.equal(init.headers.Authorization, 'Bearer ' + env.GROQ_API_KEY)
+      assert.equal(JSON.parse(init.body).model, env.GROQ_MODEL)
+      return answer('groq')
+    },
+  })
+  assert.deepEqual(calls, ['generativelanguage.googleapis.com','api.groq.com'])
+  assert.equal(result.providerUsed,'groq')
+})
+
+test('planifica con el único proveedor completo aunque el selector o timeout estén mal configurados', async () => {
+  const gemini = {GEMINI_API_KEY:env.GEMINI_API_KEY,GEMINI_MODEL:env.GEMINI_MODEL}
+  const groq = {GROQ_API_KEY:env.GROQ_API_KEY,GROQ_MODEL:env.GROQ_MODEL}
+  for (const [provider, settings] of [
+    ['gemini',{...gemini, LLM_PRIMARY_PROVIDER:'gemini', LLM_FALLBACK_PROVIDER:'errata', GEMINI_PLAN_TIMEOUT_MS:'inválido'}],
+    ['gemini',{...gemini, LLM_PRIMARY_PROVIDER:'groq', GROQ_MODEL:env.GROQ_MODEL}],
+    ['groq',{...groq, LLM_PRIMARY_PROVIDER:'gemini', LLM_FALLBACK_PROVIDER:'groq', GEMINI_API_KEY:env.GEMINI_API_KEY}],
+    ['groq',groq],
+  ]) {
+    const calls = []
+    const result = await extraerPlanificacion(mensaje, context, {env:settings, fetch:async url => {
+      calls.push(new URL(url).hostname)
+      return answer(provider)
+    }})
+    assert.equal(result.providerUsed,provider)
+    assert.deepEqual(calls,[provider === 'gemini' ? 'generativelanguage.googleapis.com' : 'api.groq.com'])
+  }
+})
+
+test('INVALID_CONFIGURATION identifica variables sin devolver ningún valor de entorno', async () => {
+  const result = await extraerPlanificacion(mensaje, context, {
+    env:{LLM_PRIMARY_PROVIDER:secret, GEMINI_API_KEY:env.GEMINI_API_KEY, GEMINI_MODEL:' "" \r',
+      GROQ_API_KEY:env.GROQ_API_KEY, GROQ_MODEL:'modelo privado'},
+    fetch:async () => assert.fail('No debe contactar a un proveedor incompleto'),
+  })
+  assert.deepEqual(result.error, {code:'INVALID_CONFIGURATION',attempts:[],detail:
+    'LLM_PRIMARY_PROVIDER tiene un valor no válido. Falta GEMINI_MODEL. GROQ_MODEL tiene un valor no válido.'})
+  const serialized = JSON.stringify(result)
+  for (const value of [secret, env.GEMINI_API_KEY, env.GROQ_API_KEY, 'modelo privado']) {
+    assert.ok(!serialized.includes(value))
+  }
+})
+
 for (const cause of ['429','timeout','network']) {
   test('un único respaldo tras ' + cause, async () => {
     let calls = 0, firstSignal

@@ -22,7 +22,10 @@ export function formatearErrorApi(error, status) {
   });
   if (lines.length) return 'No se pudo completar la extracción. ' + lines.join('; ') + '.';
   if (error?.code === 'INVALID_CONTEXT') return 'Faltan datos válidos para preparar la propuesta.';
-  if (error?.code === 'INVALID_CONFIGURATION') return 'Revisa la configuración del proveedor.';
+  if (error?.code === 'INVALID_CONFIGURATION') {
+    const detail = typeof error.detail === 'string' ? error.detail.trim() : '';
+    return detail ? 'Revisa la configuración del proveedor. ' + detail : 'Revisa la configuración del proveedor.';
+  }
   return status === 401 ? 'Sesión expirada. Vuelve a iniciar sesión.' :
     'No se pudo completar la petición' + (status ? ' (HTTP ' + status + ').' : '.');
 }
