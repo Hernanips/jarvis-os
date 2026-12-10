@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { database } from './helpers/tasksDatabase.js'
 import { elegirAccionRapida, extraerPlanificacion, transcribirAudio } from '../src/services/llmProvider.js'
 import { ejecutarModoPlan } from '../src/services/planningApi.js'
@@ -36,6 +36,93 @@ test('plan_preview y plan_apply entre invocaciones, sin mutaciones en la vista p
     assert.equal(result.body.receipts[0].google_task_id,'google-1')
   }
   assert.equal(posts.length,1)
+})
+
+test('el dictado largo usa memoria, tareas pendientes y horarios para firmar un plan UPV', async () => {
+  const userId = randomUUID()
+  const date = day => '2026-12-' + day
+  const mensaje = 'Organízame esto: repasar el trabajo de Color este finde, preparar la presentación de Norman Foster este finde, ' +
+    'el te, 14 páginas del sketchbook, 5 libres y 9 perspectiva, entregar el trabajo grupal de Programación el martes ' +
+    'y el examen de Programación el jueves. No sé qué cosas tengo apuntadas ya y cuáles no, pero bueno míralo.'
+  const memory = {user_id:userId,title:'Académico y Proyectos UPV',category:'upv',details:[
+    'Horario de clases: lunes 09:00 a 12:00.',
+    'Evitar bloques de trabajo en jueves salvo petición expresa.',
+    '2026-12-14: Exposición Norman Foster',
+    '2026-12-15: Entrega Trabajo 3 Programación + Imágenes Color',
+    '2026-12-16: Entrega Sketchbook completo + TA4 + TE',
+    'TE Diseño: Personaje completo (entrega día 16)',
+    '2026-12-17: Presentación Color + Parcial 2 Programación',
+    'Contacto para Programación: persona@example.invalid',
+  ],fact:'Copia antigua con datos privados'}
+  const supabaseClient = database([], [memory,{
+    user_id:randomUUID(),title:'Otra memoria',summary:'Examen de Programación de otro usuario',
+  }])
+  const listed = [
+    {id:'google-color',title:'Repasar el trabajo de Color',status:'needsAction',due:date(13)+'T00:00:00Z'},
+    {id:'google-unrelated',title:'Renovar pasaporte',status:'needsAction'},
+    {id:'google-pages',title:'Sketchbook: libre (1/5)',status:'needsAction',due:date(12)+'T00:00:00Z'},
+  ]
+  const writes = []
+  async function fetch(url,init) {
+    if (init.method !== 'GET' && !url.includes('generativelanguage')) writes.push(init.method)
+    if (url.includes('calendarList')) return response({})
+    if (url.includes('users/@me/lists?')) return response({items:[{id:'tasks-upv',title:'UPV'}]})
+    if (url.includes('/lists/tasks-upv/tasks?')) return response({items:listed})
+    const request = JSON.parse(init.body)
+    const context = JSON.parse(request.contents[0].parts[0].text)
+    assert.equal(context.mensaje,mensaje)
+    for (const day of [14,15,16,17]) assert.ok(context.memoriaPlanificacion.some(line => line.includes(date(day))))
+    assert.ok(context.memoriaPlanificacion.some(line => line.includes('TE Diseño: Personaje completo')))
+    assert.deepEqual(context.config.excludedWeekdays,[4])
+    assert.deepEqual(context.config.weeklyBusy,[{weekday:1,start:'09:00',end:'12:00'}])
+    const pending = context.tareasPendientes.map(({title,lista,preferred_date}) => ({title,lista,preferred_date}))
+    assert.deepEqual(pending.sort((a,b) => a.title.localeCompare(b.title)),[
+      {title:listed[0].title,lista:'UPV',preferred_date:date(13)},
+      {title:listed[2].title,lista:'UPV',preferred_date:date(12)},
+    ])
+    assert.deepEqual(context.gruposPendientes,[{title:'Sketchbook: libre',lista:'UPV',quantity:1}])
+    assert.doesNotMatch(init.body,/persona@example|otro usuario|Copia antigua|Renovar pasaporte|google-color/)
+    const task = (id,title,day,extra = {}) => ({id,title,quantity:1,due_date:date(day),lista:'UPV',...extra})
+    // Include a repeated task and omitted durations to exercise local normalization too.
+    const newItems = [
+      task('color',listed[0].title,15),
+      task('foster','Preparar la presentación de Norman Foster',14,{preferred_date:date(12)}),
+      task('te','TE Diseño: Personaje completo',16),
+      task('libre','Sketchbook: libre',16,{quantity:4}),
+      task('perspectiva','Sketchbook: perspectiva',16,{quantity:9}),
+      task('entrega','Entregar Trabajo 3 de Programación',15,{asignatura:'Programación'}),
+      task('parcial','Repasar para el parcial de Programación',17,{asignatura:'Programación',preferred_date:date(17)}),
+    ]
+    const content = {newItems,replanTaskIds:[],dudas_criticas:[
+      '¿Cuál es la fecha límite?', '¿Cuánto tiempo necesitas para el TE?', '¿Cuántos minutos por página?',
+    ]}
+    return response({candidates:[{content:{parts:[{text:JSON.stringify(content)}]}}]})
+  }
+  const result = await ejecutarModoPlan({mode:'plan_preview',message:mensaje},{
+    userId,supabaseClient,fetch,env:{...env,LLM_PRIMARY_PROVIDER:'gemini'},
+    now:new Date(date(11)+'T07:00:00Z'),accessToken:'test',
+  })
+  assert.equal(result.status,200,JSON.stringify(result.body.error))
+  assert.deepEqual(result.body.questions,[])
+  const {toCreate, toMove, unchanged} = result.body.diff
+  assert.deepEqual(toMove,[])
+  assert.ok(unchanged.some(task => task.title === listed[0].title))
+  assert.ok(!toCreate.some(task => task.title === listed[0].title))
+  assert.equal(toCreate.length,17)
+  assert.equal(toCreate.filter(task => task.source_id === 'libre').length,4)
+  assert.ok(toCreate.every(task => task.lista_nombre === 'UPV' && task.estimated && !task.start.startsWith(date(17))))
+  assert.ok(toCreate.some(task => task.start.startsWith(date(14))))
+  assert.ok(toCreate.filter(task => task.start.startsWith(date(14))).every(task => task.start >= date(14)+'T11:00:00.000Z'))
+  for (const [id,day] of [['foster',14],['te',16],['entrega',15],['parcial',17]]) {
+    assert.equal(toCreate.find(t => t.source_id === id).due_date,date(day))
+  }
+  assert.equal(toCreate.find(t => t.source_id === 'te').title,'TE Diseño: Personaje completo')
+  assert.equal(toCreate.find(t => t.source_id === 'entrega').estimated_minutes_per_unit,15)
+  assert.ok(toCreate.filter(t => ['entrega','parcial'].includes(t.source_id)).every(t => t.asignatura === 'Programación'))
+  const [payload,mac] = result.body.planId.split('.')
+  assert.equal(mac,createHmac('sha256',env.GOOGLE_CLIENT_SECRET).update('jarvis:plan:v1:'+payload).digest('base64url'))
+  assert.deepEqual(JSON.parse(Buffer.from(payload,'base64url')).diff.toCreate,toCreate)
+  assert.deepEqual(writes,[])
 })
 
 for (const reason of [429,413,'oversize','shared-budget']) {

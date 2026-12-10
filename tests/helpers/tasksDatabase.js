@@ -1,10 +1,22 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 
-export function database(initial = []) {
+export function database(initial = [], memories = []) {
   const records = structuredClone(initial)
   let version = 1
   function from(name) {
+    if (name === 'user_memories') {
+      let owner
+      return {
+        select() { return this },
+        eq(key,value) { assert.equal(key,'user_id'); owner = value; return this },
+        order(key) { assert.equal(key,'updated_at'); return this },
+        async limit(n) {
+          assert.ok(owner)
+          return {data:structuredClone(memories.filter(row => row.user_id === owner).slice(0,n)),error:null}
+        },
+      }
+    }
     assert.equal(name, 'tasks_state')
     const filters = []
     let update, insert, unique, single = false, limit = Infinity

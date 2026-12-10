@@ -73,7 +73,9 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
       list = append(card, 'ul', '');
       currentDay = day;
     }
-    const item = append(list, 'li', action + ' · ' + hour.format(start) + '–' + hour.format(new Date(task.end)) + ' · ' + title(task));
+    const end = new Date(task.end);
+    const estimate = task.estimated === true ? ' (~' + Math.round((end - start) / 60000) + ' min est.)' : '';
+    const item = append(list, 'li', action + ' · ' + hour.format(start) + '–' + hour.format(end) + estimate + ' · ' + title(task));
     if (task.due_date) append(item, 'small', '\nEntrega el ' + dayText(task.due_date));
     if (task.lista_nombre || action === 'Crear') append(item, 'small', ' · Lista: ' + (task.lista_nombre || 'Predeterminada'));
   }

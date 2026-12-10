@@ -47,7 +47,7 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
       const input = request.contents[0].parts[0].text
       assert.doesNotMatch(input,/Vinted|Organizar armario|Menús/)
       if (input.includes(dictadoCinco)) {
-        assert.match(request.systemInstruction.parts[0].text,/usa "medium"/)
+        assert.match(request.systemInstruction.parts[0].text,/usa "medium"/i)
         assert.deepEqual(JSON.parse(input).listasGoogle,catalog.map(list => list.title))
         assert.doesNotMatch(input,/academic-list-fixture|pets-list-fixture/)
         const newItems = [

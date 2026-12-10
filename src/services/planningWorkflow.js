@@ -54,12 +54,21 @@ function tareaParaPlanificar(row) {
  * deps.llm accepts the same injected dependencies as extraerPlanificacion.
  */
 export async function prepararPropuestaPlan({mensaje, userId, contexto, deps}) {
-  const {estado, resumen} = await reconciliarDesdeGoogle(deps.supabaseClient, userId, contexto.tareasGoogleActuales)
-  const existingTasks = estado.filter(row => row.estado !== 'deleted').map(tareaParaPlanificar)
+  const [snapshot, memorias] = await Promise.all([
+    reconciliarDesdeGoogle(deps.supabaseClient, userId, contexto.tareasGoogleActuales),
+    deps.supabaseClient.from('user_memories').select('category,title,summary,details,fact')
+      .eq('user_id',userId).order('updated_at',{ascending:false}).limit(25),
+  ])
+  if (memorias.error) throw new Error('No se pudo leer la memoria de planificación.')
+  const {estado, resumen} = snapshot
   const catalog = contexto.tareasGoogleActuales.lists ?? []
+  const names = new Map(catalog.map(list => [list.id,list.title]))
+  const existingTasks = estado.filter(row => row.estado !== 'deleted').map(row => ({
+    ...tareaParaPlanificar(row), lista_nombre:names.get(row.lista) ?? null,
+  }))
   // extraerPlanificacion calls minimizarContextoPlanificacion before contacting a provider.
   const input = await extraerPlanificacion(mensaje, {...contexto, existingTasks,
-    listasGoogle:catalog.map(list => list.title)}, deps.llm)
+    memorias:memorias.data ?? [], listasGoogle:catalog.map(list => list.title)}, deps.llm)
   if (input.error) return {diff: null, cambiosExternos: resumen, questions: [], conflicts: [], providerUsed: null, error: input.error}
 
   const diff = {...planTasks(input), plan_id: randomUUID(), user_id: userId}

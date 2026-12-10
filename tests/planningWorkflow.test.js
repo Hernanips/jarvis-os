@@ -22,6 +22,7 @@ function scenario({newItems = [item], dudas_criticas = []} = {}) {
   const deps = {
     supabaseClient: db,
     llm: {
+      esperar:async () => {},
       env: {LLM_PRIMARY_PROVIDER:'gemini', GEMINI_MODEL:'simulado', GEMINI_API_KEY:'prueba',
         LLM_FALLBACK_PROVIDER:'groq', GROQ_MODEL:'simulado', GROQ_API_KEY:'prueba'},
       async fetch(url, {body}) {

@@ -100,6 +100,17 @@ test('el corte nocturno incluye exactamente las 21:00 de Madrid', () => {
   }
 })
 
+test('solo una tarea pedida expresamente usa el jueves evitado y respeta las clases', () => {
+  const thursday = '2026-12-10'
+  const diff = run({newItems:[
+    item('repaso',1,{preferred_date:thursday,due_date:thursday}),
+    item('expresa',1,{preferred_date:thursday,due_date:thursday,allowExcludedDay:true}),
+  ], config:{excludedWeekdays:[4],weeklyBusy:[{weekday:4,start:'09:00',end:'12:00'}]}})
+  assert.deepEqual(diff.conflicts,[])
+  assert.equal(diff.toCreate.find(t => t.source_id === 'repaso').start,'2026-12-09T08:00:00.000Z')
+  assert.equal(diff.toCreate.find(t => t.source_id === 'expresa').start,thursday+'T11:00:00.000Z')
+})
+
 test('descuenta clases, exámenes y entrenos aunque se solapen', () => {
   const busyBlocks = [block('09:00','12:00'), block('11:30','13:30'), block('16:00','18:00')]
   const diff = run({busyBlocks, newItems: [item('ejercicio', 5, {due_date: day, estimated_minutes_per_unit: 60})]})

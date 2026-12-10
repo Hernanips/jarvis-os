@@ -93,6 +93,8 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   const opening = clock(config.dayStart ?? '09:00'), closing = clock(config.dayEnd ?? '21:00')
   if (opening >= closing) throw new RangeError('La ventana diaria debe abrir y cerrar el mismo día')
   const late = local(current).slice(-5) >= clock(config.cutoff ?? '21:00')
+  const excludedWeekdays = new Set(config.excludedWeekdays ?? [])
+  const weeklyBusy = config.weeklyBusy ?? []
   const dailyLimit = integer(config.maxDailyMinutes ?? DAY, 1)
   const lead = integer(config.leadDays ?? 2, 1, 3)
   const large = integer(config.largeTaskMinutes ?? 120, 1)
@@ -154,13 +156,18 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   const occupied = busyBlocks.map(interval)
   const days = []
   for (let day = today; day <= last; day = shift(day, 1)) {
+    const weekday = new Date(day + 'T00:00:00Z').getUTCDay()
     const start = Math.max(Math.ceil(current), boundary(day, opening, false))
     const end = boundary(day, closing, true)
     let slots = start < end ? [[start, end]] : []
     for (const [a, b] of preservedBlocks) slots = cut(slots, Math.floor(a), Math.ceil(b))
     const used = Math.max(0, end - start) - slots.reduce((sum,[a,b]) => sum + b - a, 0)
     for (const [a, b] of occupied) slots = cut(slots, Math.floor(a), Math.ceil(b))
-    days.push({day, slots, used})
+    for (const block of weeklyBusy) {
+      if (block.weekday === weekday) slots = cut(slots,
+        boundary(day,clock(block.start),false), boundary(day,clock(block.end),true))
+    }
+    days.push({day, slots, used, excluded:excludedWeekdays.has(weekday)})
   }
   for (const j of jobs) {
     j.deps = (j.row.dependencies ?? []).flatMap(id => groups.get(id) ?? [id])
@@ -171,6 +178,9 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     d.slots = cut(d.slots, start, end)
     d.used += end - start
     done.set(j.id, end)
+  }
+  function allowsDay(j, d) {
+    return !d.excluded || (j.row.allowExcludedDay === true && j.row.preferred_date === d.day)
   }
   function recordNewUnit(row) {
     // Units of an item are interchangeable when allocating time. Insert each
@@ -205,7 +215,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
         if (from < until) reserve(day, from, until, j)
       }
       done.set(j.id, b)
-    } else if (d && d.day <= j.deadline && d.used + j.duration <= dailyLimit &&
+    } else if (d && allowsDay(j,d) && d.day <= j.deadline && d.used + j.duration <= dailyLimit &&
         b - a === j.duration && j.deps.every(id => done.has(id) && done.get(id) <= a) &&
         d.slots.some(([l, r]) => l <= a && b <= r)) {
       reserve(d, a, b, j)
@@ -215,7 +225,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   const pending = jobs.filter(j => !done.has(j.id))
   function options(j) {
     const after = j.deps.reduce((t, id) => Math.max(t, done.get(id) ?? Infinity), -Infinity)
-    return days.filter(d => d.day <= j.deadline && !(late && d.day === today)).map(d => ({
+    return days.filter(d => allowsDay(j,d) && d.day <= j.deadline && !(late && d.day === today)).map(d => ({
       d, slots: d.slots.map(([a, b]) => [Math.max(a, Math.ceil(after)), b]).filter(([a, b]) => a < b),
     }))
   }

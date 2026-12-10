@@ -26,7 +26,7 @@ test('proyecta únicamente los campos permitidos en todos los niveles', () => {
   assert.ok(!JSON.stringify(clean).includes(secret))
   assert.deepEqual(clean.tablaCalendario, ['2026-12-09'])
   assert.deepEqual(clean.busyBlocks, [{start:context.busyBlocks[0].start, end:context.busyBlocks[0].end}])
-  assert.deepEqual(clean.tareasPendientes, [{id:'otra',title:'Repasar',due_date:null}])
+  assert.deepEqual(clean.tareasPendientes, [{id:'otra',title:'Repasar',lista:null,due_date:null,preferred_date:null}])
   assert.deepEqual(clean.config, {cutoff:'21:00'})
 })
 
@@ -61,7 +61,6 @@ test('mantiene dudas bloqueantes en español y elimina las preguntas sobre datos
   assert.deepEqual(planTasks(result).questions,[
     'La fecha de entrega 2026-02-31 no existe. ¿Qué día querías indicar?',
     '¿Cuál es la cantidad correcta, 3 o 4?',
-    '¿Cuál es la duración por unidad? No puedo inferirla.',
   ])
 })
 
@@ -71,9 +70,10 @@ test('normaliza selectores, claves y modelos pegados con comillas y CR', async (
     env:{LLM_PRIMARY_PROVIDER:' " GEMINI " \r', LLM_FALLBACK_PROVIDER:" ' GrOq ' \r",
       GEMINI_MODEL:" ' models/mock-primary ' \r", GEMINI_API_KEY:' " key-one " \r',
       GEMINI_PLAN_TIMEOUT_MS:" ' 45000 ' \r", GROQ_MODEL:' " mock-backup " \r', GROQ_API_KEY:" ' key-two ' \r"},
+    esperar:async () => {},
     fetch:async (url, init) => {
       calls.push(new URL(url).hostname)
-      if (calls.length === 1) {
+      if (calls.length <= 2) {
         assert.match(url, /mock-primary:generateContent$/)
         assert.equal(init.headers['x-goog-api-key'], env.GEMINI_API_KEY)
         return {ok:false,status:503}
@@ -83,7 +83,7 @@ test('normaliza selectores, claves y modelos pegados con comillas y CR', async (
       return answer('groq')
     },
   })
-  assert.deepEqual(calls, ['generativelanguage.googleapis.com','api.groq.com'])
+  assert.deepEqual(calls, ['generativelanguage.googleapis.com','generativelanguage.googleapis.com','api.groq.com'])
   assert.equal(result.providerUsed,'groq')
 })
 
@@ -120,7 +120,7 @@ test('INVALID_CONFIGURATION identifica variables sin devolver ningún valor de e
   }
 })
 
-for (const cause of ['429','timeout','network']) {
+for (const cause of ['502','timeout','network']) {
   test('un único respaldo tras ' + cause, async () => {
     let calls = 0, firstSignal
     const result = await extraerPlanificacion(mensaje, context, {env, timeoutMs:20, fetch: async (url, init) => {
@@ -130,7 +130,7 @@ for (const cause of ['429','timeout','network']) {
         firstSignal = init.signal
         if (cause === 'timeout') return new Promise(() => {})
         if (cause === 'network') throw new TypeError(secret)
-        return {ok:false,status:429}
+        return {ok:false,status:502}
       }
       assert.equal(new URL(url).hostname, 'api.groq.com')
       assert.equal(JSON.parse(init.body).model, env.GROQ_MODEL)
@@ -145,14 +145,14 @@ for (const cause of ['429','timeout','network']) {
 
 test('dos fallos devuelven diagnósticos sin filtrar excepciones de red', async () => {
   let calls = 0
-  const result = await extraerPlanificacion(mensaje, context, {env, fetch: async () => {
+  const result = await extraerPlanificacion(mensaje, context, {env, esperar:async () => {}, fetch: async () => {
     calls++
-    if (calls === 1) return {ok:false,status:503}
+    if (calls <= 2) return {ok:false,status:503}
     throw new Error(secret)
   }})
-  assert.equal(calls, 2)
-  assert.deepEqual(result, {error:{code:'EXTRACTION_FAILED', attempts:[
-    {provider:'gemini',code:'HTTP_503',detail:'El proveedor devolvió HTTP 503.'}, {provider:'groq',code:'NETWORK'}]}})
+  assert.equal(calls, 3)
+  const unavailable = {provider:'gemini',code:'HTTP_503',detail:'El proveedor devolvió HTTP 503.'}
+  assert.deepEqual(result, {error:{code:'EXTRACTION_FAILED', attempts:[unavailable,unavailable,{provider:'groq',code:'NETWORK'}]}})
 })
 
 test('GPT-OSS usa el contrato JSON estricto y conserva solo el diagnóstico saneado del 400', async () => {
@@ -176,6 +176,38 @@ test('GPT-OSS usa el contrato JSON estricto y conserva solo el diagnóstico sane
     assert.deepEqual(object.required,Object.keys(object.properties))
   }
   assert.deepEqual(result.error.attempts,[{provider:'groq',code:'HTTP_400',detail:'Invalid schema.'}])
+})
+
+test('Gemini prueba Lite tras 503 y Groq recupera un 400 de esquema con JSON objeto dentro de la cuota', async () => {
+  const calls = [], reservations = [], waits = []
+  const result = await extraerPlanificacion(mensaje,context,{
+    env:{...env,GEMINI_LITE_MODEL:'models/lite',GROQ_MODEL:'openai/gpt-oss-120b'},
+    esperar:async ms => waits.push(ms),
+    reserveGroq:async amount => {
+      reservations.push(amount)
+      return reservations.length !== 2
+    },
+    fetch:async (url,init) => {
+      if (url.includes('generativelanguage')) {
+        calls.push(url.split('/').at(-1))
+        return Response.json({error:{message:'high demand'}},{status:503})
+      }
+      const {response_format, messages} = JSON.parse(init.body)
+      calls.push(response_format.type)
+      assert.match(messages[0].content,/JSON con newItems, replanTaskIds, restricciones y dudas_criticas/)
+      if (response_format.type === 'json_schema') return Response.json({
+        error:{code:'json_validate_failed',message:'Failed to validate JSON',failed_generation:secret},
+      },{status:400})
+      return answer('groq',extraction)
+    },
+  })
+  assert.deepEqual(calls,['mock-primary:generateContent','lite:generateContent','json_schema','json_object'])
+  assert.equal(result.providerUsed,'groq')
+  assert.deepEqual(result.newItems,extraction.newItems)
+  assert.ok(reservations.every(amount => amount < 8000))
+  assert.equal(reservations[1],reservations[2])
+  assert.equal(waits.length,1)
+  assert.ok(waits[0] >= 60000)
 })
 
 test('un error de autenticación o un ítem inválido termina en el primer intento', async () => {
