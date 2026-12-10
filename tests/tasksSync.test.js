@@ -19,6 +19,7 @@ test('completar en el móvil actualiza solo al propietario y la segunda lectura 
   const {estado, resumen} = await reconciliarDesdeGoogle(db, user, snapshot)
   assert.equal(estado.length, 1)
   assert.equal(estado[0].estado, 'completed')
+  assert.equal(resumen.cambios[0].title, local.titulo)
   assert.deepEqual(resumen.cambios[0].cambios, {estado: 'completed'})
   assert.deepEqual(db.records[1], other)
   assert.equal((await reconciliarDesdeGoogle(db, user, snapshot)).resumen.total, 0)
@@ -27,10 +28,13 @@ test('completar en el móvil actualiza solo al propietario y la segunda lectura 
 test('mover o quitar la fecha desde Google conserva la entrega académica', async () => {
   const db = database([local])
   for (const day of ['2026-12-11', null]) {
-    const {estado} = await reconciliarDesdeGoogle(db, user, [{...remote, due: day && day + 'T00:00:00Z'}])
+    const {estado,resumen} = await reconciliarDesdeGoogle(db, user, [
+      {...remote,title:'Repasar Historia',due: day && day + 'T00:00:00Z'},
+    ])
     assert.equal(estado[0].fecha_planificada, day)
     assert.equal(estado[0].inicio_planificado, null)
     assert.equal(estado[0].fecha_limite, local.fecha_limite)
+    assert.equal(resumen.cambios[0].title,'Repasar Historia')
   }
 })
 
@@ -39,8 +43,11 @@ test('solo una lectura completa o una baja explícita permite detectar borrados'
     const db = database([local])
     await reconciliarDesdeGoogle(db, user, {tasks:[], complete:false})
     assert.equal(db.records[0].estado, 'pending')
-    await reconciliarDesdeGoogle(db, user, snapshot)
+    const {resumen} = await reconciliarDesdeGoogle(db, user, snapshot)
     assert.equal(db.records[0].estado, 'deleted')
+    assert.deepEqual(resumen.cambios, [
+      {id:local.id,google_task_id:local.google_task_id,title:local.titulo,cambios:{estado:'deleted'}},
+    ])
   }
 })
 

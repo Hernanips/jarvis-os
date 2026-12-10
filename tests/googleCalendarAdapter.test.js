@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { crearGoogleCalendarAdapter } from '../src/services/googleCalendarAdapter.js'
 import { crearGoogleTasksAdapter } from '../src/services/googleTasksAdapter.js'
+import { planTasks } from '../src/services/planner.js'
 import { prepararPropuestaPlan } from '../src/services/planningWorkflow.js'
 import { database } from './helpers/tasksDatabase.js'
 
@@ -12,6 +13,7 @@ const ok = value => ({ok:true, json:async () => value})
 const failed = status => ({ok:false, status})
 const adapter = options => crearGoogleCalendarAdapter({userId, accessToken:'mock-access', ...options})
 const timed = (start,end) => ({start:{dateTime:start}, end:{dateTime:end}})
+const allDay = (start,end,fields) => ({start:{date:start},end:{date:end},...fields})
 const exam = timed('2026-12-10T08:00:00Z','2026-12-10T10:00:00Z')
 
 test('pagina calendarios y eventos, incluye calendarios ocultos y une solapamientos', async () => {
@@ -41,15 +43,65 @@ test('pagina calendarios y eventos, incluye calendarios ocultos y une solapamien
 })
 
 test('día completo ocupado durante el cambio de hora, día libre, rechazo y cancelación', async () => {
-  const allDay = {start:{date:'2026-03-29'},end:{date:'2026-03-30'},transparency:'opaque'}
+  const reserved = allDay('2026-03-29','2026-03-30',{transparency:'opaque'})
   const calendar = adapter({fetch:async url => ok({items:url.includes('calendarList') ?
-    [{id:'A',timeZone:'Europe/Madrid'}] : [allDay, {status:'cancelled'},
-      {start:{date:'2026-03-30'},end:{date:'2026-03-31'},transparency:'transparent'},
+    [{id:'A',timeZone:'Europe/Madrid'}] : [reserved, {status:'cancelled'},
+      allDay('2026-03-30','2026-03-31',{transparency:'transparent'}),
       {...timed('2026-03-30T08:00:00Z','2026-03-30T10:00:00Z'),attendees:[{self:true,responseStatus:'declined'}]},
       timed('2026-03-30T12:00:00Z','2026-03-30T13:00:00Z')]})})
   assert.deepEqual(await calendar.leerBloquesOcupados({timeMin:'2026-03-28',timeMax:'2026-03-31'}), [
     {start:'2026-03-29T00:00:00.000+01:00',end:'2026-03-30T00:00:00.000+02:00'},
     {start:'2026-03-30T14:00:00.000+02:00',end:'2026-03-30T15:00:00.000+02:00'}])
+})
+
+test('las entregas y el deporte de día completo dejan huecos del lunes 14 al viernes 18', async () => {
+  const days = [14,15,16,17,18].map(day => '2026-12-' + day)
+  const calendar = adapter({fetch:async url => {
+    const {pathname:path,searchParams} = new URL(url)
+    assert.match(searchParams.get('fields'), /\bsummary\b/)
+    if (path.endsWith('/calendarList')) return ok({items:[
+      {id:'classes',summary:'Clases'}, {id:'runna',summary:'Runna'}]})
+    if (path.includes('/runna/')) return ok({items:[
+      allDay(days[1],days[2],{summary:'Easy Run',transparency:'opaque'}),
+      allDay(days[4],'2026-12-19',{summary:'Intervalos',transparency:'opaque'}),
+      {...timed(days[1]+'T08:00:00Z',days[1]+'T09:00:00Z'),summary:'Entrenamiento'},
+    ]})
+    return ok({items:[
+      allDay(days[0],days[1],{summary:'Entrega de Color',transparency:'opaque'}),
+      allDay(days[2],days[3],{summary:'Exposición de Dibujo',transparency:'transparent'}),
+      allDay(days[3],days[4],{summary:'Entrega de Programación'}),
+    ]})
+  }})
+  const now = '2026-12-11T08:00:00+01:00'
+  const busyBlocks = await calendar.leerBloquesOcupados({timeMin:now,timeMax:'2026-12-19'})
+  assert.deepEqual(busyBlocks, [
+    {start:'2026-12-15T09:00:00.000+01:00',end:'2026-12-15T10:00:00.000+01:00'},
+  ])
+  const diff = planTasks({now,busyBlocks,newItems:days.map(day => ({
+    id:day,quantity:1,estimated_minutes_per_unit:45,preferred_date:day,due_date:day,
+  }))})
+  assert.deepEqual(diff.conflicts,[])
+  assert.deepEqual(diff.toCreate.map(task => task.start),
+    days.map((day,index) => day + (index === 1 ? 'T09:00:00.000Z' : 'T08:00:00.000Z')))
+})
+
+test('un festivo o un bloqueo explícito ocupa el día y un evento sin marca de ocupado queda libre', async () => {
+  const calendar = adapter({fetch:async url => {
+    const path = new URL(url).pathname
+    if (path.endsWith('/calendarList')) return ok({items:[
+      {id:'main',summary:'Personal'},{id:'holidays',summary:'Festivos en España'}]})
+    if (path.includes('/holidays/')) return ok({items:[
+      allDay('2026-12-25','2026-12-26',{summary:'Navidad'}),
+    ]})
+    return ok({items:[
+      allDay('2026-12-22','2026-12-23',{summary:'Otra anotación'}),
+      allDay('2026-12-23','2026-12-24',{summary:'Bloqueo: entrenamiento fuera de la ciudad',transparency:'opaque'}),
+      allDay('2026-12-24','2026-12-25',{eventType:'outOfOffice'}),
+    ]})
+  }})
+  assert.deepEqual(await calendar.leerBloquesOcupados({timeMin:'2026-12-22',timeMax:'2026-12-26'}), [
+    {start:'2026-12-23T00:00:00.000+01:00',end:'2026-12-26T00:00:00.000+01:00'},
+  ])
 })
 
 test('consulta calendarios de solo disponibilidad y recorta los bloques al rango', async () => {

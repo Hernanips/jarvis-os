@@ -70,8 +70,8 @@ export async function reconciliarDesdeGoogle(db, userId, snapshot) {
   async function record(row, desired) {
     const patch = changes(row, desired)
     if (!Object.keys(patch).length) return
-    await update(db, row, patch)
-    cambios.push({id: row.id, google_task_id: desired.google_task_id ?? row.google_task_id, cambios: patch})
+    const updated = await update(db, row, patch)
+    cambios.push({id: row.id, google_task_id: updated.google_task_id, title: updated.titulo, cambios: patch})
   }
   for (const task of tasks) {
     let row = byGoogle.get(task.id)
@@ -93,7 +93,7 @@ export async function reconciliarDesdeGoogle(db, userId, snapshot) {
     } else {
       const imported = await data(db.from(table).upsert({...desired, user_id: userId},
         {onConflict: 'user_id,google_task_id', ignoreDuplicates: true}).select('*').maybeSingle())
-      if (imported) cambios.push({id: imported.id, google_task_id: task.id, importada: true})
+      if (imported) cambios.push({id: imported.id, google_task_id: task.id, title: imported.titulo, importada: true})
     }
   }
   if (complete) {

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { mostrarPropuesta, mostrarSiEsPropuesta } from '../public/js/planCard.js';
+import { reconciliarDesdeGoogle } from '../src/services/tasksSync.js';
+import { database } from './helpers/tasksDatabase.js';
 
 class Element {
   children = [];
@@ -39,7 +41,7 @@ test('agrupa por día de Madrid, muestra entrega y cambios móviles y solo permi
   assert.ok(card.nodes().some(n => n.tag === 'h4' && n.textContent.includes('11 de diciembre')));
   const taskText = card.nodes().find(n => n.tag === 'li' && n.textContent.includes('Historia'));
   assert.match(taskText.nodes().map(n => n.textContent).join(''),
-    /Historia \(1\/3\)\s+Entrega el lunes, 14 de diciembre de 2026\s+Lista: UPV/);
+    /Historia \(1\/3\)\s+Entrega el lunes, 14 de diciembre de 2026 · Lista: UPV/);
   assert.ok(card.nodes().some(n => n.textContent === 'Inglés · completada'));
   const apply = card.button('Aplicar plan');
   const pending = apply.click();
@@ -50,6 +52,19 @@ test('agrupa por día de Madrid, muestra entrega y cambios móviles y solo permi
   await pending;
   assert.equal(card.nodes().some(n => n.tag === 'button'),false);
   assert.ok(card.nodes().some(n => n.textContent === 'Historia (1/3) · google-id'));
+});
+
+test('los cambios muestran el título guardado de una tarea borrada y la lista queda separada sin entrega', async t => {
+  const deleted = {id:'11111111-1111-4111-8111-111111111111',user_id:'user',google_task_id:'google-id',
+    titulo:'Boceto de Color',estado:'pending',updated_at:'1'};
+  const {resumen} = await reconciliarDesdeGoogle(database([deleted]),deleted.user_id,[{id:'google-id',deleted:true}]);
+  const task = {id:'T',title:'Repasar Dibujo',lista_nombre:'UPV',start:'2026-12-14T08:00:00Z',end:'2026-12-14T08:45:00Z'};
+  const card = render(t,{diff:{toCreate:[task]},cambiosExternos:resumen,planId:null});
+  const lines = card.nodes().filter(n => n.tag === 'li');
+  assert.ok(lines.some(n => n.textContent === 'Boceto de Color · eliminada'));
+  assert.ok(!lines.some(n => n.textContent.includes(deleted.id)));
+  const taskText = lines.find(n => n.textContent.includes(task.title));
+  assert.match(taskText.nodes().map(n => n.textContent).join(''), /Repasar Dibujo · Lista: UPV$/);
 });
 
 test('el chat renderiza una propuesta con preguntas incluso sin diff ni firma', t => {

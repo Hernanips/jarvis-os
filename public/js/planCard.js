@@ -75,7 +75,7 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
     }
     const item = append(list, 'li', action + ' · ' + hour.format(start) + '–' + hour.format(new Date(task.end)) + ' · ' + title(task));
     if (task.due_date) append(item, 'small', '\nEntrega el ' + dayText(task.due_date));
-    if (task.lista_nombre || action === 'Crear') append(item, 'small', '\nLista: ' + (task.lista_nombre || 'Predeterminada'));
+    if (task.lista_nombre || action === 'Crear') append(item, 'small', ' · Lista: ' + (task.lista_nombre || 'Predeterminada'));
   }
   function section(label, lines) {
     if (!lines.length) return;
@@ -84,7 +84,7 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
     for (const line of lines) append(ul, 'li', line);
   }
   section('Cambios en Google Tasks', (data.cambiosExternos?.cambios ?? []).map(e =>
-    (e.cambios?.titulo || names.get(e.id) || e.id) + ' · ' + changeText(e)));
+    (e.title?.trim() || e.cambios?.titulo || names.get(e.id) || e.id) + ' · ' + changeText(e)));
   section('Por aclarar', questions);
   section('Conflictos', conflicts.map(c => (names.get(c.id) || c.id) + ' · ' + conflictText(c)));
 

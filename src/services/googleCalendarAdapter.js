@@ -37,9 +37,27 @@ function madridIso(time) {
   return new Date(local).toISOString().slice(0, -1) + offset
 }
 
+function normalizeLabel(value) {
+  return (value ?? '').normalize('NFD').replace(/\p{Diacritic}/gu, '').trim().toLowerCase()
+}
+
+function blocksAllDay(event, calendarTitle) {
+  if (event.eventType === 'outOfOffice' || event.eventType === 'focusTime') return true
+  if (event.eventType === 'birthday' || event.eventType === 'workingLocation') return false
+  const title = normalizeLabel(event.summary)
+  const calendar = normalizeLabel(calendarTitle)
+  const explicitBlock = /^\[?(?:ocupad[oa]|bloqueo|no disponible|fuera de (?:la )?oficina|(?:dia )?festivo|feriado|public holiday)\b/
+  const holidayCalendar = /\b(?:festivos|feriados|holidays)\b/
+  if (explicitBlock.test(title) || holidayCalendar.test(calendar)) return true
+  const reminder = /\b(?:entregas?|entregar|deadlines?|recordatorios?|entrenamientos?|entrenos?|training|workouts?|runna)\b/
+  // Calendar uses opaque as its default. Known all-day reminders do not
+  // reserve time unless the event explicitly describes a block.
+  return event.transparency === 'opaque' && !reminder.test(title) && !reminder.test(calendar)
+}
+
 /** Pass leerBloquesOcupados({timeMin,timeMax}) as contexto.busyBlocks after awaiting it.
  * Date-only range boundaries mean Madrid midnight; timeMax is exclusive.
- * All-day events use the source calendar's civil dates and Google busy/free semantics.
+ * All-day blocks use the source calendar's civil dates.
  */
 export function crearGoogleCalendarAdapter({userId, supabaseClient, accessToken, refreshToken,
   fetch: fetchFn = globalThis.fetch, env = process.env, esperar = sleep}) {
@@ -115,7 +133,7 @@ export function crearGoogleCalendarAdapter({userId, supabaseClient, accessToken,
       if (end > from && start < until) intervals.push([Math.max(start,from), Math.min(end,until)])
     }
     for await (const cal of pages('/users/me/calendarList', {showHidden:'true',
-      fields:'nextPageToken,items(id,timeZone,accessRole,deleted)'})) {
+      fields:'nextPageToken,items(id,summary,timeZone,accessRole,deleted)'})) {
       if (cal.deleted || cal.accessRole === 'none') continue
       if (!cal.id) throw new Error('Calendario sin ID')
       if (cal.accessRole === 'freeBusyReader') {
@@ -127,10 +145,11 @@ export function crearGoogleCalendarAdapter({userId, supabaseClient, accessToken,
       }
       const path = '/calendars/' + encodeURIComponent(cal.id) + '/events'
       for await (const event of pages(path, {...range, singleEvents:'true',
-        fields:'nextPageToken,items(start,end,status,transparency,attendees(self,responseStatus))'})) {
+        fields:'nextPageToken,items(start,end,status,transparency,summary,eventType,attendees(self,responseStatus))'})) {
         if (event.status === 'cancelled' || event.transparency === 'transparent' ||
             event.attendees?.some(a => a.self && a.responseStatus === 'declined')) continue
         const {start, end} = event
+        if (start?.date && !start.dateTime && !blocksAllDay(event, cal.summary)) continue
         add(instant(start?.dateTime ?? start?.date, start?.timeZone ?? cal.timeZone),
           instant(end?.dateTime ?? end?.date, end?.timeZone ?? cal.timeZone))
       }
