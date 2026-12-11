@@ -5,6 +5,24 @@ import { obtenerSesionActiva } from './auth.js';
 let memoriasCache = [];
 let memoriaActivaId = null;
 
+function avisoMemoria(message) {
+  const body = document.getElementById('memories-body');
+  if (!body) return;
+  body.querySelector('[data-memory-alert]')?.remove();
+  const alert = document.createElement('p');
+  alert.dataset.memoryAlert = '';
+  alert.setAttribute('role','alert');
+  alert.style.color = 'var(--nothing-red)';
+  alert.textContent = message;
+  body.prepend(alert);
+}
+
+async function leerRespuestaMemoria(res, fallback) {
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(typeof data.error === 'string' ? data.error : fallback);
+  return data;
+}
+
 function formatearFechaRelativaMem(iso) {
   if (!iso) return '';
   const fecha = new Date(iso);
@@ -124,11 +142,12 @@ async function cargarListaMemoriasUI() {
       body: JSON.stringify({ mode: 'list_memories' })
     });
 
-    const data = await res.json();
+    const data = await leerRespuestaMemoria(res,'No se pudieron leer las memorias.');
     memoriasCache = (data.memories || []).map(normalizarItemMemoria);
     renderizarVistaMemorias();
   } catch (e) {
-    bodyEl.innerHTML = `<div style="font-size:12.5px; color:var(--nothing-red); padding:12px;">Error al leer memorias.</div>`;
+    renderizarVistaMemorias();
+    avisoMemoria(e.message || 'No se pudieron leer las memorias.');
   }
 }
 
@@ -138,7 +157,7 @@ async function borrarMemoriaUI(id) {
     const sesionActiva = await obtenerSesionActiva();
     if (!sesionActiva) return;
 
-    await fetchApi({
+    const res = await fetchApi({
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -146,9 +165,12 @@ async function borrarMemoriaUI(id) {
       },
       body: JSON.stringify({ mode: 'delete_memory', memoryId: id })
     });
+    await leerRespuestaMemoria(res,'No se pudo borrar la memoria.');
     memoriaActivaId = null;
     await cargarListaMemoriasUI();
-  } catch (e) {}
+  } catch (e) {
+    avisoMemoria(e.message || 'No se pudo borrar la memoria.');
+  }
 }
 
 async function enviarEdicionMemoria(event) {
@@ -185,7 +207,7 @@ async function enviarEdicionMemoria(event) {
       })
     });
 
-    const data = await res.json().catch(() => ({}));
+    const data = await leerRespuestaMemoria(res,'No se pudo actualizar la memoria.');
     if (Array.isArray(data.memories)) {
       memoriasCache = data.memories.map(normalizarItemMemoria);
       if (memoriaActivaId && !memoriasCache.some(m => m.id === memoriaActivaId)) {
@@ -193,8 +215,10 @@ async function enviarEdicionMemoria(event) {
       }
       renderizarVistaMemorias();
     }
+    if (data.aviso) avisoMemoria(data.aviso);
   } catch (e) {
-    console.error('Error editando memoria:', e);
+    inputEl.value = instruccion;
+    avisoMemoria(e.message || 'No se pudo actualizar la memoria.');
   } finally {
     inputEl.disabled = false;
     sendBtnEl.disabled = false;

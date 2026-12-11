@@ -1,9 +1,23 @@
+function normalizarPeticion(message) {
+  return message.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
+    .replace(/^[\s¿¡]+/, '').replace(/^(?:oye[, ]+)?(?:jarvis[, ]+)?(?:por favor[, ]+)?/, '').trim()
+    .replace(/^(?:(?:me )?(?:puedes|podrias)|(?:quiero|necesito) que (?:me )?)\s+/, '')
+}
+
+export function pideAccionCalendario(message) {
+  if (typeof message !== 'string') return false
+  const text = normalizarPeticion(message)
+  const action = /^(?:crea|anad|agreg|agenda|apunt|program|reprogram|muev|cambi|edit|traslad|modific|borr|elimin|cancel)\w*\s+/.exec(text)
+  if (!action) return false
+  const request = text.slice(action[0].length)
+  return /^(?:(?:mi|mis|el|la|los|las|un|una|de|fecha|hora|esta|este)\s+)*(?:citas?|eventos?|reuniones?|reunion|calendarios?)\b/.test(request) ||
+    /\b(?:al|en (?:mi |el )?) calendario\b/.test(request.replace(/\s+/g,' '))
+}
+
 // Decide only whether to prepare a read-only preview. Explicit API modes bypass this check.
 export function pidePlanificacion(message) {
-  if (typeof message !== 'string') return false
-  const text = message.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
-    .replace(/^[\s¿¡]+/, '').replace(/^(?:oye[, ]+)?(?:jarvis[, ]+)?(?:por favor[, ]+)?/, '').trim()
-  const request = text.replace(/^(?:(?:me )?(?:puedes|podrias)|(?:quiero|necesito) que (?:me )?)\s+/, '')
+  if (typeof message !== 'string' || pideAccionCalendario(message)) return false
+  const request = normalizarPeticion(message)
   if (/^(?:que (?:hay|tengo|tareas|eventos|entregas)|cuando|cuanto|cuales|como|dime|muestra(?:me)?|consulta|lista(?:me)?|resume(?:me)?|no\b)/.test(request)) return false
   if (/^(?:tacha|marca|completa|borr(?:a|ar|ame)|elimin(?:a|ar|ame)|quit(?:a|ar|ame)|registra|anota|guarda|abre|busca|lee|mide|pesa)\b/.test(request)) return false
   if (/^(?:organiza(?:me|r)?|ordena(?:me|r)?|reparte(?:me)?)\s+(?:(?:mi[s]?|la[s]?|el|los|una?)\s+)?(?:notas?|archivos?|carpetas?|documentos?|recetas?)\b/.test(request)) return false
@@ -14,7 +28,7 @@ export function pidePlanificacion(message) {
   const clauses = request.split(/[,;.!?\n]+|\s+(?:y|tambien|despues|luego)\s+/)
   const jobs = clauses.filter(c => /\b(?:estudiar|repasar|preparar|terminar|comprar|entregar|hacer|ir a|escribir|dibujar|revisar|practicar|leer)\b/.test(c) ||
     /\b(?:tema|trabajo|lamina|ejercicio|examen|practica|entrega)\b/.test(c))
-  const durations = text.match(/\b(?:\d+|una?|dos|tres|media)\s*(?:h(?:oras?)?|min(?:utos?)?)\b/g) ?? []
-  const temporal = /\b(?:hoy|manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|semana|entregas?|antes del?)\b/.test(text)
-  return temporal && (jobs.length >= 2 || (durations.length >= 2 && /\b(?:tareas|entregas|tengo que|necesito)\b/.test(text)))
+  const durations = request.match(/\b(?:\d+|una?|dos|tres|media)\s*(?:h(?:oras?)?|min(?:utos?)?)\b/g) ?? []
+  const temporal = /\b(?:hoy|manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|semana|entregas?|antes del?)\b/.test(request)
+  return temporal && (jobs.length >= 2 || (durations.length >= 2 && /\b(?:tareas|entregas|tengo que|necesito)\b/.test(request)))
 }

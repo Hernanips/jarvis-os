@@ -322,11 +322,20 @@ export function resumirConsultaStrava(result) {
   if (activity.description) {
     const label = esSesionGimnasio(activity) ? 'Ejercicios anotados' : 'Nota de la actividad';
     paragraphs.push(label + '\n' + activity.description);
+  } else if (activity.detailUnavailable) paragraphs.push('No pude consultar el detalle de esta actividad en Strava.');
+  else if (activity.description === '') {
+    paragraphs.push(deporteDe(activity) === 'WeightTraining' ?
+      'Esta actividad no tiene una descripción. La API pública de Strava no expone las series de Garmin. Si anotas los ejercicios en la descripción, aparecerán aquí.' :
+      'Esta actividad no tiene una descripción guardada en Strava.');
   }
   for (const [label, splits] of [['Parciales',activity.splits_metric],['Vueltas',activity.laps]]) {
-    if (splits?.length) paragraphs.push(label + '\n' + splits.map((split,index) =>
-      '• ' + [String(split.split ?? split.lap_index ?? index+1),distancia(split),
-        split.moving_time != null ? duracion(split.moving_time) : '',velocidad(split)].filter(Boolean).join(' · ')).join('\n'));
+    const medidas = splits?.flatMap((split,index) => {
+      const duration = split.moving_time || split.elapsed_time;
+      const fields = [distancia(split),positivo(duration) && duracion(duration),
+        positivo(split.average_speed) && velocidad(split)].filter(Boolean);
+      return fields.length ? ['• ' + [split.split ?? split.lap_index ?? index+1,...fields].join(' · ')] : [];
+    });
+    if (medidas?.length) paragraphs.push(label + '\n' + medidas.join('\n'));
   }
   return paragraphs.join('\n\n');
 }

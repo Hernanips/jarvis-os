@@ -210,7 +210,7 @@ test('STT con cuota agotada solo usa Whisper si se configuró el respaldo', asyn
 test('las acciones rápidas usan el modelo ligero y una herramienta habilitada', async () => {
   const call = {name:'editar_tarea',args:{completed:true,search_title:'Historia'}}
   const result = await elegirAccionRapida('Tacha Historia',[{functionDeclarations:[{name:call.name}]}],'2026-12-10',{
-    env,fetch:async url => {
+    env:{...env,LLM_PRIMARY_PROVIDER:'gemini'},fetch:async url => {
       assert.match(url,/\/models\/lite:generateContent$/)
       return response({candidates:[{content:{parts:[{functionCall:call}]}}]})
     }})

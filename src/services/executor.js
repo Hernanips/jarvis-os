@@ -25,7 +25,7 @@ export async function ejecutarHerramienta(nombre, args, userId, googleToken, goo
   const accionesDirectas = [
     'crear_lista', 'editar_lista', 'borrar_lista', 'limpiar_completadas',
     'crear_calendario', 'editar_calendario', 'borrar_calendario',
-    'crear_evento', 'editar_evento', 'borrar_evento', 'consultar_calendario',
+    'crear_evento', 'editar_evento', 'borrar_evento', 'consultar_calendario', 'listar_calendarios_google',
     'crear_tarea', 'crear_tareas_lote', 'editar_tarea', 'reorganizar_tareas_lote',
     'borrar_tarea', 'borrar_tareas_lote', 'listar_listas_tasks'
   ];
@@ -40,7 +40,7 @@ export async function ejecutarHerramienta(nombre, args, userId, googleToken, goo
   ];
 
   if (accionesDrive.includes(nombre)) {
-    return await ejecutarAccionDrive(nombre, args, googleToken, userId, googleRefreshToken);
+    return await ejecutarAccionDrive(nombre, args, googleToken, userId, googleRefreshToken, contexto.notaExacta);
   }
 
   // 2. REGISTRAR COMIDA EN SUPABASE
@@ -232,16 +232,17 @@ export async function ejecutarHerramienta(nombre, args, userId, googleToken, goo
     const factFallback = [summary, ...details.map(d => `- ${d}`)].filter(Boolean).join('\n') || title;
 
     // Comparamos todos los bloques del usuario normalizando _ y - para evitar duplicados
-    const { data: todos } = await supabase
+    const { data: todos, error: errorLectura } = await supabase
       .from('user_memories')
       .select('id, category, title, updated_at')
       .eq('user_id', userId)
       .order('updated_at', { ascending: false });
+    if (errorLectura) return {error:'No se pudieron leer los bloques de memoria en Supabase.'};
 
     const existentes = (todos || []).filter(m => {
       const catClave = normalizarClave(m.category);
       const titClave = normalizarClave(m.title);
-      return catClave === tema || (tituloClave && (catClave === tituloClave || titClave === tituloClave));
+      return catClave === tema || (!contexto.memoriaExacta && tituloClave && (catClave === tituloClave || titClave === tituloClave));
     });
 
     const payload = {
@@ -263,7 +264,7 @@ export async function ejecutarHerramienta(nombre, args, userId, googleToken, goo
         .eq('user_id', userId)
         .select();
 
-      if (existentes.length > 1) {
+      if (!error && existentes.length > 1) {
         const idsDuplicados = existentes.slice(1).map(x => x.id);
         await supabase.from('user_memories').delete().in('id', idsDuplicados).eq('user_id', userId);
       }
@@ -291,14 +292,16 @@ export async function ejecutarHerramienta(nombre, args, userId, googleToken, goo
     const qNorm = normalizarTexto(args.topic);
     if (!qNorm) return { ok: false, error: 'Falta indicar qué tema eliminar.' };
 
-    const { data: todos } = await supabase
+    const { data: todos, error: errorLectura } = await supabase
       .from('user_memories')
       .select('id, category, title')
       .eq('user_id', userId);
+    if (errorLectura) return {error:'No se pudieron leer los bloques de memoria en Supabase.'};
 
     const aBorrar = (todos || []).filter(m => {
       const catNorm = normalizarTexto(m.category);
       const titNorm = normalizarTexto(m.title);
+      if (contexto.memoriaExacta) return catNorm === qNorm;
       return catNorm === qNorm || titNorm === qNorm || catNorm.includes(qNorm) || titNorm.includes(qNorm);
     });
 

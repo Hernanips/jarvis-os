@@ -15,6 +15,24 @@ function collection(listId) {
   return '/lists/' + encodeURIComponent(id(listId)) + '/tasks'
 }
 
+export function rutaMovimientoTarea(listId, taskId, destination) {
+  return collection(listId) + '/' + encodeURIComponent(id(taskId)) + '/move?' +
+    new URLSearchParams({destinationTasklist:id(destination)})
+}
+
+export async function leerPaginasGoogle(read, path, options = {}) {
+  const params = new URLSearchParams(options)
+  const items = [], seen = new Set()
+  for (;;) {
+    const page = await read(path + '?' + params)
+    items.push(...(page.items ?? []))
+    if (!page.nextPageToken) return items
+    if (seen.has(page.nextPageToken)) throw new Error('Google repitió el token de paginación')
+    seen.add(page.nextPageToken)
+    params.set('pageToken',page.nextPageToken)
+  }
+}
+
 function googleDate(day) {
   if (day === null) return null
   if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(Date.parse(day)) ||
@@ -82,18 +100,7 @@ export function crearGoogleTasksAdapter({userId, supabaseClient, accessToken, re
     }
   }
 
-  async function pages(path, options = {}) {
-    const params = new URLSearchParams({maxResults:'100', ...options})
-    const items = [], seen = new Set()
-    for (;;) {
-      const page = await request(path + '?' + params)
-      items.push(...(page.items ?? []))
-      if (!page.nextPageToken) return items
-      if (seen.has(page.nextPageToken)) throw new Error('Google repitió el token de paginación')
-      seen.add(page.nextPageToken)
-      params.set('pageToken', page.nextPageToken)
-    }
-  }
+  const pages = (path,options) => leerPaginasGoogle(request,path,{maxResults:'100',...options})
 
   async function leerTareasGoogle() {
     const tasks = []

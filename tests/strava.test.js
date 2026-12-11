@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {fileURLToPath} from 'node:url'
-import {detectarConsultaStrava} from '../src/services/stravaInsights.js'
+import {detectarConsultaStrava,resumirConsultaStrava} from '../src/services/stravaInsights.js'
 
 const ride = {
   id:11,name:'Primer try con la orbea',sport_type:'Ride',type:'Ride',
@@ -19,6 +19,18 @@ const previous = [4,3,2,1].map((day,i) => ({
   start_date_local:'2026-12-0'+day+'T09:00:00Z',average_speed:3.5,total_elevation_gain:320,
 }))
 const banned = /pendientes de hoy|atrasad[ao]s|sin fecha/i
+
+test('fuerza sin ejercicios anotados explica el límite de Strava y oculta las vueltas vacías', () => {
+  for (const sport_type of ['WeightTraining','Workout']) {
+    const reply = resumirConsultaStrava({conectado:true,modo:'actividad',entrenos:[{
+      name:'Brazooo',sport_type,distance:0,elapsed_time:2700,description:'',laps:[{lap_index:0,distance:0,moving_time:0}],
+    }]})
+    assert.match(reply,/Duración de 45 min/)
+    assert.match(reply,/La API pública de Strava no expone las series de Garmin/)
+    assert.match(reply,/anotas los ejercicios en la descripción/)
+    assert.doesNotMatch(reply,/Vueltas|Ejercicios anotados|No pude consultar/)
+  }
+})
 
 test('distingue valoración, listado y semana de Strava de una consulta de tareas', () => {
   const date = new Date('2026-12-10T00:05:00+01:00')
@@ -187,6 +199,7 @@ test('Strava obtiene métricas y responde al usuario identificado con un resumen
       elapsed_time:3000,average_heartrate:123,max_heartrate:159}
     const bike = {...ride,id:33,name:'Brazos cansados en bici',start_date_local:'2026-12-09T18:00:00Z'}
     const detailPaths = []
+    let detail = 'ok'
     t.mock.method(globalThis,'fetch',async (url,options) => {
       const request = new URL(url)
       assert.equal(request.hostname,'www.strava.com')
@@ -196,7 +209,9 @@ test('Strava obtiene métricas y responde al usuario identificado con un resumen
       }
       detailPaths.push(request.pathname)
       if (request.pathname === '/api/v3/activities/31') {
-        return Response.json({description:'Curl inclinado 3 × 10\nExtensión de tríceps 3 × 12',calories:265})
+        if (detail === 'unavailable') return new Response(null,{status:503})
+        return Response.json({description:detail === 'empty' ? '' : 'Curl inclinado 3 × 10\nExtensión de tríceps 3 × 12',
+          calories:265,laps:[{lap_index:0,distance:0,moving_time:0,average_speed:0}]})
       }
       assert.equal(request.pathname,'/api/v3/activities/32')
       return Response.json({description:'Press banca 4 × 8',calories:295})
@@ -207,7 +222,7 @@ test('Strava obtiene métricas y responde al usuario identificado con un resumen
     assert.equal(arm.provider,'formateador')
     assert.match(arm.reply,/Brazooo.*Duración de 45 min.*119 ppm de media, 154 ppm de máxima, 265 kcal/)
     assert.match(arm.reply,/Ejercicios anotados\nCurl inclinado 3 × 10\nExtensión de tríceps 3 × 12/)
-    assert.doesNotMatch(arm.reply,/Brazos cansados|0 km|0 m D\+/)
+    assert.doesNotMatch(arm.reply,/Brazos cansados|0 km|0 m D\+|Vueltas/)
 
     const latest = await send('¿Qué tal mi último entreno de fuerza?')
     assert.deepEqual(detailPaths.splice(0),['/api/v3/activities/32'])
@@ -223,6 +238,17 @@ test('Strava obtiene métricas y responde al usuario identificado con un resumen
     assert.match(multiple.reply,/Pecho/)
     assert.match(multiple.reply,/Brazooo/)
     assert.doesNotMatch(multiple.reply,/Ejercicios anotados/)
+
+    detail = 'unavailable'
+    const unavailable = await send('¿Qué hice en mi último entreno de brazo?')
+    assert.deepEqual(detailPaths.splice(0),['/api/v3/activities/31'])
+    assert.match(unavailable.reply,/No pude consultar el detalle/)
+    assert.doesNotMatch(unavailable.reply,/no tiene una descripción/)
+
+    detail = 'empty'
+    const empty = await send('¿Qué hice en mi último entreno de brazo?')
+    assert.match(empty.reply,/no tiene una descripción.*series de Garmin/)
+    assert.doesNotMatch(empty.reply,/No pude consultar el detalle|Vueltas/)
   })
 
   await t.test('las consultas de periodo, tendencia, récord y pulso pasan por Strava sin modelos ni Calendar',async t => {

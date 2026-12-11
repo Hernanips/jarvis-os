@@ -4,8 +4,8 @@ import { ejecutarHerramienta } from '../src/services/executor.js';
 import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/services/stravaApi.js';
 import { contextoChatStrava, detectarConsultaStrava } from '../src/services/stravaInsights.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
-import { pidePlanificacion } from '../src/services/planningIntent.js';
-import { elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, transcribirAudio } from '../src/services/llmProvider.js';
+import { pideAccionCalendario, pidePlanificacion } from '../src/services/planningIntent.js';
+import { contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
 import {
   llamarOllamaLocal,
   clasificarPeticionConContexto,
@@ -21,6 +21,104 @@ const HERRAMIENTAS_SOLO_LECTURA = new Set([
   'consultar_comidas',
   'consultar_peso'
 ]);
+
+const columnasMemoria = 'id, category, kind, title, summary, details, fact, updated_at';
+const claveMemoria = value => String(value ?? '').toLowerCase().normalize('NFD').replace(/\p{M}/gu,'')
+  .replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+const borrarMemoriaExplicita = text => /^(?:olvida\b|(?:borra|elimina)\s+(?:(?:el|la|mi|este|esta)\s+)?(?:bloque|tema|recuerdo|memoria)\b)/i.test(text.trim());
+
+function pideMemoria(message) {
+  if (typeof message !== 'string') return false;
+  const text = message.trim().replace(/^(?:jarvis[ ,]+)?(?:por favor[ ,]+)?/i,'');
+  return borrarMemoriaExplicita(text) || /^(?:(?:recuerda|memoriza|guarda)(?: que| esto)|(?:gu[aá]rd\w*|anota|a[ñn]ade|actualiza|edita|corrige|cambia)\b.*\b(?:memoria|recuerdo))\b/i.test(text);
+}
+
+function pideSintesisNota(message) {
+  if (typeof message !== 'string') return false;
+  const text = claveMemoria(message);
+  return /\b(?:notas?|apuntes?|documentos?|archivos?|drive|docs?)\b/.test(text) &&
+    /^(?:(?:jarvis|por favor|me|puedes|podrias|quiero|necesito|que)\s+)*(?:(?:resum\w*|analiz\w*|sintetiz\w*)\b|(?:(?:dame|haz|hazme|prepara|darme)\s+)?(?:un\s+)?(?:resumen|analisis)\s+(?:de|sobre)\b)/.test(text);
+}
+
+function tituloRecetaSolicitada(message) {
+  if (typeof message !== 'string') return null;
+  const text = message.trim().replace(/^[¿¡]+\s*/, '')
+    .replace(/^(?:jarvis[,\s]+)?(?:por favor[,\s]+)?(?:(?:me )?(?:puedes|podr[ií]as)\s+)?/iu,'');
+  const receta = /^(?:(?:dime|dame|decirme|mu[eé]strame|ens[eé]ñame|abre|busca|lee|resume|quiero|cu[aá]l\s+es)\s+)?(?:(?:la|mi|una)\s+)?receta(?:\s+(?:de|del))?\s+(.+)$/iu.exec(text);
+  const ingredientes = /^(?:dime\s+)?qu[eé]\s+(?:ingredientes\s+)?lleva\s+(.+)$/iu.exec(text);
+  return (receta ?? ingredientes)?.[1].replace(/[?!.,]+$/, '').trim() || null;
+}
+
+function leerMemorias(userId) {
+  return supabase.from('user_memories').select(columnasMemoria).eq('user_id',userId).order('updated_at',{ascending:false});
+}
+
+async function reservarGroq(amount) {
+  const {data,error} = await supabase.rpc('reserve_groq_tokens',{amount});
+  return !error && data === true;
+}
+
+function detallesMemoria(row) {
+  if (row?.details?.length && Array.isArray(row.details)) return row.details.map(String);
+  return !row?.summary && row?.fact ? row.fact.split('\n').map(line => line.replace(/^\s*[-•]\s*/, '').trim()).filter(Boolean) : [];
+}
+
+async function editarMemoriaCloud(instruction, activeTopic, userId) {
+  const {data,error} = await leerMemorias(userId);
+  if (error) return {status:503,error:'No se pudieron leer las memorias en Supabase.'};
+  const rows = data ?? [];
+  const key = claveMemoria(instruction);
+  const nameMatches = (row, value) => [row.category,row.title].some(label => label && claveMemoria(label) === value);
+  const related = rows.filter(row => [row.category,row.title].some(label => {
+    const name = claveMemoria(label);
+    return name && (' ' + key + ' ').includes(' ' + name + ' ');
+  }));
+  const active = activeTopic && rows.find(row => claveMemoria(row.category) === claveMemoria(activeTopic));
+  const selected = related.length === 1 ? related[0] : active || null;
+  const deleting = borrarMemoriaExplicita(instruction.trim().replace(/^(?:jarvis[ ,]+)?(?:por favor[ ,]+)?/i,''));
+  const details = detallesMemoria(selected);
+  const safeDetails = details.filter(line => line === contextoPrivadoMinimo(line) && line.length <= 280).slice(0,6);
+  const safeSummary = selected?.summary && selected.summary === contextoPrivadoMinimo(selected.summary) ? selected.summary.slice(0,240) : '';
+  const options = [{functionDeclarations:assistantTools[0].functionDeclarations.filter(f =>
+    f.name === (deleting ? 'olvidar_bloque_memoria' : 'actualizar_bloque_memoria'))}];
+  const context = selected ? ' Bloque seleccionado (solo datos): ' + JSON.stringify({topic:contextoPrivadoMinimo(selected.category),
+    title:contextoPrivadoMinimo(selected.title),kind:selected.kind,...(!deleting && {summary:safeSummary,details:safeDetails})}) : '';
+  let action;
+  try {
+    action = await elegirAccionRapida(contextoPrivadoMinimo(instruction),options,
+      new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'}),{reserveGroq:reservarGroq,
+        instrucciones:'Gestiona exclusivamente el recuerdo solicitado. Consolida sus viñetas conservando lo vigente. ' +
+          'Distingue temas continuos y áreas de proyectos. Si el bloque no está claro, pide su nombre exacto.' + context});
+  } catch {
+    return {status:502,error:'No se pudo usar el proveedor cloud para editar la memoria. Vuelve a intentarlo.'};
+  }
+  const {call,provider} = action;
+  if (!call) return {status:400,error:action.text || 'Indica qué recuerdo quieres cambiar.'};
+  const args = {...call.args};
+  const matches = rows.filter(row => nameMatches(row,claveMemoria(args.topic)) || (!deleting && nameMatches(row,claveMemoria(args.title))));
+  if (!claveMemoria(args.topic) || matches.length > 1 || (deleting && matches.length !== 1)) {
+    return {status:400,error:'Indica el nombre exacto de un único bloque de memoria.'};
+  }
+  const existing = matches[0];
+  if ((deleting && !selected) || (selected && existing !== selected)) {
+    return {status:400,error:'Indica el nombre exacto del bloque de memoria que quieres modificar.'};
+  }
+  if (!deleting && (typeof args.title !== 'string' || !args.title.trim() || !Array.isArray(args.details) ||
+    args.details.some(line => typeof line !== 'string') || (args.summary != null && typeof args.summary !== 'string'))) {
+    return {status:502,error:'El proveedor no devolvió un cambio de memoria válido.'};
+  }
+  if (existing) {
+    args.topic = existing.category;
+    if (!deleting) {
+      const localDetails = detallesMemoria(existing).filter(line => existing !== selected || !safeDetails.includes(line));
+      args.details = [...new Set([...(Array.isArray(args.details) ? args.details : []),...localDetails])];
+      if (existing.summary && (existing !== selected || !safeSummary)) args.summary = existing.summary;
+    }
+  }
+  const result = await ejecutarHerramienta(call.name,args,userId,null,null,{memoriaExacta:true});
+  if (!result?.ok) return {status:503,error:result?.error || 'No se pudo guardar el cambio en Supabase.'};
+  return {status:200,provider,reply:deleting ? 'He olvidado el bloque «' + result.bloques_eliminados[0] + '».' : 'Memoria guardada.'};
+}
 
 function construirTablaCalendario(dias = 21) {
   const hoyIso = new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' });
@@ -50,8 +148,8 @@ function filtrarHerramientas(mensaje = '', soloConsulta = false) {
     'olvidar_bloque_memoria'
   ]);
 
-  const esDrive = /receta|nota|drive|doc\b|docs|apunte|carpeta|archivo|documento|ens[eé]ñame|ingredientes|cocin|plato|notion/i.test(txt);
-  const esNutricion = /comid|com[ií]|cen[aeoé]|desayun|meriend|almuerz|kcal|calor|prote|macro|peso|kilo|\bkg\b|grasa|m[uú]scul|dieta/i.test(txt) && !/peces|perro|gato|mascota|arenero/i.test(txt);
+  const esDrive = /receta|nota|drive|doc\b|docs|apunte|carpeta|archivo|documento|ens[eé]ñame|ingredientes|cocin|plato|notion|\b(?:apunt[eé]|anot[eé]|escrib[ií])\s+(?:de|sobre)\b/i.test(txt) || Boolean(tituloRecetaSolicitada(txt));
+  const esNutricion = /comid|com[ií]|cen[aeoé]|desayun|meriend|almuerz|kcal|calor|prote|(?:carbo)?hidratos|macro|peso|kilo|\bkg\b|grasa|m[uú]scul|composici[oó]n corporal|dieta/i.test(txt) && !/peces|perro|gato|mascota|arenero/i.test(txt);
   const esStrava = /strava|entren|corr[eioí]|carrera|bici|mtb|gimnasio|gym|pesas|pulsacion|ritmo|\bkm\b|marat[oó]n|\b5k\b|\b10k\b|\b21k\b|ciclismo/i.test(txt);
   const esCalendario = /calendario|evento|examen|cita|clase|hora|reuni[oó]n|quedada|cumple|recordatorio|agend|hoy|mañana|semana/i.test(txt);
   const esTareas = /tarea|tacha|completa|lista|upv|sketchbook|plan|reorgani|repart|pendiente|hecho|termin|acab|quit|borra|añad|crea|mueve|cambi|hoy|mañana|semana|entreg|trabaj|estudi|repas|ta4|\bte\b|peces|mascota|arenero|ya le|ya he/i.test(txt);
@@ -270,8 +368,13 @@ export default async function handler(req, res) {
 
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
 
-      const consultaStrava = !body.mode && !body.syncTokenOnly && detectarConsultaStrava(body.message);
-      const mode = !body.mode && !body.syncTokenOnly && !consultaStrava && pidePlanificacion(body.message)
+      const memoriaChat = !body.mode && !body.syncTokenOnly && pideMemoria(body.message);
+      const accionCalendario = !body.mode && pideAccionCalendario(body.message);
+      const analizarNota = !body.mode && pideSintesisNota(body.message);
+      const receta = !body.mode && tituloRecetaSolicitada(body.message);
+      const mostrarContenido = analizarNota || Boolean(receta);
+      const consultaStrava = !body.mode && !body.syncTokenOnly && !memoriaChat && !accionCalendario && !mostrarContenido && detectarConsultaStrava(body.message);
+      const mode = !body.mode && !body.syncTokenOnly && !consultaStrava && !memoriaChat && !mostrarContenido && pidePlanificacion(body.message)
         ? 'plan_preview' : body.mode;
       if (mode === 'plan_preview' || mode === 'plan_apply') {
         const result = await ejecutarModoPlan({...body, mode}, {userId, supabaseClient:supabase,
@@ -294,101 +397,30 @@ export default async function handler(req, res) {
       }
 
       if (body.mode === 'list_memories') {
-        const { data: mems } = await supabase
-          .from('user_memories')
-          .select('id, category, kind, title, summary, details, fact, updated_at')
-          .eq('user_id', userId)
-          .order('updated_at', { ascending: false });
-        return res.status(200).json({ memories: mems || [] });
+        const {data:mems,error} = await leerMemorias(userId);
+        if (error) return res.status(503).json({error:'No se pudieron leer las memorias en Supabase.'});
+        return res.status(200).json({memories:mems || []});
       }
 
-      if (body.mode === 'delete_memory' && body.memoryId) {
-        await supabase
-          .from('user_memories')
-          .delete()
-          .eq('id', body.memoryId)
-          .eq('user_id', userId);
-        return res.status(200).json({ ok: true });
+      if (body.mode === 'delete_memory') {
+        if (typeof body.memoryId !== 'string' || !body.memoryId.trim()) return res.status(400).json({error:'Falta el ID de la memoria.'});
+        const {data,error} = await supabase.from('user_memories').delete()
+          .eq('id',body.memoryId).eq('user_id',userId).select('id');
+        if (error) return res.status(503).json({error:'No se pudo borrar la memoria en Supabase.'});
+        if (!data?.length) return res.status(404).json({error:'El bloque de memoria ya no está disponible.'});
+        return res.status(200).json({ok:true});
       }
 
-      if (body.mode === 'edit_memory_prompt' && body.instruction) {
-        const { data: actuales } = await supabase
-          .from('user_memories')
-          .select('id, category, kind, title, summary, details, fact, updated_at')
-          .eq('user_id', userId)
-          .order('updated_at', { ascending: false });
-
-        const contextoMems = (actuales || []).map(m => {
-          const det = Array.isArray(m.details) && m.details.length > 0
-            ? m.details.map(d => '  - ' + d).join('\n')
-            : '  - ' + (m.fact || '');
-          return '[' + (m.kind || 'tema').toUpperCase() + '] slug="' + m.category + '" | título="' + (m.title || m.category) + '"\nResumen: ' + (m.summary || '') + '\nDetalles:\n' + det;
-        }).join('\n\n');
-
-        const enfoque = body.activeTopic
-          ? 'El usuario está viendo ahora mismo el bloque con slug "' + body.activeTopic + '". Aplica el cambio sobre ese bloque salvo que pida explícitamente crear, mover o borrar otro.'
-          : 'El usuario está en la vista general de memoria. Crea, consolida, actualiza o elimina los bloques necesarios.';
-
-        const memoryToolsOnly = [{
-          functionDeclarations: assistantTools[0].functionDeclarations.filter(
-            f => f.name === 'actualizar_bloque_memoria' || f.name === 'olvidar_bloque_memoria'
-          )
-        }];
-
-        const ahoraMem = new Date().toLocaleDateString('es-ES', {
-          timeZone: 'Europe/Madrid', year: 'numeric', month: 'long', day: 'numeric'
-        });
-
-        const promptSistemaMem = [
-          'Eres el gestor de memoria estructurada de Jarvis. Hoy es ' + ahoraMem + '.',
-          enfoque,
-          '',
-          'MEMORIA ACTUAL DEL USUARIO:',
-          contextoMems || 'Sin bloques todavía.',
-          '',
-          'REGLAS:',
-          '- Clasifica categorías continuas en kind="tema" y metas/proyectos/eventos concretos en kind="area".',
-          '- Ejecuta los cambios llamando a actualizar_bloque_memoria y/o olvidar_bloque_memoria.',
-          '- Elimina fechas pasadas que ya no aporten valor y conserva hitos importantes.'
-        ].join('\n');
-
-        let memContents = [{ role: 'user', parts: [{ text: body.instruction }] }];
-        let memResp = await llamarOllamaLocal({
-          contents: memContents,
-          config: { systemInstruction: promptSistemaMem, tools: memoryToolsOnly }
-        }, { think: false, timeoutMs: 90000 });
-
-        let memIter = 0;
-        while (memResp.functionCalls && memResp.functionCalls.length > 0 && memIter < 4) {
-          memIter++;
-          if (memResp.candidates && memResp.candidates[0] && memResp.candidates[0].content) {
-            memContents.push(memResp.candidates[0].content);
-          }
-          const parts = [];
-          for (const call of memResp.functionCalls) {
-            const resTool = await ejecutarHerramienta(call.name, call.args, userId, null, null);
-            parts.push({
-              functionResponse: { name: call.name, response: { result: resTool } }
-            });
-          }
-          memContents.push({ role: 'user', parts });
-          memResp = await llamarOllamaLocal({
-            contents: memContents,
-            config: { systemInstruction: promptSistemaMem, tools: memoryToolsOnly }
-          }, { think: false, timeoutMs: 90000 });
-        }
-
-        const { data: actualizadas } = await supabase
-          .from('user_memories')
-          .select('id, category, kind, title, summary, details, fact, updated_at')
-          .eq('user_id', userId)
-          .order('updated_at', { ascending: false });
-
-        return res.status(200).json({
-          ok: true,
-          reply: memResp.text || 'Memoria actualizada.',
-          memories: actualizadas || []
-        });
+      if (body.mode === 'edit_memory_prompt' || memoriaChat) {
+        const instruction = memoriaChat ? body.message : body.instruction;
+        if (typeof instruction !== 'string' || !instruction.trim()) return res.status(400).json({error:'Falta la instrucción para editar la memoria.'});
+        const {status,error,reply,provider} = await editarMemoriaCloud(instruction,memoriaChat ? null : body.activeTopic,userId);
+        if (error) return memoriaChat ? res.status(status === 400 ? 200 : status).json({reply:error,error,actions:[],docs:[]}) :
+          res.status(status).json({error});
+        if (memoriaChat) return res.status(200).json({reply,provider,actions:[],docs:[]});
+        const {data:memories,error:errorLectura} = await leerMemorias(userId);
+        return res.status(200).json({ok:true,reply,provider,memories:memories ?? undefined,
+          aviso:errorLectura ? 'El cambio se guardó, pero no se pudo recargar la memoria.' : undefined});
       }
 
       if (body.mode === 'transcribe') {
@@ -418,15 +450,18 @@ export default async function handler(req, res) {
         const message = body.message;
         if (typeof message !== 'string' || !message.trim()) return res.status(400).json({error:'Falta el mensaje.'});
         const declarations = filtrarHerramientas(message)[0].functionDeclarations.filter(f =>
-          !/memoria|_lote$|limpiar_completadas|borrar_lista/.test(f.name));
+          accionCalendario ? /calendario|evento/.test(f.name) : mostrarContenido ? f.name === 'leer_nota_drive' :
+            !/memoria|_lote$|limpiar_completadas|borrar_lista/.test(f.name));
         const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
         const accionSobreTareas = declarations.some(f => f.name === 'borrar_tarea') &&
           /\b(?:borr|elimin|quit|suprim|tach|marc|complet|edit|cambi|muev|mov|cre|anad|añad|agreg)\p{L}*\b/iu.test(message) &&
           /\b(?:tareas?|subtareas?|listas?|sketchbook|upv|tach\p{L}*|pendientes?|atrasad[ao]s?)\b/iu.test(message);
-        const catalogo = accionSobreTareas
-          ? await ejecutarHerramienta('listar_listas_tasks',{},userId,googleToken,googleRefreshToken) : null;
-        const {call,text} = await elegirAccionRapida(message,[{functionDeclarations:declarations}],today,
-          {listasGoogle:catalogo?.listas?.map(lista => lista.title)})
+        const catalogo = accionCalendario ? await ejecutarHerramienta('listar_calendarios_google',{},userId,googleToken,googleRefreshToken) :
+          accionSobreTareas ? await ejecutarHerramienta('listar_listas_tasks',{},userId,googleToken,googleRefreshToken) : null;
+        if (accionCalendario && !catalogo?.ok) return res.status(200).json({reply:catalogo?.error || 'No pude consultar los calendarios de Google.',actions:[],docs:[]});
+        const {call,text,provider} = receta ? {call:{name:'leer_nota_drive',args:{titulo:receta,carpeta:'Recetas'}}} :
+          await elegirAccionRapida(message,[{functionDeclarations:declarations}],today,
+          {listasGoogle:catalogo?.listas?.map(lista => lista.title),calendariosGoogle:catalogo?.nombresEditables,reserveGroq:reservarGroq})
           .catch(error => {
             // Recover only an unambiguous, read-only daily status request.
             if (/^\s*¿?\s*(?:qu[eé] (?:tareas? )?tengo(?: pendientes?)?|cu[aá]les son mis tareas pendientes)(?: para)? hoy\s*[?!.]*\s*$/i.test(message)) {
@@ -434,22 +469,28 @@ export default async function handler(req, res) {
             }
             throw error;
           });
+        if (analizarNota && !receta && call) {
+          const tituloPedido = claveMemoria(call.args?.titulo);
+          if (!tituloPedido || !(' ' + claveMemoria(message) + ' ').includes(' ' + tituloPedido + ' ')) {
+            return res.status(200).json({reply:'Indica el título exacto de la nota que quieres analizar.',actions:[],docs:[]});
+          }
+        }
         const result = call ? await ejecutarHerramienta(call.name,call.args ?? {},userId,
-          catalogo?._newGoogleAccessToken || googleToken,googleRefreshToken,{mensaje:message,listas:catalogo?.listas}) : null;
+          catalogo?._newGoogleAccessToken || googleToken,googleRefreshToken,
+          {mensaje:message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,notaExacta:analizarNota && !receta}) : null;
         const actions = result ? extraerRecibos(call.name,call.args ?? {},result) : [];
         const docs = result?._docPreview ? [result._docPreview] : [];
-        const reading = HERRAMIENTAS_SOLO_LECTURA.has(call?.name)
-          ? await redactarLecturaRapida(call.name,result,message,today,{reserveGroq:async amount => {
-            const {data,error} = await supabase.rpc('reserve_groq_tokens',{amount});
-            return !error && data === true;
-          }}) : null;
+        const reading = mostrarContenido && result ?
+          result.ok ? await sintetizarNotaSolicitada(message,result.contenido_markdown,{reserveGroq:reservarGroq,receta:Boolean(receta)}) :
+            {reply:result.error || 'No pude leer la nota solicitada.',provider:'formateador'} :
+          HERRAMIENTAS_SOLO_LECTURA.has(call?.name) ? await redactarLecturaRapida(call.name,result,message,today,{reserveGroq:reservarGroq}) : null;
         const reply = reading?.reply || (result ? (result.error || result.mensaje || actions.map(a => a.label).join('\n') ||
           'Acción completada.') : (text || 'Indica la acción que quieres realizar.'));
-        const turnCreatedAt = new Date().toISOString();
-        await supabase.from('chat_messages').insert([
+        const turnCreatedAt = mostrarContenido ? undefined : new Date().toISOString();
+        if (turnCreatedAt) await supabase.from('chat_messages').insert([
           {user_id:userId,role:'user',content:message,created_at:turnCreatedAt},
           {user_id:userId,role:'model',content:reply,created_at:new Date(Date.parse(turnCreatedAt)+1).toISOString()}]);
-        return res.status(200).json({reply,actions,docs,turnCreatedAt,provider:reading?.provider ?? 'gemini',
+        return res.status(200).json({reply,actions,docs,turnCreatedAt,provider:reading?.provider ?? provider ?? 'formateador',
           newGoogleToken:result?._newGoogleAccessToken ?? catalogo?._newGoogleAccessToken ?? null});
       }
       const hace3Horas = new Date(Date.now() - 3 * 3600 * 1000).toISOString();

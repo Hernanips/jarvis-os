@@ -15,6 +15,32 @@ function normalizar(texto) {
     .trim();
 }
 
+const palabrasVacias = new Set('a al ante bajo con contra de del desde durante el en entre hacia hasta la las lo los o para por que receta recetas sin sobre su sus un una unos unas y'.split(' '));
+
+function palabrasDelTitulo(texto) {
+  return [...new Set((normalizar(texto).match(/[\p{L}\p{N}]+/gu) ?? []).filter(palabra => !palabrasVacias.has(palabra)))];
+}
+
+function coincidenciasDeLectura(notas, titulo) {
+  const consulta = normalizar(titulo);
+  if (!consulta) return [];
+  const exactas = notas.filter(nota => normalizar(nota.titulo) === consulta);
+  if (exactas.length) return exactas;
+
+  const buscadas = palabrasDelTitulo(titulo);
+  if (!buscadas.length) return [];
+  const puntuadas = notas.flatMap(nota => {
+    const palabras = palabrasDelTitulo(nota.titulo);
+    const posiciones = buscadas.map(palabra => palabras.indexOf(palabra));
+    if (posiciones.includes(-1)) return [];
+    const enOrden = posiciones.every((posicion, i) => i === 0 || posicion > posiciones[i-1]);
+    return [{nota,puntos:Number(enOrden) + buscadas.length / palabras.length}];
+  });
+  if (!puntuadas.length) return consulta.length >= 3 ? notas.filter(nota => normalizar(nota.titulo).includes(consulta)) : [];
+  const maximo = Math.max(...puntuadas.map(({puntos}) => puntos));
+  return puntuadas.filter(({puntos}) => puntos === maximo).map(({nota}) => nota);
+}
+
 function escaparHtml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -191,7 +217,7 @@ async function renovarTokenGoogleSilencioso(userId, refreshTokenDirecto) {
   }
 }
 
-export async function ejecutarAccionDrive(accion, args, googleTokenInicial, userId = null, googleRefreshToken = null) {
+export async function ejecutarAccionDrive(accion, args, googleTokenInicial, userId = null, googleRefreshToken = null, notaExacta = false) {
   let activeToken = googleTokenInicial;
   let tokenRenovadoEnEstaLlamada = null;
 
@@ -243,10 +269,11 @@ export async function ejecutarAccionDrive(accion, args, googleTokenInicial, user
     return esperarTexto ? await res.text() : await res.json().catch(() => ({}));
   }
 
-  async function obtenerOCrearCarpetaRaiz() {
+  async function obtenerOCrearCarpetaRaiz(permitirCrear) {
     const q = "mimeType='" + FOLDER_MIME + "' and name='" + ROOT_FOLDER_NAME + "' and 'root' in parents and trashed=false";
     const res = await dFetch(DRIVE_BASE + '/files?q=' + encodeURIComponent(q) + '&fields=files(id,name)&pageSize=5');
     if (res.files && res.files.length > 0) return res.files[0];
+    if (!permitirCrear) return null;
 
     return await dFetch(DRIVE_BASE + '/files?fields=id,name', {
       method: 'POST',
@@ -285,12 +312,14 @@ export async function ejecutarAccionDrive(accion, args, googleTokenInicial, user
     });
   }
 
-  async function listarIndiceNotas(rootId) {
+  async function listarIndiceNotas(rootId, carpetaFiltro = '') {
     const subcarpetas = await listarSubcarpetas(rootId);
     const todasCarpetas = [{ id: rootId, name: 'General' }].concat(subcarpetas);
+    const carpetaPedida = normalizar(carpetaFiltro).replace(/^jarvis\s*\/\s*/, '');
+    const carpetas = carpetaPedida ? todasCarpetas.filter(carpeta => normalizar(carpeta.name) === carpetaPedida) : todasCarpetas;
 
     const cargas = await Promise.all(
-      todasCarpetas.map(async (carpeta) => {
+      carpetas.map(async (carpeta) => {
         const q = "mimeType='" + DOC_MIME + "' and '" + carpeta.id + "' in parents and trashed=false";
         const res = await dFetch(
           DRIVE_BASE + '/files?q=' + encodeURIComponent(q) + '&fields=files(id,name,webViewLink,modifiedTime,parents)&orderBy=modifiedTime desc&pageSize=100'
@@ -369,7 +398,8 @@ export async function ejecutarAccionDrive(accion, args, googleTokenInicial, user
   }
 
   try {
-    const root = await obtenerOCrearCarpetaRaiz();
+    const root = await obtenerOCrearCarpetaRaiz(accion !== 'leer_nota_drive');
+    if (!root) return {ok:false,error:'No encontré la carpeta Jarvis en Drive.'};
 
     if (accion === 'listar_notas_drive') {
       const indice = await listarIndiceNotas(root.id);
@@ -394,18 +424,21 @@ export async function ejecutarAccionDrive(accion, args, googleTokenInicial, user
     }
 
     if (accion === 'leer_nota_drive') {
-      const indice = await listarIndiceNotas(root.id);
-      const match = buscarNotaEnIndice(indice.notas, args.titulo || args.search_title, args.carpeta || '');
-
-      if (!match) {
+      const titulo = args.titulo || args.search_title;
+      const {notas} = await listarIndiceNotas(root.id,args.carpeta);
+      const coincidencias = notaExacta ? notas.filter(nota => normalizar(nota.titulo) === normalizar(titulo)) :
+        coincidenciasDeLectura(notas,titulo);
+      if (coincidencias.length !== 1) {
+        const opciones = coincidencias.slice(0,4).map(nota => `«${nota.titulo}» (${nota.carpeta})`).join(', ');
         return {
           ok: false,
           _newGoogleAccessToken: tokenRenovadoEnEstaLlamada,
-          error: 'No encontré ninguna nota que coincida con "' + (args.titulo || args.search_title || '') + '". Notas disponibles: ' +
-            (indice.notas.map(n => n.titulo + ' [' + n.carpeta + ']').join(', ') || 'ninguna')
+          error: opciones ? `Encontré varias notas que coinciden: ${opciones}. Indica el título o la carpeta.` :
+            notaExacta ? 'No encontré una nota con ese título exacto.' : `No encontré una nota que coincida con «${titulo || ''}».`
         };
       }
 
+      const [match] = coincidencias;
       const contenido = await exportarDocAMarkdown(match.id);
 
       return {

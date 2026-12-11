@@ -1,0 +1,330 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {fileURLToPath} from 'node:url'
+import {database} from './helpers/tasksDatabase.js'
+import {elegirAccionRapida,redactarLecturaRapida} from '../src/services/llmProvider.js'
+import {pidePlanificacion} from '../src/services/planningIntent.js'
+
+const userId = 'c658637d-a093-4731-9ced-ab188196a891'
+const env = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+  VERCEL:'1', SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
+  GEMINI_LITE_MODEL:'lite', GEMINI_API_KEY:'gemini-fixture', GROQ_MODEL:'openai/gpt-oss-120b', GROQ_API_KEY:'groq-fixture',
+  LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'groq'}
+const geminiCall = (name,args) => Response.json({candidates:[{content:{parts:[{functionCall:{name,args}}]}}]})
+const groqCall = (name,args) => Response.json({choices:[{message:{tool_calls:[{function:{name,arguments:JSON.stringify(args)}}]}}]})
+
+test('el selector respeta el orden configurado y usa herramientas de Groq tras un 503 o timeout de Gemini', async () => {
+  const tool = {name:'consultar_comidas',description:'Lee comidas',parameters:{type:'OBJECT',properties:{date:{type:'STRING'}}}}
+  const tools = [{functionDeclarations:[tool]}]
+  for (const timeout of [false,true]) {
+    const calls = []
+    const result = await elegirAccionRapida('¿Cuántos carbohidratos llevo hoy?',tools,'2026-12-11',{env,
+      reserveGroq:async budget => budget < 8000,
+      fetch:async (url,{body}) => {
+        const host = new URL(url).hostname
+        calls.push(host)
+        if (host === 'generativelanguage.googleapis.com') {
+          if (timeout) throw new DOMException('timeout','TimeoutError')
+          return new Response(null,{status:503})
+        }
+        assert.equal(JSON.parse(body).tools[0].function.parameters.properties.date.type,'string')
+        return groqCall(tool.name,{date:'2026-12-11'})
+      }})
+    assert.deepEqual(calls,['generativelanguage.googleapis.com','api.groq.com'])
+    assert.equal(result.provider,'groq')
+    assert.deepEqual(result.call,{name:tool.name,args:{date:'2026-12-11'}})
+  }
+  const result = await elegirAccionRapida('Consulta mis comidas',tools,'2026-12-11',{
+    env:{...env,LLM_PRIMARY_PROVIDER:'groq',LLM_FALLBACK_PROVIDER:'gemini'},fetch:async url => {
+      assert.equal(new URL(url).hostname,'api.groq.com')
+      return groqCall(tool.name,{})
+    }})
+  assert.equal(result.provider,'groq')
+})
+
+test('carbohidratos, grasas y composición corporal se muestran sin enviar registros a un modelo', async () => {
+  const deps = {env,fetch:() => assert.fail('No debe enviar registros de salud fuera de Node')}
+  const {reply} = await redactarLecturaRapida('consultar_comidas',{comidas:[{description:'Comida',calories:600}],
+    totales_del_dia:{calorias:600,proteina_g:31,carbohidratos_g:70,grasas_g:18}},'¿Cuántos carbohidratos llevo hoy?','2026-12-11',deps)
+  assert.match(reply,/600 kcal · 31 g de proteínas · 70 g de carbohidratos · 18 g de grasas/)
+  const peso = await redactarLecturaRapida('consultar_peso',{historial_peso:[{created_at:'2026-12-11T09:00:00Z',
+    weight_kg:73,body_fat_pct:16,muscle_mass_kg:55}]},'¿Cuál es mi composición corporal?','2026-12-11',deps)
+  assert.match(peso.reply,/73 kg · 16 % de grasa corporal · 55 kg de masa muscular/)
+})
+
+test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', async t => {
+  for (const [key,value] of Object.entries(env)) {
+    const previous = process.env[key]
+    process.env[key] = value
+    t.after(() => previous === undefined ? delete process.env[key] : process.env[key] = previous)
+  }
+  const {supabase} = await import('../src/config/clients.js')
+  const {default:handler} = await import('../api/index.js')
+  const {ejecutarAccionGoogle} = await import('../src/services/googleApi.js')
+  t.mock.method(supabase.auth,'getUser',async () => ({data:{user:{id:userId}}}))
+  t.mock.method(supabase,'rpc',async name => {
+    assert.equal(name,'reserve_groq_tokens')
+    return {data:true}
+  })
+  async function send(body) {
+    const res = {status(code){this.code=code;return this},json(data){return {status:this.code,...data}}}
+    return handler({method:'POST',headers:{authorization:'Bearer test','x-google-token':'google-fixture'},body},res)
+  }
+
+  await t.test('edita memoria sin Ollama, conserva datos excluidos y comunica fallos de Supabase', async t => {
+    const protectedDetail = 'Contacto antiguo: privado@example.invalid'
+    const memories = [
+      {id:'schedule',user_id:userId,category:'estudios',title:'Estudios',kind:'tema',summary:'Clases de la universidad',details:['Clase el lunes',protectedDetail]},
+      {id:'other',user_id:userId,category:'personal',title:'Personal',details:['Nota de otro bloque']},
+    ]
+    let error = false
+    t.mock.method(supabase,'from',name => {
+      assert.equal(name,'user_memories')
+      const filters = []
+      let action,payload
+      return {eq(key,value){filters.push([key,value]);return this},select(){return this},order(){return this},
+        update(value){action='update';payload=value;return this},delete(){action='delete';return this},
+        insert(value){action='insert';payload=value;return this},in(key,values){filters.push([key,values]);return this},
+        then(resolve){
+          if (error) return resolve({error:{message:'fixture internal'}})
+          const rows = memories.filter(row => filters.every(([key,value]) => Array.isArray(value) ? value.includes(row[key]) : row[key] === value))
+          if (action === 'update') rows.forEach(row => Object.assign(row,payload))
+          if (action === 'insert') memories.push(...payload.map((row,i) => ({...row,id:'insert-'+i})))
+          if (action === 'delete') rows.forEach(row => memories.splice(memories.indexOf(row),1))
+          return resolve({data:action === 'insert' ? payload : rows})
+        }}
+    })
+    t.mock.method(globalThis,'fetch',async (url,{body}) => {
+      const host = new URL(url).hostname
+      assert.ok(['generativelanguage.googleapis.com','api.groq.com'].includes(host),'Vercel no debe intentar usar el PC')
+      assert.doesNotMatch(body,/privado@example|Nota de otro bloque/)
+      if (host === 'generativelanguage.googleapis.com') return new Response(null,{status:503})
+      const parsed = JSON.parse(body)
+      const name = parsed.tools[0].function.name
+      if (name === 'olvidar_bloque_memoria') return groqCall(name,{topic:'estudios'})
+      if (parsed.messages.at(-1).content.includes('Mascotas')) return groqCall(name,{topic:'mascotas',title:'Mascotas',details:['Veterinario el martes']})
+      return groqCall(name,{topic:'estudios',title:'Estudios',summary:'Clases de la universidad',details:['Clase el miércoles']})
+    })
+    const edited = await send({mode:'edit_memory_prompt',activeTopic:'estudios',instruction:'Cambia la clase al miércoles'})
+    assert.equal(edited.status,200)
+    assert.equal(edited.provider,'groq')
+    assert.deepEqual(edited.memories[0].details,['Clase el miércoles',protectedDetail])
+    assert.equal((await send({message:'Guarda en mi memoria de Mascotas que el veterinario es el martes'})).status,200)
+    assert.ok(memories.some(row => row.category === 'mascotas'))
+    const forgotten = await send({message:'Olvida el bloque Estudios'})
+    assert.match(forgotten.reply,/He olvidado el bloque/)
+    assert.equal(memories.some(row => row.category === 'estudios'),false)
+    error = true
+    assert.match((await send({mode:'list_memories'})).error,/leer las memorias en Supabase/)
+    const failed = await send({mode:'delete_memory',memoryId:'other'})
+    assert.equal(failed.status,503)
+    assert.match(failed.error,/borrar la memoria en Supabase/)
+    assert.ok(memories.some(row => row.id === 'other'))
+  })
+
+  await t.test('Calendar incluye subcalendarios ocultos y de solo lectura y valida destinos antes de escribir', async t => {
+    const writes = [], mocks = []
+    let duplicate = false
+    t.mock.method(supabase,'from',name => {
+      assert.equal(name,'chat_messages')
+      return {insert:async () => ({error:null})}
+    })
+    t.mock.method(globalThis,'fetch',async (input,init) => {
+      const {hostname,pathname,searchParams} = new URL(input)
+      if (hostname === 'generativelanguage.googleapis.com') {
+        const body = JSON.parse(init.body)
+        mocks.push(body)
+        const message = body.contents[0].parts[0].text
+        if (message.includes('dentista')) return geminiCall('editar_evento',{search_title:'Cita del dentista',start_time:'2026-12-15T10:00'})
+        return geminiCall('crear_evento',{title:'Reunión',start_time:'2026-12-15T11:00',calendar_name:'Personal'})
+      }
+      assert.equal(hostname,'www.googleapis.com')
+      if (init.method) {
+        writes.push(pathname)
+        return Response.json({summary:'Cita del dentista'})
+      }
+      if (pathname.endsWith('/calendarList')) {
+        assert.equal(searchParams.get('showHidden'),'true')
+        return Response.json(searchParams.has('pageToken') ? {items:[{id:'clases',summary:duplicate ? 'Personal' : 'Clases',accessRole:'reader',hidden:true}]} :
+          {nextPageToken:'two',items:[{id:'mine',summary:'Personal',primary:true,accessRole:'owner'}]})
+      }
+      if (pathname.includes('/clases/events')) return Response.json(searchParams.has('pageToken') ? {items:[{summary:'Dibujo',
+        start:{dateTime:'2026-12-11T08:30:00+01:00'},end:{dateTime:'2026-12-11T11:30:00+01:00'}}]} : {nextPageToken:'events-2'})
+      assert.ok(pathname.endsWith('/mine/events'))
+      return Response.json({items:[{id:'event-real',summary:'Cita del dentista',start:{date:'2026-12-11'},end:{date:'2026-12-12'}}]})
+    })
+    const shared = await ejecutarAccionGoogle('consultar_calendario',{},'google-fixture',userId)
+    assert.match(shared.eventos_por_calendario.Clases[0],/Dibujo/)
+    assert.deepEqual(shared.calendarios_editables,['Personal'])
+    const blocked = await send({message:'Crea una reunión en el calendario «Inexistente» para mañana'})
+    assert.match(blocked.reply,/Inexistente.*calendario editable único/)
+    assert.deepEqual(writes,[])
+    const question = 'Reprograma mi cita del dentista al martes'
+    assert.equal(pidePlanificacion(question),false)
+    const moved = await send({message:question})
+    assert.equal(moved.mode,undefined)
+    assert.deepEqual(writes,['/calendar/v3/calendars/mine/events/event-real'])
+    const tool = mocks.at(-1).tools[0].functionDeclarations.find(tool => tool.name === 'editar_evento')
+    assert.deepEqual(tool.parameters.properties.calendar_name.enum,['Personal'])
+    duplicate = true
+    const ambiguous = await send({message:'Crea una reunión en el calendario «Personal» para mañana'})
+    assert.match(ambiguous.reply,/calendario editable único/)
+    assert.deepEqual(writes,['/calendar/v3/calendars/mine/events/event-real'])
+  })
+
+  await t.test('el chat de nutrición usa Groq si Gemini falla al escoger la consulta', async t => {
+    const calls = []
+    t.mock.method(supabase,'from',name => {
+      if (name === 'chat_messages') return {insert:async () => ({error:null})}
+      assert.equal(name,'meals')
+      return {select(){return this},eq(){return this},gte(){return this},lte(){return this},
+        async order(){return {data:[{description:'Comida simulada',calories:600,protein_g:31,carbs_g:70,fat_g:18}]}}}
+    })
+    t.mock.method(globalThis,'fetch',async (url,{body}) => {
+      const {hostname} = new URL(url)
+      calls.push(hostname)
+      if (hostname === 'generativelanguage.googleapis.com') return new Response(null,{status:503})
+      assert.ok(JSON.parse(body).tools.some(tool => tool.function.name === 'consultar_comidas'))
+      assert.doesNotMatch(body,/Comida simulada/)
+      return groqCall('consultar_comidas',{date:'2026-12-11'})
+    })
+    const result = await send({message:'¿Cuántos carbohidratos llevo hoy?'})
+    assert.equal(result.status,200)
+    assert.match(result.reply,/70 g de carbohidratos/)
+    assert.deepEqual(calls,['generativelanguage.googleapis.com','api.groq.com'])
+  })
+
+  await t.test('Tasks encuentra tareas paginadas, mueve por ID y conserva el registro en Supabase', async t => {
+    const existing = {id:'local-id',user_id:userId,google_task_id:'task-real',lista:'origin',titulo:'Repasar',estado:'pending',
+      updated_at:'2026-12-11T00:00:00Z',fecha_planificada:'2026-12-12',fecha_limite:'2026-12-15'}
+    const db = database([existing])
+    t.mock.method(supabase,'from',db.from)
+    let rejectMove = false
+    const writes = []
+    t.mock.method(globalThis,'fetch',async (input,init) => {
+      const {hostname,pathname,searchParams} = new URL(input)
+      assert.equal(hostname,'www.googleapis.com')
+      if (pathname.endsWith('/users/@me/lists')) return Response.json(searchParams.has('pageToken') ?
+        {items:[{id:'destination',title:'UPV'}]} : {items:[{id:'origin',title:'Personal'}],nextPageToken:'list-page-2'})
+      if (pathname.endsWith('/destination/tasks')) return Response.json({items:[]})
+      const task = {id:'task-real',title:'Repasar',status:'needsAction',due:'2026-12-12T00:00:00Z'}
+      if (pathname.endsWith('/origin/tasks')) return Response.json(searchParams.has('pageToken') ? {items:[task]} : {nextPageToken:'tasks-page-2'})
+      assert.equal(pathname,'/tasks/v1/lists/origin/tasks/task-real/move')
+      assert.equal(searchParams.get('destinationTasklist'),'destination')
+      assert.equal(init.body,undefined)
+      writes.push(init.method)
+      return rejectMove ? Response.json({error:{message:'Recurring tasks cannot be moved'}},{status:400}) : Response.json(task)
+    })
+    const args = {search_title:'Repasar',new_category:'UPV'}
+    const moved = await ejecutarAccionGoogle('editar_tarea',args,'google-fixture',userId)
+    assert.deepEqual(writes,['POST'])
+    assert.equal(moved.google_task_id,'task-real')
+    assert.equal(db.records[0].lista,'destination')
+    assert.equal(db.records[0].id,'local-id')
+    assert.equal(db.records[0].fecha_limite,'2026-12-15')
+    rejectMove = true
+    const denied = await ejecutarAccionGoogle('editar_tarea',args,'google-fixture',userId)
+    assert.match(denied.error,/La tarea original sigue/)
+    assert.deepEqual(writes,['POST','POST'])
+  })
+
+  await t.test('Drive sintetiza únicamente la nota nombrada de forma explícita', async t => {
+    t.mock.method(supabase,'from',name => {
+      assert.equal(name,'chat_messages')
+      return {insert:async () => ({error:null})}
+    })
+    const exports = [], summaries = []
+    let misdirected = false
+    t.mock.method(globalThis,'fetch',async (input,init) => {
+      const {hostname,pathname,searchParams} = new URL(input)
+      if (hostname === 'generativelanguage.googleapis.com') {
+        const body = JSON.parse(init.body)
+        if (body.tools) {
+          assert.match(body.systemInstruction.parts[0].text,/apuntes.*aunque no mencione Drive/)
+          const pideApuntes = /apuntes/.test(body.contents[0].parts[0].text)
+          return geminiCall('leer_nota_drive',{titulo:misdirected ? 'Nota privada' : pideApuntes ? 'Color' : 'Guía de Color'})
+        }
+        const prompt = body.contents[0].parts[0].text
+        if (prompt.includes('Nota solicitada:')) summaries.push(prompt)
+        return Response.json({candidates:[{content:{parts:[{text:'La guía explica cómo mezclar colores.'}]}}]})
+      }
+      assert.equal(hostname,'www.googleapis.com')
+      if (pathname.endsWith('/export')) {
+        exports.push(pathname)
+        assert.match(pathname,/\/color\/export$/)
+        return new Response('Mezcla pigmentos. Contacto: privado@example.invalid')
+      }
+      const q = searchParams.get('q')
+      if (q.includes("'root' in parents")) return Response.json({files:[{id:'jarvis',name:'Jarvis'}]})
+      if (q.includes('apps.folder')) return Response.json({files:[]})
+      return Response.json({files:[{id:'color',name:'Guía de Color'},{id:'private',name:'Nota privada'}]})
+    })
+    const opened = await send({message:'Lee la nota Guía de Color de Drive'})
+    assert.equal(opened.docs[0].titulo,'Guía de Color')
+    const apuntes = await send({message:'Enséñame mis apuntes de Color'})
+    assert.equal(apuntes.docs[0].titulo,'Guía de Color')
+    assert.deepEqual(summaries,[])
+    const summarized = await send({message:'Resume la nota «Guía de Color»'})
+    assert.match(summarized.reply,/explica cómo mezclar colores/)
+    assert.equal(summaries.length,1)
+    assert.match(summaries[0],/Mezcla pigmentos/)
+    assert.doesNotMatch(summaries[0],/privado@example|Nota privada/)
+    assert.deepEqual(exports,Array(3).fill('/drive/v3/files/color/export'))
+    misdirected = true
+    assert.match((await send({message:'Resume la nota «Guía de Color»'})).reply,/título exacto/)
+    assert.equal(exports.length,3)
+  })
+
+  await t.test('Drive abre la receta de salmón al pesto con cualquiera de las dos formulaciones', async t => {
+    const calls = []
+    let unavailable = false
+    let ambiguous = false
+    t.mock.method(supabase,'from',() => assert.fail('El contenido de la receta no se guarda en el historial'))
+    t.mock.method(globalThis,'fetch',async (input,init) => {
+      const {hostname,pathname,searchParams} = new URL(input)
+      calls.push(hostname + pathname)
+      if (hostname === 'generativelanguage.googleapis.com') {
+        const body = JSON.parse(init.body)
+        assert.equal(body.tools,undefined)
+        assert.match(body.contents[0].parts[0].text,/2 lomos de salmón/)
+        assert.match(body.systemInstruction.parts[0].text,/ingredientes y cantidades anotados/)
+        if (unavailable) return new Response(null,{status:503})
+        return Response.json({candidates:[{content:{parts:[{text:'Lleva 2 lomos de salmón, pesto y soja. Se prepara al horno.'}]}}]})
+      }
+      if (hostname === 'api.groq.com' && unavailable) return new Response(null,{status:503})
+      assert.equal(hostname,'www.googleapis.com')
+      if (pathname.endsWith('/export')) {
+        assert.equal(pathname,'/drive/v3/files/salmon-pesto/export')
+        return new Response('## Ingredientes\n- 2 lomos de salmón\n- Pesto\n- Soja\n\n## Preparación\n- Cocina al horno.')
+      }
+      const q = searchParams.get('q')
+      if (q.includes("'root' in parents")) return Response.json({files:[{id:'jarvis',name:'Jarvis'}]})
+      if (q.includes('apps.folder')) return Response.json({files:[{id:'recipes',name:'Recetas'},{id:'private',name:'Personal'}]})
+      assert.ok(q.includes("'recipes' in parents"))
+      return Response.json({files:[
+        {id:'pesto-salmon',name:'Pesto al horno con salmón y soja'},
+        {id:'salmon-limon',name:'Salmón al horno con limón'},
+        {id:'salmon-pesto',name:'Salmón al horno con pesto y soja'},
+        ...(ambiguous ? [{id:'salmon-vapor',name:'Salmón al vapor con pesto y limón'}] : []),
+      ]})
+    })
+
+    for (const message of ['Dime la receta del salmón con pesto','Dime la receta del SALMÓN al pesto']) {
+      const result = await send({message})
+      assert.equal(result.status,200)
+      assert.equal(result.docs[0].titulo,'Salmón al horno con pesto y soja')
+      assert.equal(result.docs[0].carpeta,'Recetas')
+      assert.match(result.reply,/2 lomos de salmón, pesto y soja/)
+    }
+    unavailable = true
+    const ingredients = await send({message:'¿Qué lleva el salmón con pesto?'})
+    assert.equal(ingredients.provider,'formateador')
+    assert.equal(ingredients.docs[0].id,'salmon-pesto')
+    assert.match(ingredients.reply,/Ingredientes\n- 2 lomos de salmón\n- Pesto\n- Soja/)
+    ambiguous = true
+    const clarification = await send({message:'¿Cuál es la receta del salmón con pesto?'})
+    assert.match(clarification.reply,/Encontré varias notas que coinciden/)
+    assert.deepEqual(clarification.docs,[])
+    assert.equal(calls.filter(call => call.endsWith('/export')).length,3)
+  })
+})

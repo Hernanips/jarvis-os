@@ -1,5 +1,6 @@
 import { supabase } from '../config/clients.js';
 import { reconciliarDesdeGoogle } from './tasksSync.js';
+import { leerPaginasGoogle, rutaMovimientoTarea } from './googleTasksAdapter.js';
 
 const CAL_BASE = 'https://www.googleapis.com/calendar/v3';
 const TASKS_BASE = 'https://www.googleapis.com/tasks/v1';
@@ -184,7 +185,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     };
   }
 
-  async function gFetch(url, options = {}, intento = 0) {
+  async function gFetch(url, {noRetry, ...options} = {}, intento = 0) {
     let res = await fetch(url, {
       ...options,
       headers: {
@@ -212,15 +213,17 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       }
     }
 
-    if ((res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503) && intento < 3) {
+    if ((res.status === 429 || (!noRetry && [500, 502, 503].includes(res.status))) && intento < 3) {
       await new Promise(r => setTimeout(r, 400 * Math.pow(2, intento)));
-      return gFetch(url, options, intento + 1);
+      return gFetch(url, {...options,noRetry}, intento + 1);
     }
 
     if (res.status === 204) return {};
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error?.message || `Error Google API (${res.status})`);
+      throw Object.assign(new Error(data.error?.message || `Error Google API (${res.status})`), {
+        status:res.status, reason:data.error?.errors?.[0]?.reason
+      });
     }
     return data;
   }
@@ -239,52 +242,54 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
   }
 
   try {
+    const tareasPaginas = (path,options) => leerPaginasGoogle(gFetch,TASKS_BASE + path,{maxResults:'100',...options});
+    const rutaTareas = lista => '/lists/' + encodeURIComponent(lista) + '/tasks';
+    const calendarioPaginas = (path, options) => leerPaginasGoogle(gFetch,CAL_BASE + path,options);
+    const nombreCalendario = cal => cal.summaryOverride || cal.summary;
+    const esEditable = cal => ['owner','writer','writerWithoutPrivateAccess'].includes(cal.accessRole) || cal.primary;
+    const listarCalendarios = async () => (await calendarioPaginas('/users/me/calendarList',{showHidden:'true'}))
+      .filter(cal => !cal.deleted && cal.accessRole !== 'none');
+
     if (accion === 'listar_listas_tasks' || accion === 'borrar_tarea') {
-      async function leerPaginas(path, options = {}) {
-        const params = new URLSearchParams({maxResults:'100', ...options});
-        const items = [], tokens = new Set();
-        for (;;) {
-          const page = await gFetch(TASKS_BASE + path + '?' + params);
-          items.push(...(page.items || []));
-          if (!page.nextPageToken) return items;
-          if (tokens.has(page.nextPageToken)) throw new Error('Google repitió el token de paginación');
-          tokens.add(page.nextPageToken);
-          params.set('pageToken',page.nextPageToken);
-        }
-      }
-      const listas = contexto.listas ?? await leerPaginas('/users/@me/lists');
+      const listas = contexto.listas ?? await tareasPaginas('/users/@me/lists');
       if (accion === 'listar_listas_tasks') return {ok:true,listas,_newGoogleAccessToken:tokenRenovadoEnEstaLlamada};
-      const path = lista => '/lists/' + encodeURIComponent(lista) + '/tasks';
       const resultado = await borrarTareasFiltradas(args,contexto.mensaje,listas,
-        lista => leerPaginas(path(lista),{showCompleted:'true',showHidden:'true'}),
-        (lista,id) => gFetch(TASKS_BASE + path(lista) + '/' + encodeURIComponent(id),{method:'DELETE'}),
+        lista => tareasPaginas(rutaTareas(lista),{showCompleted:'true',showHidden:'true'}),
+        (lista,id) => gFetch(TASKS_BASE + rutaTareas(lista) + '/' + encodeURIComponent(id),{method:'DELETE'}),
         ejecutarEnLotes,userId);
       return {...resultado,_newGoogleAccessToken:tokenRenovadoEnEstaLlamada};
     }
 
-    const [listasRes, calsRes] = await Promise.all([
-      gFetch(`${TASKS_BASE}/users/@me/lists?maxResults=100`),
-      gFetch(`${CAL_BASE}/users/me/calendarList`)
+    const usaCalendario = /calendario|evento/.test(accion);
+    const [todasLasListas, calendarios] = await Promise.all([
+      usaCalendario ? [] : contexto.listas ?? tareasPaginas('/users/@me/lists'),
+      usaCalendario || accion === 'leer_tareas' ? contexto.calendarios ?? listarCalendarios() : []
     ]);
 
-    const todasLasListas = listasRes.items || [];
-    const misCalendarios = (calsRes.items || []).filter(
-      c => c.accessRole === 'owner' || c.accessRole === 'writer' || c.primary
-    );
+    const misCalendarios = calendarios.filter(esEditable);
+    const nombresEditables = misCalendarios.map(nombreCalendario);
+    if (accion === 'listar_calendarios_google') {
+      return {ok:true,calendarios,nombresEditables,_newGoogleAccessToken:tokenRenovadoEnEstaLlamada};
+    }
 
     function buscarCalendarioPorNombre(nombreCal) {
-      if (!nombreCal) return misCalendarios.find(c => c.primary) || misCalendarios[0];
       const q = normalizar(nombreCal);
-      if (['personal', 'principal', 'general', 'default', 'mio'].includes(q)) {
-        return misCalendarios.find(c => c.primary) || misCalendarios[0];
-      }
-      for (const cal of misCalendarios) {
-        const nombreActual = normalizar(cal.summaryOverride || cal.summary);
-        if (nombreActual.includes(q) || q.includes(nombreActual)) {
-          return cal;
-        }
-      }
-      return misCalendarios.find(c => c.primary) || misCalendarios[0];
+      if (!q) return null;
+      const matches = calendarios.filter(c => [c.summaryOverride,c.summary].some(name => name && normalizar(name) === q));
+      if (!matches.length && ['principal','primary'].includes(q)) return misCalendarios.find(c => c.primary) ?? null;
+      return matches.length === 1 && esEditable(matches[0]) ? matches[0] : null;
+    }
+
+    function aclararCalendario(nombre) {
+      const motivo = nombre ? `No puedo identificar «${nombre}» como un calendario editable único. ` : '';
+      const opciones = nombresEditables.length ? ' Calendarios editables: ' + nombresEditables.join(', ') + '.' : '';
+      return {ok:false,requiere_confirmacion:true,error:motivo + '¿Qué calendario quieres usar?' + opciones};
+    }
+
+    function destinoPedido(nombre) {
+      const texto = contexto.mensaje || '';
+      const destino = [...texto.matchAll(/\b(?:en|al|a)\s+(?:(?:el|mi)\s+)?calendario\s+(?:«([^»]+)»|"([^"]+)"|([^,.!?\n]+?)(?=\s+(?:el|para|a las|hoy|mañana|al calendario)\b|[,.!?\n]|$))/giu)].at(-1);
+      return (destino?.[1] ?? destino?.[2] ?? destino?.[3])?.trim() || nombre;
     }
 
     function buscarListaPorNombre(nombreCategoria) {
@@ -336,10 +341,8 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       // Fase 1: buscar SOLO entre pendientes (evita que completadas antiguas oculten tareas recurrentes)
       const cargasPendientes = await Promise.all(
         todasLasListas.map(async (lista) => {
-          const resT = await gFetch(
-            `${TASKS_BASE}/lists/${encodeURIComponent(lista.id)}/tasks?showCompleted=false&maxResults=100`
-          ).catch(() => ({ items: [] }));
-          return (resT.items || [])
+          const tareas = await tareasPaginas(rutaTareas(lista.id),{showCompleted:'false'});
+          return tareas
             .filter(t => t && t.title && t.title.trim())
             .map(t => ({
               tarea: t,
@@ -356,10 +359,8 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       // Fase 2: si no hay pendiente, buscar incluyendo completadas (por si pide desmarcar)
       const cargasTodas = await Promise.all(
         todasLasListas.map(async (lista) => {
-          const resT = await gFetch(
-            `${TASKS_BASE}/lists/${encodeURIComponent(lista.id)}/tasks?showCompleted=true&showHidden=false&maxResults=100`
-          ).catch(() => ({ items: [] }));
-          return (resT.items || [])
+          const tareas = await tareasPaginas(rutaTareas(lista.id),{showCompleted:'true',showHidden:'true'});
+          return tareas
             .filter(t => t && t.title && t.title.trim())
             .map(t => ({
               tarea: t,
@@ -380,9 +381,8 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
 
       const resultados = await Promise.all(
         misCalendarios.map(async (cal) => {
-          const url = `${CAL_BASE}/calendars/${encodeURIComponent(cal.id)}/events?q=${encodeURIComponent(nombreBuscado)}&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&singleEvents=true&maxResults=50`;
-          const resEv = await gFetch(url).catch(() => ({ items: [] }));
-          const eventos = resEv.items || [];
+          const eventos = await calendarioPaginas(`/calendars/${encodeURIComponent(cal.id)}/events`,
+            {q:nombreBuscado,timeMin,timeMax,singleEvents:'true'});
           const match = eventos.find(ev => {
             const sum = normalizar(ev.summary);
             return sum && (sum.includes(query) || query.includes(sum));
@@ -439,16 +439,24 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         ? new Date(`${endStr.substring(0, 10)}T23:59:59`)
         : new Date(inicio.getTime() + (startStr ? 7 : 22) * 86400000);
 
-      const resumenCalendarios = {};
+      const resumenCalendarios = Object.create(null);
 
       await Promise.all(
-        misCalendarios.map(async (cal) => {
-          const etiquetaCal = cal.primary ? `Personal (${cal.summary})` : (cal.summaryOverride || cal.summary);
-          const url = `${CAL_BASE}/calendars/${encodeURIComponent(cal.id)}/events?timeMin=${encodeURIComponent(inicio.toISOString())}&timeMax=${encodeURIComponent(limite.toISOString())}&singleEvents=true&orderBy=startTime`;
-          const resEv = await gFetch(url);
-          const eventos = resEv.items || [];
+        calendarios.map(async (cal) => {
+          const etiquetaCal = nombreCalendario(cal);
+          const range = {timeMin:inicio.toISOString(),timeMax:limite.toISOString()};
+          const path = `/calendars/${encodeURIComponent(cal.id)}/events`;
+          let eventos;
+          if (cal.accessRole === 'freeBusyReader') {
+            const availability = await gFetch(CAL_BASE + '/freeBusy',{method:'POST',body:JSON.stringify({...range,items:[{id:cal.id}]})});
+            const busy = availability.calendars?.[cal.id];
+            if (busy?.errors?.length || !Array.isArray(busy?.busy)) throw new Error('No se pudo leer la disponibilidad del calendario ' + etiquetaCal);
+            eventos = busy.busy.map(({start,end}) => ({summary:'Ocupado',start:{dateTime:start},end:{dateTime:end}}));
+          } else {
+            eventos = await calendarioPaginas(path,{...range,singleEvents:'true',orderBy:'startTime'});
+          }
 
-          resumenCalendarios[etiquetaCal] = eventos.map(ev => {
+          const lineas = eventos.filter(ev => ev.status !== 'cancelled' && ev.start && ev.end).map(ev => {
             const esTodoElDia = Boolean(ev.start?.date);
             let horario = '';
             if (esTodoElDia) {
@@ -466,6 +474,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
             const desc = ev.description ? ` [Notas: ${ev.description}]` : '';
             return `${ev.summary || 'Sin título'}${recTag} -> ${horario}${desc}`;
           });
+          (resumenCalendarios[etiquetaCal] ??= []).push(...lineas);
         })
       );
 
@@ -509,7 +518,9 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
 
     // 2. EVENTOS DE CALENDARIO
     if (accion === 'crear_evento') {
-      const calDestino = buscarCalendarioPorNombre(args.calendar_name);
+      const destino = destinoPedido(args.calendar_name);
+      const calDestino = buscarCalendarioPorNombre(destino);
+      if (!calDestino) return aclararCalendario(destino);
       const esTodoElDia = args.start_time && !String(args.start_time).includes('T');
 
       const startObj = formatearFechaHoraEvento(args.start_time, false);
@@ -569,9 +580,9 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
 
         const existentesPorCal = await Promise.all(
           misCalendarios.map(async (cal) => {
-            const url = `${CAL_BASE}/calendars/${encodeURIComponent(cal.id)}/events?timeMin=${encodeURIComponent(minCheck)}&timeMax=${encodeURIComponent(maxCheck)}&singleEvents=true&maxResults=50`;
-            const resEv = await gFetch(url).catch(() => ({ items: [] }));
-            return (resEv.items || []).map(ev => ({ ev, cal }));
+            const eventos = await calendarioPaginas(`/calendars/${encodeURIComponent(cal.id)}/events`,
+              {timeMin:minCheck,timeMax:maxCheck,singleEvents:'true'});
+            return eventos.map(ev => ({ ev, cal }));
           })
         );
 
@@ -617,6 +628,9 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     }
 
     if (accion === 'editar_evento') {
+      const destino = destinoPedido(args.calendar_name);
+      const nuevoCal = destino ? buscarCalendarioPorNombre(destino) : null;
+      if (destino && !nuevoCal) return aclararCalendario(destino);
       const encontrado = await buscarEventoEnTodos(args.search_title);
       if (!encontrado) return { ok: false, error: 'Evento no encontrado' };
 
@@ -652,20 +666,17 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         }
       }
 
-      const actualizado = await gFetch(
+      const actualizado = Object.keys(patch).length ? await gFetch(
         `${CAL_BASE}/calendars/${encodeURIComponent(calActual.id)}/events/${encodeURIComponent(ev.id)}`,
         { method: 'PATCH', body: JSON.stringify(patch) }
-      );
+      ) : ev;
 
-      if (args.calendar_name) {
-        const nuevoCal = buscarCalendarioPorNombre(args.calendar_name);
-        if (nuevoCal && nuevoCal.id !== calActual.id) {
-          await gFetch(
-            `${CAL_BASE}/calendars/${encodeURIComponent(calActual.id)}/events/${encodeURIComponent(ev.id)}/move?destination=${encodeURIComponent(nuevoCal.id)}`,
-            { method: 'POST' }
-          );
-          calActual = nuevoCal;
-        }
+      if (nuevoCal && nuevoCal.id !== calActual.id) {
+        await gFetch(
+          `${CAL_BASE}/calendars/${encodeURIComponent(calActual.id)}/events/${encodeURIComponent(ev.id)}/move?destination=${encodeURIComponent(nuevoCal.id)}`,
+          {method:'POST',noRetry:true}
+        );
+        calActual = nuevoCal;
       }
 
       return {
@@ -692,7 +703,8 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       return {
         ok: true,
         _newGoogleAccessToken: tokenRenovadoEnEstaLlamada,
-        calendarios_disponibles: misCalendarios.map(c => c.primary ? `Personal (${c.summary})` : (c.summaryOverride || c.summary)),
+        calendarios_disponibles: calendarios.map(nombreCalendario),
+        calendarios_editables: nombresEditables,
         eventos_por_calendario: await obtenerEventosTodosLosCalendarios(args.start_date, args.end_date)
       };
     }
@@ -887,25 +899,55 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       if (args.completed === false || args.completed === 'false') nuevoEstado = 'needsAction';
 
       if (args.new_category) {
-        const nuevaLista = buscarListaPorNombre(args.new_category);
-        if (!nuevaLista) return { ok: false, error: `No existe la lista "${args.new_category}"` };
+        const destinos = todasLasListas.filter(lista => normalizar(lista.title) === normalizar(args.new_category));
+        if (destinos.length !== 1) return {ok:false,error:'Indica el nombre exacto de una única lista de destino.'};
+        const [nuevaLista] = destinos;
 
         if (nuevaLista.id !== listaId) {
-          const payload = { title: nuevoTitulo, notes: nuevasNotas, status: nuevoEstado };
-          if (nuevaFechaIso) payload.due = nuevaFechaIso;
-          await gFetch(`${TASKS_BASE}/lists/${encodeURIComponent(nuevaLista.id)}/tasks`, {
-            method: 'POST',
-            body: JSON.stringify(payload)
-          });
-          await gFetch(`${TASKS_BASE}/lists/${encodeURIComponent(listaId)}/tasks/${encodeURIComponent(t.id)}`, {
-            method: 'DELETE'
-          });
+          let movida;
+          try {
+            movida = await gFetch(TASKS_BASE + rutaMovimientoTarea(listaId,t.id,nuevaLista.id),{method:'POST',noRetry:true});
+          } catch (error) {
+            if ([400,403,422].includes(error.status) && /recurr|repeat|unsupported|not.?supported|cannot be moved/i.test(error.reason + ' ' + error.message)) {
+              return {ok:false,error:'Google no permite mover esta tarea entre listas. La tarea original sigue en «' + listaNombre + '».'};
+            }
+            if (!error.status || error.status >= 500) return {ok:false,error:'Google no confirmó el movimiento. Revisa las listas antes de reintentar.'};
+            throw error;
+          }
+          const taskId = movida.id ?? t.id;
+          let actual = {...t,...movida,id:taskId};
+          let mensaje = `Tarea "${actual.title}" movida de "${listaNombre}" a "${nuevaLista.title}"`;
+          const cambios = {};
+          if (args.new_title) cambios.title = nuevoTitulo;
+          if (args.description !== undefined) cambios.notes = nuevasNotas;
+          if (tieneNuevaFecha) cambios.due = nuevaFechaIso;
+          if (args.completed !== undefined) {
+            cambios.status = nuevoEstado;
+            if (nuevoEstado === 'needsAction') cambios.completed = null;
+          }
+          if (Object.keys(cambios).length) {
+            try {
+              const editada = await gFetch(TASKS_BASE + rutaTareas(nuevaLista.id) + '/' + encodeURIComponent(taskId),
+                {method:'PATCH',body:JSON.stringify(cambios)});
+              actual = {...actual,...cambios,...editada};
+            } catch {
+              mensaje += '. Google no confirmó los cambios adicionales.';
+            }
+          }
+          if (userId) {
+            try {
+              await reconciliarDesdeGoogle(supabase,userId,{complete:false,tasks:[{...actual,lista:nuevaLista.id}]});
+            } catch {
+              mensaje += '. El cambio en Google queda pendiente de reconciliar con Supabase.';
+            }
+          }
           return {
             ok: true,
             _newGoogleAccessToken: tokenRenovadoEnEstaLlamada,
-            tarea: nuevoTitulo,
+            tarea: actual.title,
+            google_task_id: taskId,
             lista: nuevaLista.title,
-            mensaje: `Tarea "${nuevoTitulo}" movida de "${listaNombre}" a "${nuevaLista.title}"`
+            mensaje
           };
         }
       }
@@ -942,10 +984,8 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
 
       const cargasListas = await Promise.all(
         todasLasListas.map(async (lista) => {
-          const resT = await gFetch(
-            TASKS_BASE + '/lists/' + encodeURIComponent(lista.id) + '/tasks?showCompleted=false&maxResults=100'
-          );
-          return (resT.items || []).map(t => ({
+          const tareas = await tareasPaginas(rutaTareas(lista.id),{showCompleted:'false'});
+          return tareas.map(t => ({
             tarea: t,
             listaId: lista.id,
             listaNombre: lista.title,
@@ -1037,10 +1077,8 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
 
       const cargasListas = await Promise.all(
         listasAConsultar.map(async (lista) => {
-          const resT = await gFetch(
-            TASKS_BASE + '/lists/' + encodeURIComponent(lista.id) + '/tasks?showCompleted=false&maxResults=100'
-          );
-          return (resT.items || []).map(t => ({
+          const tareas = await tareasPaginas(rutaTareas(lista.id),{showCompleted:'false'});
+          return tareas.map(t => ({
             tarea: t,
             listaId: lista.id,
             listaNombre: lista.title,
@@ -1140,10 +1178,8 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       const resumenPorCajon = {};
       await Promise.all(
         todasLasListas.map(async (lista) => {
-          const resT = await gFetch(
-            `${TASKS_BASE}/lists/${encodeURIComponent(lista.id)}/tasks?showCompleted=true&showHidden=false&maxResults=100`
-          );
-          const tareasLista = (resT.items || []).filter(t => {
+          const tareas = await tareasPaginas(rutaTareas(lista.id),{showCompleted:'true',showHidden:'true'});
+          const tareasLista = tareas.filter(t => {
             if (!t.title || !t.title.trim()) return false;
             if (t.status !== 'completed') return true;
             return t.completed ? new Date(t.completed).getTime() >= hace48h : false;
@@ -1167,7 +1203,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         ok: true,
         _newGoogleAccessToken: tokenRenovadoEnEstaLlamada,
         listas_disponibles: todasLasListas.map(l => l.title),
-        calendarios_disponibles: misCalendarios.map(c => c.primary ? `Personal (${c.summary})` : (c.summaryOverride || c.summary)),
+        calendarios_disponibles: calendarios.map(nombreCalendario),
         tareas: resumenPorCajon,
         eventos: eventosCalendario
       };

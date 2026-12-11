@@ -95,7 +95,7 @@ function medir(row, type) {
   };
 }
 
-function actividadParaMostrar(row, detail) {
+function actividadParaMostrar(row, detail, detailUnavailable = false) {
   const source = {...row,...detail};
   const sport_type = source.sport_type || source.type || '';
   const item = {
@@ -106,6 +106,7 @@ function actividadParaMostrar(row, detail) {
     average_watts:stravaNumber(source.average_watts), kilojoules:stravaNumber(source.kilojoules),
     suffer_score:stravaNumber(source.suffer_score ?? source.relative_effort),
   };
+  if (detailUnavailable) item.detailUnavailable = true;
   if (detail) {
     item.description = typeof detail.description === 'string' ? detail.description.trim().slice(0,1500) : '';
     for (const key of ['splits_metric','laps']) {
@@ -191,7 +192,7 @@ export async function consultarEntrenosStrava(userId, args = {}) {
       if (!completo) rows = seleccionarActividades(ordered(),query);
     }
     if (completo) rows = seleccionarActividades(ordered(),query);
-    let detail;
+    let detail, detailUnavailable = false;
     const target = rows[0];
     const targetId = target?.id;
     if (query.modo === 'actividad' && targetId != null && (query.include_latest_details || esSesionGimnasio(target))) {
@@ -199,9 +200,11 @@ export async function consultarEntrenosStrava(userId, args = {}) {
         const response = await fetchStrava('/activities/' + encodeURIComponent(targetId));
         if (response.ok) detail = await response.json();
       } catch { /* Summary metrics remain available. */ }
+      detailUnavailable = !detail || typeof detail !== 'object' || Array.isArray(detail);
+      if (detailUnavailable) detail = undefined;
     }
     return {conectado:true,modo:query.modo,periodo:query.periodo,record:query.record,pulso:query.pulso,
-      entrenos:rows.map((row,i) => actividadParaMostrar(row,i === 0 ? detail : null))};
+      entrenos:rows.map((row,i) => i === 0 ? actividadParaMostrar(row,detail,detailUnavailable) : actividadParaMostrar(row))};
   } catch {
     return {conectado:false,mensaje:'No se pudo completar la consulta a Strava.'};
   }
