@@ -465,20 +465,6 @@ export const assistantTools = [
           },
           required: ['topic']
         }
-      },
-
-      // --- ENTRENAMIENTOS Y RENDIMIENTO COMPLETO (STRAVA) ---
-      {
-        name: 'consultar_entrenos_strava',
-        description: 'Descarga el historial completo de entrenamientos del usuario en Strava, evolución de pulsaciones, ritmos, splits y notas.',
-        parameters: {
-          type: Type.OBJECT,
-          properties: {
-            limit: { type: Type.NUMBER, description: 'Cantidad de actividades a analizar (60 por defecto, hasta 200)' },
-            sport_filter: { type: Type.STRING, description: '"ALL", "Run", "Ride" o "WeightTraining"' },
-            include_latest_details: { type: Type.BOOLEAN, description: 'true para incluir parciales y detalles de los últimos entrenos' }
-          }
-        }
       }
     ]
   }

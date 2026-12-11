@@ -1,7 +1,8 @@
 import { supabase } from '../src/config/clients.js';
 import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta } from '../src/services/executor.js';
-import { intercambiarCodigoStrava } from '../src/services/stravaApi.js';
+import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/services/stravaApi.js';
+import { detectarConsultaStrava } from '../src/services/stravaInsights.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
 import { pidePlanificacion } from '../src/services/planningIntent.js';
 import { elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, transcribirAudio } from '../src/services/llmProvider.js';
@@ -18,8 +19,7 @@ const HERRAMIENTAS_SOLO_LECTURA = new Set([
   'listar_notas_drive',
   'leer_nota_drive',
   'consultar_comidas',
-  'consultar_peso',
-  'consultar_entrenos_strava'
+  'consultar_peso'
 ]);
 
 function construirTablaCalendario(dias = 21) {
@@ -63,9 +63,6 @@ function filtrarHerramientas(mensaje = '', soloConsulta = false) {
   if (esNutricion) {
     ['registrar_comida', 'editar_comida', 'borrar_comida', 'consultar_comidas', 'registrar_peso', 'consultar_peso']
       .forEach(n => activas.add(n));
-  }
-  if (esStrava) {
-    activas.add('consultar_entrenos_strava');
   }
   if (esCalendario || (!esDrive && !esNutricion && !esStrava)) {
     ['crear_evento', 'editar_evento', 'borrar_evento', 'consultar_calendario'].forEach(n => activas.add(n));
@@ -114,9 +111,6 @@ function construirToolsDesdeDominios(dominios = [], mensaje = '', soloConsulta =
   if (domSet.has('nutricion')) {
     ['registrar_comida', 'editar_comida', 'borrar_comida', 'consultar_comidas', 'registrar_peso', 'consultar_peso']
       .forEach(n => activas.add(n));
-  }
-  if (domSet.has('strava')) {
-    activas.add('consultar_entrenos_strava');
   }
   if (domSet.has('calendar')) {
     ['crear_evento', 'editar_evento', 'borrar_evento', 'consultar_calendario'].forEach(n => activas.add(n));
@@ -410,6 +404,14 @@ export default async function handler(req, res) {
           .gte('created_at', body.truncateFromIso);
       }
 
+      const consultaStrava = !body.mode && detectarConsultaStrava(body.message);
+      if (consultaStrava) {
+        const result = await consultarEntrenosStrava(userId,consultaStrava);
+        const reading = await redactarLecturaRapida('consultar_entrenos_strava',result,body.message);
+        // Keep the user's activity data out of both model context and stored chat turns.
+        return res.status(200).json({...reading,actions:[],docs:[]});
+      }
+
       const primaryProvider = normalizarProveedor(process.env.LLM_PRIMARY_PROVIDER);
       const localChat = primaryProvider === 'local' || (!process.env.VERCEL && !primaryProvider);
       if (!localChat) {
@@ -667,7 +669,6 @@ export default async function handler(req, res) {
         '   - En actualizar_bloque_memoria pasa siempre topic, kind ("tema" o "area"), title, summary y details consolidados respecto a hoy ' + fechaLegible + '.',
         '   - HIGIENE DE MEMORIA: Guarda en la memoria ÚNICAMENTE datos estables (horarios de clase, entregas fijas, reglas y preferencias del usuario). PROHIBIDO guardar el reparto diario de tareas ("HOY X", "4 dic: ...", "5 dic: ...") porque caduca y genera ruido; eso vive solo en Google Tasks.',
         '   - Si hay error de conexión con Google, muéstralo exactamente.',
-        '   - STRAVA: usa consultar_entrenos_strava solo si pregunta por entrenos, carreras, bici, gimnasio o rendimiento.',
         '   - NUTRICIÓN/PESO: usa las herramientas de comidas y peso solo cuando el usuario mencione SU propia comida o peso.'
       ].join('\n');
 

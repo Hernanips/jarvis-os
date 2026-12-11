@@ -1,6 +1,5 @@
 import { supabase } from '../config/clients.js';
 import { ejecutarAccionGoogle } from './googleApi.js';
-import { consultarEntrenosStrava } from './stravaApi.js';
 import { ejecutarAccionDrive } from './driveApi.js';
 
 // Calcula el inicio y fin del día en hora exacta de España (Europe/Madrid)
@@ -318,12 +317,4 @@ export async function ejecutarHerramienta(nombre, args, userId, googleToken, goo
       : { ok: true, bloques_eliminados: aBorrar.map(m => m.title || m.category) };
   }
 
-  // 11. CONSULTAR ENTRENOS DE STRAVA (Historial completo y analítica)
-  if (nombre === 'consultar_entrenos_strava') {
-    return await consultarEntrenosStrava(userId, {
-      limit: args.limit || 60,
-      sport_filter: args.sport_filter || 'ALL',
-      include_latest_details: args.include_latest_details !== false
-    });
-  }
 }
