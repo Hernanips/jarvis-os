@@ -117,12 +117,35 @@ function actividadParaMostrar(row, detail) {
 }
 
 function seleccionarActividades(activities, query) {
-  const sport = row => deporteStrava(row.sport_type || row.type);
+  const sport = row => deporteStrava(row.sport_type || row.type || '');
   const filter = query.sport_filter?.toLowerCase();
-  const filtered = activities.filter(row => !filter || filter === 'all' || filter === sport(row).toLowerCase() ||
-    filter === row.sport_type?.toLowerCase());
-  const enPeriodo = row => !query.desde || (fechaStrava(row) ?? '') >= query.desde;
-  if (query.modo !== 'actividad') return filtered.filter(enPeriodo).slice(0,query.limit);
+  const hoy = fechaStrava({start_date:new Date(query.ahora).toISOString()});
+  const filtered = activities.filter(row => {
+    const start = Date.parse(row.start_date);
+    const registrada = Number.isFinite(start) ? start + (stravaNumber(row.elapsed_time) ?? 0) * 1000 <= query.ahora :
+      (fechaStrava(row) ?? '9999') <= hoy;
+    return registrada && (!filter || filter === 'all' || filter === sport(row).toLowerCase() ||
+      filter === row.sport_type?.toLowerCase());
+  });
+  const enPeriodo = row => {
+    const date = fechaStrava(row);
+    return !query.periodo || (date && date >= query.periodo.desde && date < query.periodo.hasta);
+  };
+  const inRange = filtered.filter(enPeriodo);
+  if (query.modo === 'periodo') return inRange;
+  if (query.modo === 'record') {
+    let best, highest = -1;
+    for (const row of inRange) {
+      const value = query.record === 'average_speed' ? medir(row,sport(row)).average_speed : stravaNumber(row[query.record]);
+      if (value != null && value > highest) { highest = value; best = row; }
+    }
+    return best ? [best] : [];
+  }
+  if (query.modo === 'tendencia') {
+    const latest = inRange[0];
+    return latest ? inRange.filter(row => sport(row) === sport(latest)).slice(0,query.limit) : [];
+  }
+  if (query.modo !== 'actividad') return inRange.slice(0,query.limit);
   const title = query.titulo?.toLowerCase();
   const index = filtered.findIndex(row => enPeriodo(row) && (!title || row.name?.toLowerCase().includes(title)));
   const target = filtered[index];
@@ -135,24 +158,38 @@ export async function consultarEntrenosStrava(userId, args = {}) {
     const auth = await obtenerDatosStravaValidos(userId);
     if (!auth?.token) return {conectado:false,mensaje:'Strava aún no está conectado. Puedes vincularlo desde el icono de Strava.'};
     const signal = AbortSignal.timeout(15000);
-    const query = {...args,modo:args.modo ?? 'listado',limit:Math.min(200,Math.max(1,Number(args.limit) || 60))};
+    const query = {...args,modo:args.modo ?? 'listado',ahora:args.ahora ?? Date.now(),
+      limit:Math.min(200,Math.max(1,Number(args.limit) || 60))};
     const fetchStrava = path => fetch(STRAVA_API + path,{
       headers:{Authorization:'Bearer '+auth.token},signal,redirect:'error',
     });
-    const activities = [];
+    const completo = query.modo === 'periodo' || query.modo === 'record';
+    const buscarTendencia = query.modo === 'tendencia';
+    const activities = new Map();
     let rows = [];
-    for (let page = 1; page <= 4 && rows.length < query.limit; page++) {
-      const params = new URLSearchParams({per_page:'50',page:String(page)});
-      // Start early enough to include the first local hour in Madrid, then filter by local date.
-      if (query.desde && query.modo !== 'actividad') params.set('after',String(Date.parse(query.desde)/1000 - 7200));
+    const ordered = () => [...activities.values()].sort((a,b) =>
+      (b.start_date || b.start_date_local || '').localeCompare(a.start_date || a.start_date_local || ''));
+    for (let page = 1; completo || ((buscarTendencia || page <= 4) && rows.length < query.limit); page++) {
+      const params = new URLSearchParams({per_page:completo || buscarTendencia ? '200' : '50',page:String(page)});
+      // Widen the server's UTC search by one day; enforce the exact local-date range below.
+      if (query.periodo && query.modo !== 'actividad') {
+        params.set('after',String(Date.parse(query.periodo.desde)/1000 - 86400));
+        params.set('before',String(Date.parse(query.periodo.hasta)/1000 + 86400));
+      }
       const response = await fetchStrava('/athlete/activities?' + params);
       if (!response.ok) return {conectado:false,mensaje:'Strava no pudo devolver las actividades (HTTP '+response.status+').'};
       const received = await response.json();
-      if (!Array.isArray(received) || !received.length) break;
-      activities.push(...received);
-      activities.sort((a,b) => (b.start_date || b.start_date_local || '').localeCompare(a.start_date || a.start_date_local || ''));
-      rows = seleccionarActividades(activities,query);
+      if (!Array.isArray(received)) throw new TypeError('Respuesta de actividades inválida');
+      if (!received.length) break;
+      const before = activities.size;
+      for (const row of received) {
+        const key = row.id_str ?? row.id ?? JSON.stringify([row.start_date,row.start_date_local,row.name,row.distance]);
+        activities.set(key,row);
+      }
+      if (activities.size === before) throw new Error('Strava repitió la página');
+      if (!completo) rows = seleccionarActividades(ordered(),query);
     }
+    if (completo) rows = seleccionarActividades(ordered(),query);
     let detail;
     if (query.include_latest_details && rows[0]?.id != null) {
       try {
@@ -160,7 +197,8 @@ export async function consultarEntrenosStrava(userId, args = {}) {
         if (response.ok) detail = await response.json();
       } catch { /* Summary metrics remain available. */ }
     }
-    return {conectado:true,modo:query.modo,entrenos:rows.map((row,i) => actividadParaMostrar(row,i === 0 ? detail : null))};
+    return {conectado:true,modo:query.modo,periodo:query.periodo,record:query.record,pulso:query.pulso,
+      entrenos:rows.map((row,i) => actividadParaMostrar(row,i === 0 ? detail : null))};
   } catch {
     return {conectado:false,mensaje:'No se pudo completar la consulta a Strava.'};
   }

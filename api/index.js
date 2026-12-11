@@ -2,7 +2,7 @@ import { supabase } from '../src/config/clients.js';
 import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta } from '../src/services/executor.js';
 import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/services/stravaApi.js';
-import { detectarConsultaStrava } from '../src/services/stravaInsights.js';
+import { contextoChatStrava, detectarConsultaStrava } from '../src/services/stravaInsights.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
 import { pidePlanificacion } from '../src/services/planningIntent.js';
 import { elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, transcribirAudio } from '../src/services/llmProvider.js';
@@ -270,7 +270,8 @@ export default async function handler(req, res) {
 
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
 
-      const mode = !body.mode && !body.syncTokenOnly && pidePlanificacion(body.message)
+      const consultaStrava = !body.mode && !body.syncTokenOnly && detectarConsultaStrava(body.message);
+      const mode = !body.mode && !body.syncTokenOnly && !consultaStrava && pidePlanificacion(body.message)
         ? 'plan_preview' : body.mode;
       if (mode === 'plan_preview' || mode === 'plan_apply') {
         const result = await ejecutarModoPlan({...body, mode}, {userId, supabaseClient:supabase,
@@ -404,7 +405,6 @@ export default async function handler(req, res) {
           .gte('created_at', body.truncateFromIso);
       }
 
-      const consultaStrava = !body.mode && detectarConsultaStrava(body.message);
       if (consultaStrava) {
         const result = await consultarEntrenosStrava(userId,consultaStrava);
         const reading = await redactarLecturaRapida('consultar_entrenos_strava',result,body.message);
@@ -669,6 +669,7 @@ export default async function handler(req, res) {
         '   - En actualizar_bloque_memoria pasa siempre topic, kind ("tema" o "area"), title, summary y details consolidados respecto a hoy ' + fechaLegible + '.',
         '   - HIGIENE DE MEMORIA: Guarda en la memoria ÚNICAMENTE datos estables (horarios de clase, entregas fijas, reglas y preferencias del usuario). PROHIBIDO guardar el reparto diario de tareas ("HOY X", "4 dic: ...", "5 dic: ...") porque caduca y genera ruido; eso vive solo en Google Tasks.',
         '   - Si hay error de conexión con Google, muéstralo exactamente.',
+        contextoChatStrava,
         '   - NUTRICIÓN/PESO: usa las herramientas de comidas y peso solo cuando el usuario mencione SU propia comida o peso.'
       ].join('\n');
 

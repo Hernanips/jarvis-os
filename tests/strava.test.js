@@ -24,8 +24,18 @@ test('distingue valoración, listado y semana de Strava de una consulta de tarea
   const date = new Date('2026-12-10T00:05:00+01:00')
   assert.equal(detectarConsultaStrava('Que tal mi última salida en bici?',date).sport_filter,'Ride')
   assert.equal(detectarConsultaStrava('Lístame mis últimos entrenamientos',date).modo,'listado')
-  assert.equal(detectarConsultaStrava('Cómo voy esta semana',date).desde,'2026-12-07')
+  assert.equal(detectarConsultaStrava('Cómo voy esta semana',date).periodo.desde,'2026-12-07')
   assert.equal(detectarConsultaStrava('¿Qué tengo pendiente hoy?',date),null)
+  assert.equal(detectarConsultaStrava('¿Qué entrenos tengo mañana?',date),null)
+  assert.equal(detectarConsultaStrava('¿Cuándo es mi próximo entrenamiento?',date),null)
+  assert.equal(detectarConsultaStrava('¿Qué ritmo llevaba corriendo?',date).sport_filter,'Run')
+  assert.equal(detectarConsultaStrava('Resumen de mis tareas de noviembre',date),null)
+  assert.deepEqual(detectarConsultaStrava('Resumen de mis entrenos de la semana pasada',date).periodo,
+    {desde:'2026-11-30',hasta:'2026-12-07',etiqueta:'la semana pasada'})
+  assert.deepEqual(detectarConsultaStrava('Resumen de mis entrenos de este mes',date).periodo,
+    {desde:'2026-12-01',hasta:'2027-01-01',etiqueta:'diciembre de 2026'})
+  const january = new Date('2027-01-02T10:00:00+01:00')
+  assert.equal(detectarConsultaStrava('Resumen de noviembre',january).periodo.desde,'2026-11-01')
 })
 
 test('Strava obtiene métricas y responde al usuario identificado con un resumen en Node', async t => {
@@ -129,5 +139,87 @@ test('Strava obtiene métricas y responde al usuario identificado con un resumen
     assert.match(reply,/Probé el circuito del río/)
     assert.match(reply,/Parciales\n• 1 · 1 km · 4 min 10 s · 14,4 km\/h/)
     assert.match(reply,/Vueltas/)
+  })
+
+  await t.test('las consultas de periodo, tendencia, récord y pulso pasan por Strava sin modelos ni Calendar',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-11T09:00:00+01:00')})
+    const later = {id:100,name:'Actividad futura de prueba',sport_type:'Ride',
+      start_date_local:'2026-12-25T10:00:00Z',distance:500000,elapsed_time:18000}
+    const session = (id,name,date,fields) => ({
+      ...ride,id,name,start_date_local:date+'T09:00:00Z',...fields,
+    })
+    const week = [
+      session(21,'Bici del 10 de diciembre','2026-12-10',{distance:20000,moving_time:3200,elapsed_time:3600,
+        total_elevation_gain:250,average_speed:7}),
+      session(22,'Bici del 8 de diciembre','2026-12-08',{distance:24000,moving_time:4000,elapsed_time:4800,
+        total_elevation_gain:300,average_speed:6.6,average_heartrate:130,max_heartrate:160}),
+      {...run,id:23,name:'Rodaje del lunes local',start_date:'2026-12-06T22:30:00Z',start_date_local:'2026-12-07T07:30:00Z',
+        moving_time:1700,elapsed_time:1800,total_elevation_gain:80},
+    ]
+    const older = session(24,'Bici del 5 de diciembre','2026-12-05',{average_speed:6.2,total_elevation_gain:200,
+      average_heartrate:140,max_heartrate:null})
+    const november = [
+      session(25,'Bici del 25 de noviembre','2026-11-25',{distance:10000,moving_time:2700,elapsed_time:3000,
+        total_elevation_gain:150,average_speed:5,average_heartrate:null,max_heartrate:164}),
+      session(26,'Bici del 20 de noviembre','2026-11-20',{distance:12000,moving_time:2700,elapsed_time:3000,
+        total_elevation_gain:170,average_speed:5.2,average_heartrate:0,max_heartrate:0}),
+      session(27,'Bici del 7 de noviembre','2026-11-07',{distance:14000,moving_time:2700,elapsed_time:3000,
+        total_elevation_gain:180,average_speed:5.4}),
+    ]
+    const lastNovember = {...run,id:28,name:'Rodaje del 30 de noviembre',
+      start_date:'2026-12-01T04:30:00Z',start_date_local:'2026-11-30T21:30:00Z',elapsed_time:1800,total_elevation_gain:50}
+    const gym = Array.from({length:22},(_,i) => ({
+      id:40+i,name:'Fuerza '+(i+1),sport_type:'WeightTraining',distance:0,moving_time:300,elapsed_time:300,
+      total_elevation_gain:0,start_date_local:'2026-11-'+String(i+1).padStart(2,'0')+'T13:00:00Z',
+    }))
+    const october = session(81,'Salida de octubre','2026-10-31',{start_date:'2026-11-01T04:30:00Z'});
+    const longest = session(82,'Gran fondo de julio','2026-07-05',{distance:120000,moving_time:18000,elapsed_time:19000})
+    const pages = [[later,...week,older,lastNovember],[...november,...gym.slice(0,12)],gym.slice(12),[october],[longest],[]]
+    const requests = []
+    t.mock.method(globalThis,'fetch',async (url,options) => {
+      const {hostname,pathname,searchParams} = new URL(url)
+      assert.equal(hostname,'www.strava.com')
+      assert.equal(pathname,'/api/v3/athlete/activities')
+      assert.equal(options.headers.Authorization,'Bearer strava-fixture')
+      const page = Number(searchParams.get('page'))
+      requests.push(searchParams)
+      return Response.json(pages[page-1] ?? [])
+    })
+
+    const thisWeek = await send('Qué he entrenado esta semana en Strava?')
+    assert.match(thisWeek.reply,/Resumen de Strava — esta semana/)
+    assert.match(thisWeek.reply,/3 sesiones · 49 km totales · 2 h 50 min de tiempo total.*630 m de desnivel acumulado/)
+    assert.match(thisWeek.reply,/Bici · 2 sesiones/)
+    assert.match(thisWeek.reply,/Carrera · 1 sesión/)
+    assert.match(thisWeek.reply,/Rodaje del lunes local/)
+    assert.doesNotMatch(thisWeek.reply,/Actividad futura|Bici del 5 de diciembre|noviembre/)
+
+    const pace = await send('Estoy yendo más rápido últimamente en bici?')
+    assert.match(pace.reply,/5,04 km\/h más rápidas/)
+    assert.match(pace.reply,/Más recientes \(3 sesiones\) · 23,76 km\/h.*250 m D\+/)
+    assert.match(pace.reply,/Anteriores \(3 sesiones\) · 18,72 km\/h.*166,67 m D\+/)
+
+    requests.length = 0
+    const month = await send('Resumen de mis entrenos de noviembre')
+    assert.match(month.reply,/Resumen de Strava — noviembre de 2026/)
+    assert.match(month.reply,/26 sesiones · 41 km totales · 4 h 50 min de tiempo total.*550 m de desnivel acumulado/)
+    assert.match(month.reply,/Rodaje del 30 de noviembre/)
+    assert.match(month.reply,/Fuerza 22/)
+    assert.doesNotMatch(month.reply,/diciembre|Salida de octubre|Gran fondo de julio/)
+    assert.ok(requests.every(params => params.has('before') && params.has('after')))
+
+    const empty = await send('Resumen de mis entrenos de septiembre')
+    assert.match(empty.reply,/No encontré entrenamientos en Strava en septiembre de 2026/)
+
+    requests.length = 0
+    const record = await send('Cuál ha sido mi entrenamiento más largo?')
+    assert.match(record.reply,/Mayor distancia en Strava/)
+    assert.match(record.reply,/Gran fondo de julio.*120 km/)
+    assert.doesNotMatch(record.reply,/Actividad futura/)
+    assert.equal(requests.at(-1).get('page'),'6')
+
+    const pulse = await send('Fui muy alto de pulso en mi última salida en bici?')
+    assert.match(pulse.reply,/Pulso medio de 148 ppm, 13 ppm por encima de tu media de 135 ppm \(2 sesiones previas\)/)
+    assert.match(pulse.reply,/Pulso máximo de 171 ppm, 9 ppm por encima de tu media de 162 ppm \(2 sesiones previas\)/)
   })
 })

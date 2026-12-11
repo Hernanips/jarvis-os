@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { llamarOllamaLocal, transcribirAudioLocal } from './localLlm.js'
-import { resumirConsultaStrava } from './stravaInsights.js'
+import { contextoChatStrava, resumirConsultaStrava } from './stravaInsights.js'
 
 const instruction = [
   'Extrae tareas del mensaje actual en Europe/Madrid sin asignar horas.',
@@ -617,7 +617,7 @@ export async function elegirAccionRapida(message, tools, now, deps = {}) {
     headers:{'Content-Type':'application/json','x-goog-api-key':key},
     body:JSON.stringify({tools:toolOptions, systemInstruction:{parts:[{text:'Fecha de Madrid: ' + now +
       '. Usa una única herramienta para la petición actual. Pide aclaración si falta un dato. Nunca confirmes una acción antes de ejecutarla.' +
-      taskRules + listContext}]},
+      taskRules + listContext + ' ' + contextoChatStrava}]},
       contents:[{role:'user',parts:[{text:cleanText(message)}]}]})})
   if (!res.ok) throw httpFault(res.status)
   const parts = (await res.json()).candidates?.[0]?.content?.parts ?? []
