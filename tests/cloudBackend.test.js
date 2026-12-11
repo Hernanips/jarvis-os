@@ -108,8 +108,9 @@ test('el dictado largo usa memoria, tareas pendientes y horarios para firmar un 
   assert.deepEqual(toMove,[])
   assert.ok(unchanged.some(task => task.title === listed[0].title))
   assert.ok(!toCreate.some(task => task.title === listed[0].title))
-  assert.equal(toCreate.length,17)
-  assert.equal(toCreate.filter(task => task.source_id === 'libre').length,4)
+  assert.equal(toCreate.length,8)
+  const libres = toCreate.filter(task => task.title.startsWith('Sketchbook: libre'))
+  assert.equal(libres.reduce((n,task) => n + task.estimated_minutes_per_unit,0),4*40)
   assert.ok(toCreate.every(task => task.lista_nombre === 'UPV' && task.estimated && !task.start.startsWith(date(17))))
   assert.ok(toCreate.some(task => task.start.startsWith(date(14))))
   assert.ok(toCreate.filter(task => task.start.startsWith(date(14))).every(task => task.start >= date(14)+'T11:00:00.000Z'))
@@ -159,17 +160,20 @@ test('el dictado de Color y las fichas pasa de Gemini a Groq y firma las operaci
       const body = JSON.parse(init.body)
       const input = JSON.parse(body.messages[1].content)
       assert.equal(input.mensaje,mensaje)
-      assert.equal(input.tareasPendientes[0].title,color.titulo)
+      assert.match(body.messages[0].content,/2–4 bloques/)
+      assert.ok(body.max_completion_tokens <= 1792)
+      assert.ok(Buffer.byteLength(init.body) + body.max_completion_tokens + 256 < 8000)
+      assert.deepEqual(input.tareasPendientes,[{id:'p1',title:color.titulo,lista:'UPV',preferred_date:'2026-12-11'}])
       assert.ok(!init.body.includes(color.id))
       const task = (title,extra={}) => ({title,quantity:1,lista:'UPV',...extra})
       const content = {replanTaskIds:[{ref:'p1',preferred_date:'12/12/2026'}],newItems:[
         task(color.titulo),task('Enviar ficha 7',{id:'enviada'}),
-        task('Mi parte del trabajo de Historia',{preferred_date:'2026-12-12'}),
+        task('Mi parte del trabajo de Historia',{id:'',preferred_date:'2026-12-12'}),
         task('Ficha 6 del transversal',{preferred_date:'2026-12-14',dependencies:['enviada']}),
-        task('Ficha 9 del transversal',{preferred_date:'2026-12-14'}),
+        task('Ficha 9 del transversal',{id:'p1',preferred_date:'2026-12-14'}),
         task('TE de Dibujo: diseñar el personaje',{due_date:'16/12/2026',preferred_date:'2026-12-15'}),
-        task('Sketchbook libre',{quantity:5,due_date:'2026-12-16'}),
-        task('Sketchbook perspectiva',{quantity:9,due_date:'2026-12-16'}),
+        task('Sketchbook libre',{id:'lote',quantity:5,due_date:'2026-12-16'}),
+        task('Sketchbook perspectiva',{id:'lote',quantity:9,due_date:'2026-12-16'}),
       ]}
       return response({choices:[{message:{content:'```json\n'+JSON.stringify(content)+'\n```'}}]})
     },
@@ -184,16 +188,21 @@ test('el dictado de Color y las fichas pasa de Gemini a Groq y firma las operaci
   const {toCreate,toMove} = JSON.parse(Buffer.from(payload,'base64url')).diff
   const dia = task => task.start.slice(0,10)
   assert.deepEqual(toMove.map(t => [t.id,t.google_task_id,dia(t)]),[[color.id,color.google_task_id,'2026-12-12']])
-  assert.equal(toCreate.length,18)
+  assert.equal(toCreate.length,8)
+  assert.equal(new Set(toCreate.map(t => t.id)).size,toCreate.length)
   assert.ok(!toCreate.some(t => /color|ficha 7/i.test(t.title)))
   const historia = toCreate.find(t => t.title.includes('Historia'))
   assert.equal(dia(historia),'2026-12-12')
   assert.equal(historia.due_date,null)
   for (const n of [6,9]) assert.equal(dia(toCreate.find(t => t.title.startsWith('Ficha '+n))),'2026-12-14')
-  for (const [prefix,count] of [['TE de Dibujo',1],['Sketchbook libre',5],['Sketchbook perspectiva',9]]) {
+  const te = toCreate.find(t => t.title.startsWith('TE de Dibujo'))
+  assert.ok(dia(te) < '2026-12-16')
+  for (const [prefix,pages] of [['Sketchbook libre',5],['Sketchbook perspectiva',9]]) {
     const group = toCreate.filter(t => t.title.startsWith(prefix))
-    assert.equal(group.length,count)
-    assert.ok(group.every(t => dia(t) < '2026-12-16' && t.due_date === '2026-12-16'))
+    assert.equal(group.length,2)
+    assert.equal(group.reduce((sum,t) => sum + Number(/(\d+) páginas?/.exec(t.title)[1]),0),pages)
+    assert.equal(group.reduce((sum,t) => sum + t.estimated_minutes_per_unit,0),pages*40)
+    assert.ok(group.every(t => dia(t) < '2026-12-16' && t.due_date === '2026-12-16' && t.lista_nombre === 'UPV'))
   }
   assert.equal(supabaseClient.records[0].fecha_planificada,'2026-12-11')
 })

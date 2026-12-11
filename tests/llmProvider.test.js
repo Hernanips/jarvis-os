@@ -59,7 +59,8 @@ test('la extracción de Gemini se pasa directamente a planTasks', async () => {
     assert.ok(!init.body.includes(secret))
     for (const value of [pendingId,completedId,'Repasar ya completada','busyBlocks']) assert.ok(!init.body.includes(value))
     const data = JSON.parse(JSON.parse(init.body).contents[0].parts[0].text)
-    assert.deepEqual(data.tareasPendientes,[{title:'Repasar',lista:null,due_date:null,preferred_date:null}])
+    assert.deepEqual(data.tareasPendientes,[{id:'p1',title:'Repasar'}])
+    assert.deepEqual(data.ocupacion,['2026-12-09T08:00Z/2026-12-09T09:00Z'])
     assert.deepEqual(data.memoriaPlanificacion,['Repasar Historia el sábado.'])
     return answer('gemini')
   }})
@@ -213,7 +214,7 @@ test('GPT-OSS usa el contrato JSON estricto y conserva solo el diagnóstico sane
   assert.deepEqual(Object.keys(body).sort(),['max_completion_tokens','messages','model','reasoning_effort','response_format'])
   assert.equal(body.model,'openai/gpt-oss-120b')
   assert.equal(body.reasoning_effort,'low')
-  assert.equal(body.max_completion_tokens,4096)
+  assert.equal(body.max_completion_tokens,1792)
   assert.match(body.messages[0].content,/JSON/)
   assert.equal(body.response_format.type,'json_schema')
   const {strict,schema} = body.response_format.json_schema
@@ -265,7 +266,7 @@ test('tras dos 400 de validación Groq recupera el objeto JSON de un bloque de t
     fetch:async (_url,init) => {
       const body = JSON.parse(init.body)
       formats.push(body.response_format?.type)
-      assert.equal(body.max_completion_tokens,4096)
+      assert.equal(body.max_completion_tokens,1792)
       assert.equal(body.reasoning_effort,'low')
       assert.ok(!init.body.includes(pendingId))
       if (body.response_format) {
@@ -281,7 +282,9 @@ test('tras dos 400 de validación Groq recupera el objeto JSON de un bloque de t
   assert.equal(planTasks(result).toCreate.length,2)
 })
 
-test('un inventario largo puede usar JSON objeto si el esquema deja poco presupuesto de salida', async () => {
+test('un inventario largo puede usar JSON objeto si el esquema deja poco presupuesto de salida', async t => {
+  const logs = []
+  t.mock.method(console,'info',(_,metrics) => logs.push(metrics))
   const message = 'Organízame este finde la presentación de Norman Foster, repasar Color y el TE. ' +
     'Me faltan páginas del sketchbook de perspectiva y entregar el trabajo grupal de Programación. Revisa qué tengo apuntado.'
   const existingTasks = Array.from({length:12},(_,i) => ({
@@ -303,7 +306,7 @@ test('un inventario largo puede usar JSON objeto si el esquema deja poco presupu
     fetch:async (_url,init) => {
       const body = JSON.parse(init.body)
       formats.push(body.response_format?.type)
-      assert.ok(body.max_completion_tokens >= 2048)
+      assert.ok(body.max_completion_tokens >= 1024 && body.max_completion_tokens <= 1792)
       assert.ok(Buffer.byteLength(init.body) + body.max_completion_tokens + 256 < 8000)
       const data = JSON.parse(body.messages[1].content)
       assert.equal(data.tareasPendientes.length,12)
@@ -313,6 +316,10 @@ test('un inventario largo puede usar JSON objeto si el esquema deja poco presupu
   })
   assert.deepEqual(formats,['json_object'])
   assert.equal(result.providerUsed,'groq')
+  assert.equal(logs.length,1)
+  assert.deepEqual(Object.keys(logs[0]).sort(),['durationMs','estimatedPromptTokens','promptChars','provider','result'])
+  assert.equal(logs[0].result,'OK')
+  assert.ok(logs[0].promptChars > 0 && logs[0].estimatedPromptTokens > 0 && logs[0].durationMs >= 0)
 })
 
 test('Groq reintenta sin reasoning_effort y sanea el diagnóstico de truncado', async () => {
@@ -331,6 +338,54 @@ test('Groq reintenta sin reasoning_effort y sanea el diagnóstico de truncado', 
   assert.doesNotMatch(JSON.stringify(result.error),new RegExp(secret))
 })
 
+test('Groq repara IDs del modelo, resuelve referencias y protege las tareas reales', async () => {
+  const create = (title,id,dependencies = []) => ({id,title,quantity:1,estimated_minutes_per_unit:10,dependencies})
+  const items = [
+    create('Sin etiqueta',''),create('Sin ID'),create('Primera','repetido'),create('Segunda','repetido',['repetido']),
+    create('Reservado','p2'),create('Colisión',pendingId),create('Ruta','etiqueta/inválida'),
+    create('Etiqueta válida posterior','new_1'),
+    create('Numérica',37),
+    create('Dependiente','fin',['p2',pendingId,'etiqueta/inválida','repetido','p1','',37]),
+  ]
+  const result = await extraerPlanificacion(mensaje,context,{
+    env:{...env,LLM_PRIMARY_PROVIDER:'groq',LLM_FALLBACK_PROVIDER:''},
+    fetch:async () => answer('groq',{newItems:items,replanTaskIds:['p1']}),
+  })
+  assert.equal(result.providerUsed,'groq')
+  const ids = result.newItems.map(item => item.id)
+  assert.equal(new Set(ids).size,items.length)
+  assert.ok(ids.every(id => /^[\w-]+$/.test(id) && !/^p\d+$/.test(id) && id !== pendingId))
+  assert.equal(ids[7],'new_1')
+  assert.deepEqual(result.newItems[3].dependencies,[ids[2]])
+  assert.deepEqual(result.newItems.at(-1).dependencies,[ids[4],ids[5],ids[6],ids[2],pendingId,ids[0],ids[8]])
+  assert.deepEqual(result.replanTaskIds,[pendingId])
+  const diff = planTasks(result)
+  assert.deepEqual(diff.conflicts,[])
+  assert.equal(diff.toCreate.length,items.length)
+  assert.equal(diff.toMove[0].id,pendingId)
+})
+
+test('agrupa páginas que llegaron enumeradas y sitúa los dependientes tras el bloque correspondiente', async () => {
+  const pages = Array.from({length:14},(_,i) => ({
+    id:'pag/'+(i+1),title:'Sketchbook · '+(i<5 ? 'libre' : 'perspectiva')+' · Página '+(i+1),
+    quantity:1,estimated_minutes_per_unit:20,due_date:'2026-12-15',
+  }))
+  const cierre = {id:'cerrar',title:'Entregar el sketchbook',quantity:1,dependencies:['pag/5','pag/14']}
+  const result = await extraerPlanificacion('Organiza el sketchbook',{now},{
+    env,fetch:async () => answer('gemini',{newItems:[...pages,cierre]}),
+  })
+  const diff = planTasks(result)
+  assert.deepEqual(diff.conflicts,[])
+  const blocks = diff.toCreate.filter(task => task.source_id !== 'cerrar')
+  assert.equal(blocks.length,4)
+  assert.equal(blocks.reduce((sum,t) => sum + t.estimated_minutes_per_unit,0),280)
+  assert.ok(blocks.some(task => task.title.includes('[4–5]')))
+  assert.ok(blocks.some(task => task.title.includes('[11–14]')))
+  const delivery = diff.toCreate.find(task => task.source_id === 'cerrar')
+  assert.equal(delivery.dependencies.length,2)
+  assert.ok(blocks.every(task => task.end <= delivery.start))
+})
+
 test('un error de autenticación termina en el primer intento', async () => {
   let calls = 0
   const result = await extraerPlanificacion(mensaje, context, {env,fetch:async () => { calls++; return {ok:false,status:401} }})
@@ -344,7 +399,7 @@ test('un rechazo de esquema pasa al respaldo y los logs identifican solo la regl
   for (const [invalid,path] of [
     [{newItems:[{title:secret,quantity:1,due_date:'31/02/2026'}]},'newItems[0].due_date'],
     [{newItems:[],replanTaskIds:[{ref:completedId,preferred_date:'2026-12-10'}]},'replanTaskIds[0].ref'],
-    [{newItems:[{title:secret,quantity:1,id:'p1'}]},'newItems[0].id'],
+    [{newItems:[{title:secret,quantity:0,id:'p1'}]},'newItems[0].quantity'],
   ]) {
     const calls = []
     const result = await extraerPlanificacion(mensaje,context,{env,fetch:async url => {
@@ -362,7 +417,8 @@ test('un rechazo de esquema pasa al respaldo y los logs identifican solo la regl
 
 test('la extracción de Gemini limita el razonamiento según el modelo y acepta JSON cercado', async () => {
   for (const [model,thinking] of [['gemini-2.5-flash',{thinkingBudget:0}],['gemini-2.5-pro',{thinkingBudget:128}],
-    ['gemini-3.8-flash',{thinkingLevel:'LOW'}],['otro-modelo',undefined]]) {
+    ['gemini-3.8-flash',{thinkingLevel:'LOW'}],['gemini-3.5-flash-lite',{thinkingLevel:'MINIMAL'}],
+    ['gemini-2.5-flash-lite',{thinkingBudget:0}],['otro-modelo',undefined]]) {
     const result = await extraerPlanificacion(mensaje,context,{env:{...env,GEMINI_MODEL:model},fetch:async (url,{body}) => {
       assert.ok(url.includes('generativelanguage'))
       const {generationConfig} = JSON.parse(body)

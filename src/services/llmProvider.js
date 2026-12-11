@@ -3,18 +3,15 @@ import { llamarOllamaLocal, transcribirAudioLocal } from './localLlm.js'
 import { contextoChatStrava, resumirConsultaStrava } from './stravaInsights.js'
 
 const instruction = [
-  'Extrae tareas del mensaje actual en Europe/Madrid sin asignar horas.',
+  'Extrae el plan en Europe/Madrid. Node asigna los huecos.',
   'Devuelve solo el objeto JSON con newItems, replanTaskIds, restricciones y dudas_criticas.',
   'newItems: [{id,title,quantity,estimated_minutes_per_unit,estimated,due_date,preferred_date,priority,lista,asignatura,dependencies,allowExcludedDay}].',
-  'Altas: ID único (nunca p+número), título sin numerar, cantidad y minutos enteros positivos.',
-  'Pendientes: p1, p2… por orden. Para mover una usa replanTaskIds:[{ref:"p1",preferred_date:"YYYY-MM-DD"}] (null sin destino), nunca la dupliques. Dependencies puede usar p1.',
-  'Respeta la última corrección del dictado. Omite lo enviado o terminado. Un plazo incierto queda null; conserva los grupos y cantidades explícitos.',
-  'Contrasta pendientes y grupos. Usa memoria para TE («el te»), TAs («te has»), asignaturas y plazos.',
-  'Fechas YYYY-MM-DD o null. Un plazo no autoriza trabajar el día excluido.',
+  'ID nuevo breve. Para mover pendientes usa replanTaskIds:[{ref:"p1",preferred_date:"YYYY-MM-DD"}]; conserva su ID. dependencies admite p1.',
+  'Prevalece la última corrección. Omite lo enviado. Cruza pendientes y memoria (el te=TE, te has=TAs). Fechas inciertas: null.',
+  'Agrupa lotes repetitivos en 2–4 bloques en total antes del plazo: 14 páginas de sketchbook (5 libres, 9 perspectiva) no son 14 tareas. Un ítem por bloque, quantity:1, número/tipo de páginas en título y minutos de todo el bloque. Conserva todas las páginas.',
   'Si faltan minutos estima y marca estimated: true (entrega 15, página 30–45, repaso o presentación 60–90).',
   'Prioridad high/medium/low; si falta usa "medium". Lista real: universidad UPV, mascotas Mascotas; defecto Mis tareas o null.',
-  'restricciones: {excludedWeekdays:[],weeklyBusy:[]} según petición y memoria. Día 0 domingo a 6 sábado; bloque {weekday,start,end}, horas HH:MM.',
-  'config.weeklyBusy ya está reservado. En un horario, lunes-miércoles enumera lunes y miércoles.',
+  'restricciones:{excludedWeekdays:[],weeklyBusy:[]}. Domingo=0; bloque {weekday,start,end} HH:MM. config ya está reservado.',
   'allowExcludedDay solo por petición expresa. dudas_criticas: [] salvo contradicción o tarea indeterminada; en español.',
 ].join(' ')
 const providers = new Set(['gemini', 'groq', 'local'])
@@ -316,13 +313,141 @@ function planDay(value, path) {
 
 const integerValue = value => typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value
 
+// IDs in an extraction only live inside its preview. Google and database IDs stay local.
+function previewIds(items, existingTasks, pendingIds) {
+  const aliases = items.map(item => typeof item?.id === 'string' ? item.id.trim() :
+    Number.isSafeInteger(item?.id) ? String(item.id) : '')
+  const existing = new Set(existingTasks.flatMap(({id}) => [id, id.split('/')[0]]))
+  const reserved = new Set([...existing,...aliases])
+  for (const item of items) {
+    if (Array.isArray(item?.dependencies)) {
+      for (const ref of item.dependencies) if (typeof ref === 'string') reserved.add(ref.trim().split('/')[0])
+    }
+  }
+  let sequence = 0
+  function allocate() {
+    let id
+    do { id = 'new_' + ++sequence } while (reserved.has(id))
+    reserved.add(id)
+    return id
+  }
+  const first = new Map()
+  const ids = aliases.map((alias,i) => {
+    const usable = typeof items[i]?.id === 'string' && /^[a-z\d_-]{1,80}$/i.test(alias) &&
+      !/^p\d+$/i.test(alias) && !Object.hasOwn(Object.prototype,alias) && alias !== 'prototype'
+    const id = usable && !existing.has(alias) && !first.has(alias) ? alias : allocate()
+    // A repeated label denotes its first declaration. A visible pN always denotes a pending task.
+    if ((alias || typeof items[i]?.id === 'string') && !first.has(alias)) first.set(alias,id)
+    return id
+  })
+  function resolve(value) {
+    if (Number.isSafeInteger(value)) return first.get(String(value))
+    if (typeof value !== 'string') return undefined
+    const ref = value.trim()
+    const id = pendingIds.get(ref.toLowerCase()) ?? first.get(ref)
+    if (id) return id
+    const unit = /^(.*)\/(\d+)$/.exec(ref)
+    return unit && first.has(unit[1]) ? first.get(unit[1]) + '/' + unit[2] : ref
+  }
+  return {ids,resolve,allocate}
+}
+
+// An extractor can also enumerate the pages individually. Combine only pages
+// with the same label, timing and constraints; keep distinct work independent.
+function collectNumberedPages(items, firstPages) {
+  const groups = new Map(), replacements = new Map(), refs = new Map()
+  for (const item of items) {
+    if (item.quantity !== 1 || !/\bsketchbook\b/i.test(item.title)) continue
+    const page = /\bp[áa]gina\s+(\d+)\b/i.exec(item.title)
+    if (!page) continue
+    const title = item.title.replace(page[0],'').replace(/\s+/g,' ').replace(/^[\s·:,–-]+|[\s·:,–-]+$/g,'')
+    const {id, ...template} = {...item,title}
+    const key = JSON.stringify(template)
+    if (!groups.has(key)) groups.set(key,[])
+    groups.get(key).push({id,template,page:Number(page[1])})
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    group.sort((a,b) => a.page-b.page)
+    // Gaps or repeated numbers can represent different assignments.
+    if (!group.every((row,i) => row.page === group[0].page+i)) continue
+    const {id,template} = group[0]
+    firstPages.set(id,group[0].page)
+    group.forEach((row,i) => {
+      refs.set(row.id,id+'/'+(i+1))
+      refs.set(row.id+'/1',id+'/'+(i+1))
+      replacements.set(row.id,i ? [] : [{...template,id,quantity:group.length}])
+    })
+  }
+  return items.flatMap(item => replacements.get(item.id) ?? [item]).map(item => ({
+    ...item,dependencies:item.dependencies.map(ref => refs.get(ref) ?? ref),
+  }))
+}
+
+// Older responses describe pages as units. Preserve the workload and dependencies
+// while giving the scheduler a small number of independently sized sessions.
+function groupSketchbookPages(proposed, allocate) {
+  const firstPages = new Map()
+  const items = collectNumberedPages(proposed,firstPages)
+  const batches = new Map()
+  for (const item of items) {
+    const title = fold(item.title)
+    if (item.quantity <= 1 || !/\bsketchbook\b/.test(title) || /\b(?:bloques?|sesion(?:es)?|tandas?)\b/.test(title)) continue
+    const key = JSON.stringify([item.lista,item.asignatura,item.due_date])
+    if (!batches.has(key)) batches.set(key,[])
+    batches.get(key).push(item)
+  }
+  const replacements = new Map(), boundaries = new Map()
+  for (const batch of batches.values()) {
+    const pages = batch.reduce((sum,item) => sum + item.quantity,0)
+    if (pages <= 3 && !batch.some(item => firstPages.has(item.id))) continue
+    const counts = batch.map(() => 1)
+    const target = Math.min(4,Math.max(2,Math.ceil(pages/4)))
+    for (let n = batch.length; n < target; n++) {
+      let largest = 0
+      for (let i = 1; i < batch.length; i++) {
+        if (batch[i].quantity / counts[i] > batch[largest].quantity / counts[largest]) largest = i
+      }
+      counts[largest]++
+    }
+    batch.forEach((item,i) => {
+      let remaining = item.quantity
+      const blocks = [], ends = []
+      for (let n = 0; n < counts[i]; n++) {
+        const size = Math.ceil(remaining / (counts[i] - n))
+        const startPage = firstPages.get(item.id)
+        const first = startPage == null ? null : startPage + item.quantity - remaining
+        const range = first == null ? '' : ' [' + first + (size > 1 ? '–' + (first+size-1) : '') + ']'
+        // The last block keeps the original ID, so dependants wait for the full batch.
+        blocks.push({...item,id:n+1 === counts[i] ? item.id : allocate(),quantity:1,
+          title:item.title + ' · ' + size + (size === 1 ? ' página' : ' páginas') + range + ' (bloque ' + (n+1) + '/' + counts[i] + ')',
+          estimated_minutes_per_unit:size * item.estimated_minutes_per_unit,
+          dependencies:n ? [blocks[n-1].id] : item.dependencies})
+        remaining -= size
+        ends.push({lastPage:item.quantity-remaining,id:blocks[n].id})
+      }
+      boundaries.set(item.id,ends)
+      replacements.set(item.id,blocks)
+    })
+  }
+  function blockForPage(ref) {
+    const unit = /^(.*)\/(\d+)$/.exec(ref)
+    return unit && Number(unit[2]) > 0
+      ? boundaries.get(unit[1])?.find(block => block.lastPage >= Number(unit[2]))?.id ?? ref
+      : ref
+  }
+  return items.flatMap(item => replacements.get(item.id) ?? [item]).map(item => ({
+    ...item,dependencies:[...new Set(item.dependencies.map(blockForPage))],
+  }))
+}
+
 function normalize(parsed, existingTasks, mensaje, pendingIds) {
   if (!Array.isArray(parsed?.newItems)) invalidPlan('newItems','se esperaba una lista')
   const questions = parsed.dudas_criticas ?? []
   if (!Array.isArray(questions) || !questions.every(q => typeof q === 'string' && q.trim())) {
     invalidPlan('dudas_criticas','se esperaba una lista de preguntas')
   }
-  const ids = new Set(existingTasks.map(t => t.id))
+  const refs = previewIds(parsed.newItems,existingTasks,pendingIds)
   const proposed = parsed.newItems.map((item,index) => {
     const path = 'newItems[' + index + ']'
     if (!item || typeof item !== 'object' || Array.isArray(item)) invalidPlan(path,'se esperaba un objeto')
@@ -337,26 +462,19 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
     const dependencies = item.dependencies ?? []
     if (!title) invalidPlan(path+'.title','se esperaba un título')
     if (!['high','medium','low'].includes(priority)) invalidPlan(path+'.priority','prioridad desconocida')
-    if (!Array.isArray(dependencies) || !dependencies.every(d => typeof d === 'string' && d.trim())) {
+    const resolved = Array.isArray(dependencies) && dependencies.map(refs.resolve)
+    if (!resolved || !resolved.every(Boolean)) {
       invalidPlan(path+'.dependencies','se esperaba una lista de referencias')
     }
     for (const field of ['lista','asignatura']) {
       if (item[field] != null && typeof item[field] !== 'string') invalidPlan(path+'.'+field,'se esperaba texto o null')
     }
-    const out = {title, quantity, estimated_minutes_per_unit: minutes ?? estimateMinutes(title),
+    const out = {id:refs.ids[index], title, quantity, estimated_minutes_per_unit: minutes ?? estimateMinutes(title),
       estimated: minutes == null || item.estimated !== false,
       due_date:planDay(item.due_date,path+'.due_date'), preferred_date:planDay(item.preferred_date,path+'.preferred_date'),
       priority, lista: cleanText(item.lista) || null, asignatura: cleanText(item.asignatura) || null,
-      dependencies:dependencies.map(ref => pendingIds.get(ref.trim().toLowerCase()) ?? ref.trim())}
+      dependencies:[...new Set(resolved)]}
     if (item.allowExcludedDay === true && out.preferred_date) out.allowExcludedDay = true
-    if (item.id != null) {
-      const id = typeof item.id === 'string' ? item.id.trim() : ''
-      if (!id || ids.has(id) || id.includes('/') || /^p\d+$/i.test(id)) {
-        invalidPlan(path+'.id','identificador vacío, duplicado o reservado')
-      }
-      ids.add(id)
-      out.id = id
-    }
     return out
   })
   const requested = parsed.replanTaskIds ?? []
@@ -405,7 +523,8 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
     if (!moves.get(task.id) || task.estimated_minutes_per_unit || (task.start && task.end)) return task
     return {...task, estimated_minutes_per_unit:estimateMinutes(cleanText(task.title ?? task.titulo)), estimated:true}
   })
-  return {existingTasks:tasks,newItems,replanTaskIds,replanDates,dudas_criticas,schedule:normalizeSchedule(parsed.restricciones)}
+  return {existingTasks:tasks,newItems:groupSketchbookPages(newItems,refs.allocate),replanTaskIds,replanDates,
+    dudas_criticas,schedule:normalizeSchedule(parsed.restricciones)}
 }
 
 function httpFault(status) {
@@ -467,9 +586,43 @@ function cloudPlanConfig(provider, env, lite = false) {
 const groqBudgetWait = 60_100
 // api/index.js has 300 s for reconciliation, extraction and signing combined.
 const extractionBudgetMs = 180_000
-const groqMaxTokens = 4096
+const groqMaxTokens = 1792
+const groqMinTokens = 1024
 const groqStrictModels = new Set(['openai/gpt-oss-20b','openai/gpt-oss-120b'])
 const usesReasoning = ({model,omitReasoning}) => /(?:^|\/)gpt-oss-/i.test(model) && !omitReasoning
+
+function extractionContext(minimal) {
+  const {mensaje,now,config,listasGoogle,memoriaPlanificacion,tareasPendientes,gruposPendientes,busyBlocks} = minimal
+  // UTC minute precision suffices for extraction. Exact intervals remain in the local planner.
+  const stamp = time => new Date(time).toISOString().slice(0,16) + 'Z'
+  const ocupacion = busyBlocks.filter(block => Date.parse(block.end) > Date.parse(now))
+    .sort((a,b) => Date.parse(a.start) - Date.parse(b.start)).slice(0,8)
+    .map(({start,end}) => stamp(start) + '/' + stamp(end))
+  const {excludedWeekdays,weeklyBusy} = config
+  return {mensaje,now,listasGoogle,memoriaPlanificacion,ocupacion,gruposPendientes,
+    tareasPendientes:tareasPendientes.map((task,i) => ({id:'p'+(i+1),...task})),
+    config:excludedWeekdays || weeklyBusy ? {excludedWeekdays,weeklyBusy} : undefined}
+}
+
+const compactJson = obj => JSON.stringify(obj,(_,v) => v == null || (Array.isArray(v) && !v.length) ? undefined : v)
+const groqPromptBound = body => Buffer.byteLength(JSON.stringify(body)) + 256
+
+function prepareGroq(config, context) {
+  const data = {...context}
+  let payload = compactJson(data)
+  let format = groqStrictModels.has(config.model) ? 'schema' : 'object'
+  const room = () => 7999 - groqPromptBound(groqBody({...config,format},payload))
+  // Select a format before attempting/reserving the request.
+  if (format === 'schema' && room() < groqMaxTokens) format = 'object'
+  // Leave the dictation intact. Trim trailing, lower-ranked context first.
+  for (const key of ['ocupacion','gruposPendientes','listasGoogle','memoriaPlanificacion','tareasPendientes']) {
+    while (data[key]?.length && room() < groqMinTokens) {
+      data[key] = data[key].slice(0,-1)
+      payload = compactJson(data)
+    }
+  }
+  return {payload,format,visibleCount:data.tareasPendientes.length}
+}
 
 function groqBody(config, payload) {
   const body = {model:config.model,max_completion_tokens:groqMaxTokens,
@@ -482,13 +635,10 @@ function groqBody(config, payload) {
 }
 
 async function reservePlanTokens(body, config, deps, signal) {
-  // Reserve conservatively for prompt, protocol, and completion including reasoning.
-  const prompt = Buffer.byteLength(JSON.stringify(body)) + 256
+  const prompt = groqPromptBound(body)
   body.max_completion_tokens = Math.min(groqMaxTokens,7999 - prompt)
-  if (body.max_completion_tokens < 2048) {
-    const error = fault('HTTP_413',true,'No hay margen para una salida completa dentro de la cuota de Groq.')
-    error.schemaTooLarge = config.format === 'schema'
-    throw error
+  if (body.max_completion_tokens < groqMinTokens) {
+    throw fault('HTTP_413',true,'El dictado supera el presupuesto de Groq incluso con el contexto reducido.')
   }
   const budget = prompt + body.max_completion_tokens
   if (!deps.reserveGroq || await deps.reserveGroq(budget)) return
@@ -504,6 +654,7 @@ function geminiExtractionConfig(model) {
   const config = {responseMimeType:'application/json',maxOutputTokens:8192}
   if (/^gemini-2\.5-flash(?:-|$)/.test(model)) config.thinkingConfig = {thinkingBudget:0}
   else if (/^gemini-2\.5-pro(?:-|$)/.test(model)) config.thinkingConfig = {thinkingBudget:128}
+  else if (/^gemini-(?:3-flash-preview|3\.6-flash|3\.(?:1|5)-flash-lite)(?:-|$)/.test(model)) config.thinkingConfig = {thinkingLevel:'MINIMAL'}
   else if (/^gemini-3(?:\.\d+)?-(?:flash|pro)(?:-|$)/.test(model)) config.thinkingConfig = {thinkingLevel:'LOW'}
   return config
 }
@@ -567,13 +718,12 @@ async function timedRequest(config, payload, deps, timeoutMs, remaining) {
   finally { clearTimeout(timer) }
 }
 
-function configuredTimeout(value, fallback) {
+function configuredTimeout(value, fallback, maximum = 30_000) {
   const ms = Number(envValue(value))
-  return positive(ms) ? Math.min(ms,30_000) : fallback
+  return positive(ms) ? Math.min(ms,maximum) : fallback
 }
 
 function nextGroqAttempt(config, failure) {
-  if (failure.schemaTooLarge) return {...config,format:'object'}
   if (usesReasoning(config) && failure.reasoningUnsupported) return {...config,omitReasoning:true,retryGroq:true}
   if (failure.jsonValidationFailed && config.format !== 'text') {
     return {...config,format:config.format === 'schema' ? 'object' : 'text',retryGroq:true}
@@ -604,20 +754,19 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     issues.push(...configs.gemini.issues, ...configs.groq.issues)
     return {error:{code:'INVALID_CONFIGURATION', attempts, detail:issues.join('. ') + '.'}}
   }
-  const geminiTimeout = configuredTimeout(env.GEMINI_PLAN_TIMEOUT_MS,25_000)
+  const geminiTimeout = configuredTimeout(env.GEMINI_PLAN_TIMEOUT_MS,45_000,60_000)
   const liteTimeout = configuredTimeout(env.GEMINI_LITE_PLAN_TIMEOUT_MS,15_000)
   let project
   try { project = preparePlanContext({...contexto, mensaje}) } catch { return error('INVALID_CONTEXT') }
   const {pendingIds,context:minimal} = project
   if (!minimal.now || !minimal.mensaje) return error('INVALID_CONTEXT')
-  const {busyBlocks, ...promptContext} = minimal
-  // Calendar intervals remain available for the deterministic scheduler.
-  const omitEmpty = (_,value) => Array.isArray(value) && !value.length ? undefined : value
-  const payload = JSON.stringify(promptContext,omitEmpty)
-  const {tablaCalendario, ...groqContext} = promptContext
-  const groqPayload = JSON.stringify(groqContext,(key,value) => value === null ? undefined : omitEmpty(key,value))
+  const {busyBlocks} = minimal
+  const promptContext = extractionContext(minimal)
+  const payload = compactJson(promptContext)
+  const groq = prepareGroq(configs.groq,promptContext)
+  const groqIds = new Map([...pendingIds].slice(0,groq.visibleCount))
   const existingTasks = contexto.existingTasks ?? []
-  configs.groq.format = groqStrictModels.has(configs.groq.model) ? 'schema' : 'object'
+  configs.groq.format = groq.format
   const queue = selected.map((provider, i) => provider === 'gemini' && i ? geminiLite : configs[provider])
   const triedProviders = new Set()
   for (let i = 0; i < queue.length; i++) {
@@ -626,10 +775,15 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     const remaining = endBy - Date.now()
     if (remaining <= 0) break
     triedProviders.add(provider)
+    const input = provider === 'groq' ? groq.payload : payload
+    const prompt = instruction + input + (config.format === 'schema' ? JSON.stringify(planSchema) : '')
+    const started = performance.now()
+    const metrics = {provider,promptChars:prompt.length,estimatedPromptTokens:Math.ceil(Buffer.byteLength(prompt)/3),
+      result:'OK'}
     try {
       const deadline = deps.timeoutMs ?? (provider === 'gemini' ? (config.lite ? liteTimeout : geminiTimeout) : 30_000)
-      const raw = await timedRequest(config,provider === 'groq' ? groqPayload : payload,deps,deadline,remaining)
-      const {schedule, ...extraction} = normalize(parsePlan(raw,config.format === 'text'),existingTasks,minimal.mensaje,pendingIds)
+      const raw = await timedRequest(config,input,deps,deadline,remaining)
+      const {schedule, ...extraction} = normalize(parsePlan(raw,config.format === 'text'),existingTasks,minimal.mensaje,provider === 'groq' ? groqIds : pendingIds)
       const planConfig = {...minimal.config}
       if (schedule.excludedWeekdays.length) {
         planConfig.excludedWeekdays = [...new Set([...(planConfig.excludedWeekdays ?? []),...schedule.excludedWeekdays])]
@@ -640,14 +794,14 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
       return {now:minimal.now,busyBlocks,config:planConfig,...extraction,providerUsed:provider}
     } catch (cause) {
       const failure = cause?.[safeFault] ? cause : fault('INVALID_RESPONSE',true,'No se pudo interpretar la respuesta del proveedor.')
+      metrics.result = failure.code
       const attempt = {provider,code:failure.code}
       if (failure.detail) attempt.detail = failure.detail
       attempts.push(attempt)
       if (attempt.code === 'INVALID_RESPONSE') console.warn('[plan_preview] Extracción rechazada',attempt)
-      // A different configured provider gets the next network attempt. A schema
-      // that exceeds the local Groq budget has not made a request yet.
+      // A different configured provider gets the next network attempt.
       const fallbackReady = queue[i+1] && queue[i+1].provider !== provider
-      if (fallbackReady && !failure.schemaTooLarge &&
+      if (fallbackReady &&
           (failure.retryable || failure.code === 'INVALID_RESPONSE' || failure.jsonValidationFailed)) continue
       const groqRetry = provider === 'groq' ? nextGroqAttempt(config,failure) : null
       if (groqRetry) {
@@ -659,6 +813,8 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
         queue.splice(i + 1, 0, geminiLite)
       }
       if (!failure.retryable && failure.code !== 'INVALID_RESPONSE') break
+    } finally {
+      console.info('[plan_preview] extracción',{...metrics,durationMs:Math.round(performance.now()-started)})
     }
   }
   return error('EXTRACTION_FAILED')
