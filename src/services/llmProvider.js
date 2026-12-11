@@ -6,15 +6,16 @@ const instruction = [
   'Extrae tareas del mensaje actual en Europe/Madrid sin asignar horas.',
   'Devuelve solo el objeto JSON con newItems, replanTaskIds, restricciones y dudas_criticas.',
   'newItems: [{id,title,quantity,estimated_minutes_per_unit,estimated,due_date,preferred_date,priority,lista,asignatura,dependencies,allowExcludedDay}].',
-  'Usa IDs únicos para altas (sin prefijo p seguido de número), títulos sin numerar y enteros positivos para cantidad y minutos.',
-  'Las pendientes son p1, p2… por orden de tareasPendientes. Usa esas referencias en replanTaskIds para las que se pidan mover y en dependencies si procede.',
-  'Crea solo lo que falta según tareasPendientes y gruposPendientes. Usa la memoria para TE («el te»), TAs («te has»), asignaturas y plazos.',
-  'Fechas YYYY-MM-DD o null. Una entrega o examen fija un plazo, no autoriza trabajo ese día.',
+  'Altas: ID único (nunca p+número), título sin numerar, cantidad y minutos enteros positivos.',
+  'Pendientes: p1, p2… por orden. Para mover una usa replanTaskIds:[{ref:"p1",preferred_date:"YYYY-MM-DD"}] (null sin destino), nunca la dupliques. Dependencies puede usar p1.',
+  'Respeta la última corrección del dictado. Omite lo enviado o terminado. Un plazo incierto queda null; conserva los grupos y cantidades explícitos.',
+  'Contrasta pendientes y grupos. Usa memoria para TE («el te»), TAs («te has»), asignaturas y plazos.',
+  'Fechas YYYY-MM-DD o null. Un plazo no autoriza trabajar el día excluido.',
   'Si faltan minutos estima y marca estimated: true (entrega 15, página 30–45, repaso o presentación 60–90).',
-  'Prioridad high/medium/low. Si falta, usa "medium". Elige lista real (universidad UPV, mascotas Mascotas); si no encaja, Mis tareas si existe o null.',
+  'Prioridad high/medium/low; si falta usa "medium". Lista real: universidad UPV, mascotas Mascotas; defecto Mis tareas o null.',
   'restricciones: {excludedWeekdays:[],weeklyBusy:[]} según petición y memoria. Día 0 domingo a 6 sábado; bloque {weekday,start,end}, horas HH:MM.',
   'config.weeklyBusy ya está reservado. En un horario, lunes-miércoles enumera lunes y miércoles.',
-  'allowExcludedDay solo si se pide trabajar expresamente en preferred_date. dudas_criticas: [] salvo contradicción o tarea indeterminada; usa español natural.',
+  'allowExcludedDay solo por petición expresa. dudas_criticas: [] salvo contradicción o tarea indeterminada; en español.',
 ].join(' ')
 const providers = new Set(['gemini', 'groq', 'local'])
 // Groq strict outputs require all object properties to be required and closed.
@@ -29,7 +30,7 @@ const planSchema = strictObject({
     priority:{type:'string',enum:['high','medium','low']}, lista:nullableString, asignatura:nullableString,
     dependencies:{type:'array',items:{type:'string'}}, allowExcludedDay:{type:'boolean'}
   })},
-  replanTaskIds:{type:'array',items:{type:'string'}},
+  replanTaskIds:{type:'array',items:strictObject({ref:{type:'string'},preferred_date:nullableString})},
   restricciones:strictObject({
     excludedWeekdays:{type:'array',items:{type:'integer'}},
     weeklyBusy:{type:'array',items:strictObject({weekday:{type:'integer'},start:{type:'string'},end:{type:'string'}})},
@@ -234,8 +235,9 @@ export function minimizarContextoPlanificacion(raw = {}) {
   return preparePlanContext(raw).context
 }
 
+const safeFault = Symbol('provider fault')
 function fault(code, retryable = false, detail) {
-  return Object.assign(new Error(code), {code, retryable, detail})
+  return Object.assign(new Error(code), {code, retryable, detail, [safeFault]:true})
 }
 
 const questionLabels = {
@@ -270,7 +272,8 @@ function parsePlan(raw, plainText) {
   if (typeof raw !== 'string' || !raw.trim()) {
     throw fault('INVALID_RESPONSE',false,'El modelo no devolvió texto.')
   }
-  try { return JSON.parse(raw) } catch { /* The plain-text rescue can wrap the object. */ }
+  const fenced = /^```(?:json)?\s*\n?([\s\S]*?)\s*```$/i.exec(raw.trim())
+  try { return JSON.parse(fenced ? fenced[1] : raw.trim()) } catch { /* The plain-text rescue can wrap the object. */ }
   if (!plainText) throw fault('INVALID_RESPONSE',false,'El modelo devolvió JSON no válido.')
   let start, depth = 0, quoted = false, escaped = false
   for (let i = 0; i < raw.length; i++) {
@@ -295,53 +298,114 @@ function parsePlan(raw, plainText) {
   throw fault('INVALID_RESPONSE',false,depth ? 'El bloque JSON llegó incompleto.' : 'No se encontró el objeto JSON del plan.')
 }
 
+// Diagnostics contain schema paths and fixed rules only, never provider-generated values.
+function invalidPlan(path, rule) {
+  throw fault('INVALID_RESPONSE',true,path + ': ' + rule + '.')
+}
+
+function planDay(value, path) {
+  if (value == null || value === '') return null
+  const text = typeof value === 'string' ? value.trim() : ''
+  const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(text)
+  const es = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(text)
+  const parts = iso ? iso.slice(1) : es && [es[3],es[2],es[1]]
+  const day = parts && parts.map(n => n.padStart(2,'0')).join('-')
+  if (!isDay(day)) invalidPlan(path,'se esperaba una fecha válida')
+  return day
+}
+
+const integerValue = value => typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value
+
 function normalize(parsed, existingTasks, mensaje, pendingIds) {
-  const invalid = () => { throw fault('INVALID_RESPONSE',false,'El JSON no cumple la estructura del plan.') }
-  if (!Array.isArray(parsed?.newItems) || !Array.isArray(parsed.dudas_criticas) ||
-      !parsed.dudas_criticas.every(q => typeof q === 'string' && q.trim())) invalid()
+  if (!Array.isArray(parsed?.newItems)) invalidPlan('newItems','se esperaba una lista')
+  const questions = parsed.dudas_criticas ?? []
+  if (!Array.isArray(questions) || !questions.every(q => typeof q === 'string' && q.trim())) {
+    invalidPlan('dudas_criticas','se esperaba una lista de preguntas')
+  }
   const ids = new Set(existingTasks.map(t => t.id))
-  const proposed = parsed.newItems.map(item => {
-    if (!item || !positive(item.quantity) ||
-        (item.estimated_minutes_per_unit != null && !positive(item.estimated_minutes_per_unit)) ||
-        (item.estimated != null && typeof item.estimated !== 'boolean')) invalid()
+  const proposed = parsed.newItems.map((item,index) => {
+    const path = 'newItems[' + index + ']'
+    if (!item || typeof item !== 'object' || Array.isArray(item)) invalidPlan(path,'se esperaba un objeto')
+    const quantity = integerValue(item.quantity), minutes = integerValue(item.estimated_minutes_per_unit)
+    if (!positive(quantity)) invalidPlan(path+'.quantity','se esperaba un entero positivo')
+    if (minutes != null && !positive(minutes)) {
+      invalidPlan(path+'.estimated_minutes_per_unit','se esperaba un entero positivo')
+    }
+    if (item.estimated != null && typeof item.estimated !== 'boolean') invalidPlan(path+'.estimated','se esperaba un booleano')
     const title = cleanText(item.title ?? item.titulo)
-    const priority = item.priority ?? 'medium'
+    const priority = typeof item.priority === 'string' ? item.priority.trim().toLowerCase() : item.priority ?? 'medium'
     const dependencies = item.dependencies ?? []
-    if (!title || !['high', 'medium', 'low'].includes(priority) ||
-        !Array.isArray(dependencies) || !dependencies.every(d => typeof d === 'string' && d.trim())) invalid()
-    for (const day of [item.due_date, item.preferred_date]) if (day != null && !isDay(day)) invalid()
-    const out = {title, quantity: item.quantity, estimated_minutes_per_unit: item.estimated_minutes_per_unit ?? estimateMinutes(title),
-      estimated: item.estimated_minutes_per_unit == null || item.estimated !== false,
-      due_date: item.due_date ?? null, preferred_date: item.preferred_date ?? null,
+    if (!title) invalidPlan(path+'.title','se esperaba un título')
+    if (!['high','medium','low'].includes(priority)) invalidPlan(path+'.priority','prioridad desconocida')
+    if (!Array.isArray(dependencies) || !dependencies.every(d => typeof d === 'string' && d.trim())) {
+      invalidPlan(path+'.dependencies','se esperaba una lista de referencias')
+    }
+    for (const field of ['lista','asignatura']) {
+      if (item[field] != null && typeof item[field] !== 'string') invalidPlan(path+'.'+field,'se esperaba texto o null')
+    }
+    const out = {title, quantity, estimated_minutes_per_unit: minutes ?? estimateMinutes(title),
+      estimated: minutes == null || item.estimated !== false,
+      due_date:planDay(item.due_date,path+'.due_date'), preferred_date:planDay(item.preferred_date,path+'.preferred_date'),
       priority, lista: cleanText(item.lista) || null, asignatura: cleanText(item.asignatura) || null,
-      dependencies:dependencies.map(ref => pendingIds.get(ref.toLowerCase()) ?? ref)}
+      dependencies:dependencies.map(ref => pendingIds.get(ref.trim().toLowerCase()) ?? ref.trim())}
     if (item.allowExcludedDay === true && out.preferred_date) out.allowExcludedDay = true
     if (item.id != null) {
-      if (typeof item.id !== 'string' || !item.id.trim() || ids.has(item.id) || item.id.includes('/') || /^p\d+$/i.test(item.id)) invalid()
-      ids.add(item.id)
-      out.id = item.id
+      const id = typeof item.id === 'string' ? item.id.trim() : ''
+      if (!id || ids.has(id) || id.includes('/') || /^p\d+$/i.test(id)) {
+        invalidPlan(path+'.id','identificador vacío, duplicado o reservado')
+      }
+      ids.add(id)
+      out.id = id
     }
     return out
   })
   const requested = parsed.replanTaskIds ?? []
-  if (!Array.isArray(requested) || !requested.every(id => typeof id === 'string')) invalid()
-  const pending = existingTasks.filter(task => task.status === 'pending')
-  const replanTaskIds = [...new Set(requested.map(ref => pendingIds.get(ref.toLowerCase())).filter(Boolean))]
-  const duplicates = new Map()
-  const newItems = /\b(?:apuntad[oa]s?|ya (?:tengo|esta|estan)|que (?:me )?falta)\b/.test(fold(mensaje))
-    ? proposed.filter(item => {
-      const match = item.quantity === 1 && pending.find(task => fold(cleanText(task.title)) === fold(item.title) &&
-        (!item.lista || !task.lista_nombre || fold(task.lista_nombre) === fold(item.lista)) &&
-        (!item.due_date || !task.due_date || task.due_date === item.due_date))
-      if (match && item.id) duplicates.set(item.id,match.id)
-      return !match
-    }) : proposed
-  for (const item of newItems) item.dependencies = item.dependencies.map(id => duplicates.get(id) ?? id)
-  const dudas_criticas = normalizeQuestions(parsed.dudas_criticas)
-  if (!proposed.length && !replanTaskIds.length && parsed.dudas_criticas.length && !dudas_criticas.length) {
-    throw fault('INVALID_RESPONSE',true)
+  if (!Array.isArray(requested)) invalidPlan('replanTaskIds','se esperaba una lista')
+  const moves = new Map()
+  for (const [index,move] of requested.entries()) {
+    const path = 'replanTaskIds[' + index + ']'
+    const ref = typeof move === 'string' ? move : move?.ref
+    const id = typeof ref === 'string' && pendingIds.get(ref.trim().toLowerCase())
+    if (!id) invalidPlan(path+'.ref','referencia de pendiente desconocida')
+    const day = planDay(move?.preferred_date,path+'.preferred_date')
+    if (moves.has(id) && moves.get(id) !== day) invalidPlan(path+'.preferred_date','destinos contradictorios')
+    moves.set(id,day)
   }
-  return {newItems, replanTaskIds, dudas_criticas, schedule:normalizeSchedule(parsed.restricciones)}
+  const pending = existingTasks.filter(task => task.status === 'pending')
+  const replanTaskIds = [...moves.keys()]
+  // Solo afirmaciones completas sobre una entrega numerada. Revisar/corregir
+  // una ficha enviada es una tarea diferente y conserva sus dependencias.
+  const enviadas = new Set(fold(mensaje).split(/[,.;!\n]/).flatMap(frase => {
+    const hecha = /^\s*(?:el |la )?((?:ficha|ejercicio|practica|trabajo) \d+) ya (?:(?:lo|la) )?(?:tenemos|tengo|esta|hemos|he) (?:enviad[oa]|entregad[oa])\s*$/.exec(frase)
+    return hecha ? [hecha[1]] : []
+  }))
+  const satisfechas = new Set()
+  const duplicates = new Map()
+  const revisarDuplicados = /\b(?:apuntad[oa]s?|ya (?:tengo|esta|estan)|que (?:me )?falta)\b/.test(fold(mensaje))
+  const newItems = proposed.filter(item => {
+    const entrega = fold(item.title).replace(/^(?:(?:hacer|preparar|enviar|entregar|subir) )?(?:el |la )?/,'').trim()
+    if (item.quantity === 1 && enviadas.has(entrega)) {
+      if (item.id) satisfechas.add(item.id)
+      return false
+    }
+    const match = item.quantity === 1 && pending.find(task => (revisarDuplicados || moves.has(task.id)) &&
+      fold(cleanText(task.title)) === fold(item.title) &&
+      (!item.lista || !task.lista_nombre || fold(task.lista_nombre) === fold(item.lista)) &&
+      (!item.due_date || !task.due_date || task.due_date === item.due_date))
+    if (match && item.id) duplicates.set(item.id,match.id)
+    return !match
+  })
+  for (const item of newItems) item.dependencies = item.dependencies.filter(id => !satisfechas.has(id)).map(id => duplicates.get(id) ?? id)
+  const dudas_criticas = normalizeQuestions(questions)
+  if (!proposed.length && !replanTaskIds.length && questions.length && !dudas_criticas.length) {
+    invalidPlan('newItems','extracción vacía con solo preguntas opcionales')
+  }
+  const replanDates = Object.fromEntries([...moves].filter(([,day]) => day))
+  const tasks = existingTasks.map(task => {
+    if (!moves.get(task.id) || task.estimated_minutes_per_unit || (task.start && task.end)) return task
+    return {...task, estimated_minutes_per_unit:estimateMinutes(cleanText(task.title ?? task.titulo)), estimated:true}
+  })
+  return {existingTasks:tasks,newItems,replanTaskIds,replanDates,dudas_criticas,schedule:normalizeSchedule(parsed.restricciones)}
 }
 
 function httpFault(status) {
@@ -401,7 +465,8 @@ function cloudPlanConfig(provider, env, lite = false) {
 }
 
 const groqBudgetWait = 60_100
-const extractionBudgetMs = 240_000
+// api/index.js has 300 s for reconciliation, extraction and signing combined.
+const extractionBudgetMs = 180_000
 const groqMaxTokens = 4096
 const groqStrictModels = new Set(['openai/gpt-oss-20b','openai/gpt-oss-120b'])
 const usesReasoning = ({model,omitReasoning}) => /(?:^|\/)gpt-oss-/i.test(model) && !omitReasoning
@@ -435,6 +500,14 @@ async function reservePlanTokens(body, config, deps, signal) {
   throw fault('HTTP_429',true,'Cuota compartida de Groq agotada.')
 }
 
+function geminiExtractionConfig(model) {
+  const config = {responseMimeType:'application/json',maxOutputTokens:8192}
+  if (/^gemini-2\.5-flash(?:-|$)/.test(model)) config.thinkingConfig = {thinkingBudget:0}
+  else if (/^gemini-2\.5-pro(?:-|$)/.test(model)) config.thinkingConfig = {thinkingBudget:128}
+  else if (/^gemini-3(?:\.\d+)?-(?:flash|pro)(?:-|$)/.test(model)) config.thinkingConfig = {thinkingLevel:'LOW'}
+  return config
+}
+
 async function request(config, payload, deps, signal, timeoutMs) {
   const {provider, model, key} = config
   const contents = [{role: 'user', parts: [{text: payload}]}]
@@ -455,7 +528,7 @@ async function request(config, payload, deps, signal, timeoutMs) {
     : 'https://api.groq.com/openai/v1/chat/completions'
   const headers = gemini ? {'x-goog-api-key': key} : {Authorization: 'Bearer ' + key}
   const body = gemini ? {contents,systemInstruction:{parts:[{text:instruction}]},
-    generationConfig:{responseMimeType:'application/json'}} : groqBody(config,payload)
+    generationConfig:geminiExtractionConfig(model)} : groqBody(config,payload)
   if (!gemini) await reservePlanTokens(body,config,deps,signal)
   signal.throwIfAborted()
   const networkSignal = config.retryGroq ? AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]) : signal
@@ -476,7 +549,9 @@ async function request(config, payload, deps, signal, timeoutMs) {
     error.jsonValidationFailed = !gemini
     throw error
   }
-  return gemini ? candidate?.content?.parts?.filter(p => !p.thought).map(p => p.text).join('') : choice?.message?.content
+  if (!gemini) return choice?.message?.content
+  const parts = candidate?.content?.parts
+  return Array.isArray(parts) ? parts.filter(p => p && !p.thought && typeof p.text === 'string').map(p => p.text).join('') : null
 }
 
 async function timedRequest(config, payload, deps, timeoutMs, remaining) {
@@ -529,7 +604,7 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     issues.push(...configs.gemini.issues, ...configs.groq.issues)
     return {error:{code:'INVALID_CONFIGURATION', attempts, detail:issues.join('. ') + '.'}}
   }
-  const geminiTimeout = configuredTimeout(env.GEMINI_PLAN_TIMEOUT_MS,23_000)
+  const geminiTimeout = configuredTimeout(env.GEMINI_PLAN_TIMEOUT_MS,25_000)
   const liteTimeout = configuredTimeout(env.GEMINI_LITE_PLAN_TIMEOUT_MS,15_000)
   let project
   try { project = preparePlanContext({...contexto, mensaje}) } catch { return error('INVALID_CONTEXT') }
@@ -544,15 +619,15 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
   const existingTasks = contexto.existingTasks ?? []
   configs.groq.format = groqStrictModels.has(configs.groq.model) ? 'schema' : 'object'
   const queue = selected.map((provider, i) => provider === 'gemini' && i ? geminiLite : configs[provider])
-  const triedGemini = new Set()
+  const triedProviders = new Set()
   for (let i = 0; i < queue.length; i++) {
     const config = queue[i]
-    const {provider,model} = config
+    const {provider} = config
     const remaining = endBy - Date.now()
     if (remaining <= 0) break
-    if (provider === 'gemini') triedGemini.add(model)
+    triedProviders.add(provider)
     try {
-      const deadline = deps.timeoutMs ?? (provider === 'gemini' ? (config.lite ? liteTimeout : geminiTimeout) : 25_000)
+      const deadline = deps.timeoutMs ?? (provider === 'gemini' ? (config.lite ? liteTimeout : geminiTimeout) : 30_000)
       const raw = await timedRequest(config,provider === 'groq' ? groqPayload : payload,deps,deadline,remaining)
       const {schedule, ...extraction} = normalize(parsePlan(raw,config.format === 'text'),existingTasks,minimal.mensaje,pendingIds)
       const planConfig = {...minimal.config}
@@ -562,29 +637,28 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
       if (schedule.weeklyBusy.length) {
         planConfig.weeklyBusy = normalizeSchedule({weeklyBusy:[...(planConfig.weeklyBusy ?? []),...schedule.weeklyBusy]}).weeklyBusy
       }
-      return {now:minimal.now,busyBlocks,config:planConfig,existingTasks,...extraction,providerUsed:provider}
-    } catch (failure) {
-      const attempt = {provider, code: failure.retryable !== undefined ? failure.code : 'INVALID_RESPONSE'}
+      return {now:minimal.now,busyBlocks,config:planConfig,...extraction,providerUsed:provider}
+    } catch (cause) {
+      const failure = cause?.[safeFault] ? cause : fault('INVALID_RESPONSE',true,'No se pudo interpretar la respuesta del proveedor.')
+      const attempt = {provider,code:failure.code}
       if (failure.detail) attempt.detail = failure.detail
       attempts.push(attempt)
-      if (provider === 'gemini' && ['TIMEOUT','HTTP_429','HTTP_503'].includes(failure.code)) {
-        if (!triedGemini.has(geminiLite.model)) {
-          queue.splice(i + 1, 0, geminiLite)
-        } else if (failure.code !== 'TIMEOUT' && model === configs.gemini.model && !config.retried) {
-          await (deps.esperar ?? sleep)(250)
-          queue.splice(i + 1, 0, {...config,retried:true})
-        }
-      }
+      if (attempt.code === 'INVALID_RESPONSE') console.warn('[plan_preview] Extracción rechazada',attempt)
+      // A different configured provider gets the next network attempt. A schema
+      // that exceeds the local Groq budget has not made a request yet.
+      const fallbackReady = queue[i+1] && queue[i+1].provider !== provider
+      if (fallbackReady && !failure.schemaTooLarge &&
+          (failure.retryable || failure.code === 'INVALID_RESPONSE' || failure.jsonValidationFailed)) continue
       const groqRetry = provider === 'groq' ? nextGroqAttempt(config,failure) : null
       if (groqRetry) {
         queue.splice(i + 1, 0, groqRetry)
         continue
       }
       if (provider === 'groq' && ready('gemini') && ['HTTP_429','HTTP_413'].includes(failure.code) &&
-          !triedGemini.has(geminiLite.model) && queue[i + 1]?.model !== geminiLite.model) {
+          !triedProviders.has('gemini') && !queue.slice(i+1).some(next => next.provider === 'gemini')) {
         queue.splice(i + 1, 0, geminiLite)
       }
-      if (!failure.retryable) break
+      if (!failure.retryable && failure.code !== 'INVALID_RESPONSE') break
     }
   }
   return error('EXTRACTION_FAILED')

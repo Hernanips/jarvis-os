@@ -79,7 +79,7 @@ function rank(priority = 'medium') {
  * Defaults: 09:00–21:00, cutoff 21:00, seven days or through the last supplied date.
  */
 export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = [], replanTaskIds = [],
-  dudas_criticas = [], config = {}}) {
+  dudas_criticas = [], config = {}, replanDates = {}}) {
   const diff = {toCreate: [], toMove: [], unchanged: [], conflicts: [], questions: [...dudas_criticas]}
   function finish() {
     return {...diff, summary: Object.fromEntries(Object.entries(diff).map(([key, rows]) => [key, rows.length]))}
@@ -130,7 +130,8 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
       }
       continue
     }
-    job(row, row.id, minutes, true, minutes >= large)
+    const requestedDay = Object.hasOwn(replanDates,row.id) ? date(replanDates[row.id]) : null
+    job(requestedDay ? {...row,preferred_date:requestedDay} : row, row.id, minutes, true, minutes >= large)
   }
   const sourceIds = new Set(newItems.map(item => item.id).filter(id => id != null))
   for (const [index, item] of newItems.entries()) {
@@ -180,6 +181,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     done.set(j.id, end)
   }
   function allowsDay(j, d) {
+    if (j.existing && Object.hasOwn(replanDates,j.id) && d.day !== replanDates[j.id]) return false
     return !d.excluded || (j.row.allowExcludedDay === true && j.row.preferred_date === d.day)
   }
   function recordNewUnit(row) {
@@ -207,6 +209,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   fixed.sort((a, b) => instant(a.row.start) - instant(b.row.start) || compare(a.id, b.id))
   for (const j of fixed) {
     const [a, b] = interval(j.row)
+    if (Object.hasOwn(replanDates,j.id) && local(a).slice(0,10) !== j.row.preferred_date) continue
     const d = days.find(d => d.day === local(Math.max(a, current)).slice(0, 10))
     if (a <= current && current < b) {
       for (const day of days) {

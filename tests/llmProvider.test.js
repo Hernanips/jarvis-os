@@ -98,7 +98,7 @@ test('normaliza selectores, claves y modelos pegados con comillas y CR', async (
     esperar:async () => {},
     fetch:async (url, init) => {
       calls.push(new URL(url).hostname)
-      if (calls.length <= 2) {
+      if (calls.length === 1) {
         assert.match(url, /mock-primary:generateContent$/)
         assert.equal(init.headers['x-goog-api-key'], env.GEMINI_API_KEY)
         return {ok:false,status:503}
@@ -108,7 +108,7 @@ test('normaliza selectores, claves y modelos pegados con comillas y CR', async (
       return answer('groq')
     },
   })
-  assert.deepEqual(calls, ['generativelanguage.googleapis.com','generativelanguage.googleapis.com','api.groq.com'])
+  assert.deepEqual(calls, ['generativelanguage.googleapis.com','api.groq.com'])
   assert.equal(result.providerUsed,'groq')
 })
 
@@ -168,7 +168,7 @@ for (const cause of ['502','timeout','network']) {
   })
 }
 
-test('el timeout de Gemini principal da paso a Lite antes de Groq', async () => {
+test('el timeout de Gemini pasa directamente a Groq aunque Lite esté disponible', async () => {
   const calls = []
   let firstSignal
   const result = await extraerPlanificacion(mensaje,context,{
@@ -180,11 +180,11 @@ test('el timeout de Gemini principal da paso a Lite antes de Groq', async () => 
         return new Promise(() => {})
       }
       assert.ok(firstSignal.aborted)
-      return answer('gemini')
+      return answer('groq')
     },
   })
-  assert.deepEqual(calls,['mock-primary:generateContent','lite:generateContent'])
-  assert.equal(result.providerUsed,'gemini')
+  assert.deepEqual(calls,['mock-primary:generateContent','completions'])
+  assert.equal(result.providerUsed,'groq')
   assert.equal(planTasks(result).toCreate.length,2)
 })
 
@@ -192,12 +192,12 @@ test('dos fallos devuelven diagnósticos sin filtrar excepciones de red', async 
   let calls = 0
   const result = await extraerPlanificacion(mensaje, context, {env, esperar:async () => {}, fetch: async () => {
     calls++
-    if (calls <= 2) return {ok:false,status:503}
+    if (calls === 1) return {ok:false,status:503}
     throw new Error(secret)
   }})
-  assert.equal(calls, 3)
+  assert.equal(calls, 2)
   const unavailable = {provider:'gemini',code:'HTTP_503',detail:'El proveedor devolvió HTTP 503.'}
-  assert.deepEqual(result, {error:{code:'EXTRACTION_FAILED', attempts:[unavailable,unavailable,{provider:'groq',code:'NETWORK'}]}})
+  assert.deepEqual(result, {error:{code:'EXTRACTION_FAILED', attempts:[unavailable,{provider:'groq',code:'NETWORK'}]}})
 })
 
 test('GPT-OSS usa el contrato JSON estricto y conserva solo el diagnóstico saneado del 400', async () => {
@@ -225,7 +225,7 @@ test('GPT-OSS usa el contrato JSON estricto y conserva solo el diagnóstico sane
   assert.deepEqual(result.error.attempts,[{provider:'groq',code:'HTTP_400',detail:'El proveedor devolvió HTTP 400.'}])
 })
 
-test('Gemini prueba Lite tras 503 y Groq recupera un 400 de esquema con JSON objeto dentro de la cuota', async () => {
+test('Gemini pasa a Groq tras 503 y Groq recupera un 400 de esquema dentro de la cuota', async () => {
   const calls = [], reservations = [], waits = []
   const result = await extraerPlanificacion(mensaje,context,{
     env:{...env,GEMINI_LITE_MODEL:'models/lite',GROQ_MODEL:'openai/gpt-oss-120b'},
@@ -248,7 +248,7 @@ test('Gemini prueba Lite tras 503 y Groq recupera un 400 de esquema con JSON obj
       return answer('groq',extraction)
     },
   })
-  assert.deepEqual(calls,['mock-primary:generateContent','lite:generateContent','json_schema','json_object'])
+  assert.deepEqual(calls,['mock-primary:generateContent','json_schema','json_object'])
   assert.equal(result.providerUsed,'groq')
   assert.deepEqual(result.newItems,normalizedItems)
   assert.ok(reservations.every(amount => amount < 8000))
@@ -331,12 +331,51 @@ test('Groq reintenta sin reasoning_effort y sanea el diagnóstico de truncado', 
   assert.doesNotMatch(JSON.stringify(result.error),new RegExp(secret))
 })
 
-test('un error de autenticación o un ítem inválido termina en el primer intento', async () => {
-  for (const response of [{ok:false,status:401}, answer('gemini', {newItems:[{}], dudas_criticas:[]})]) {
-    let calls = 0
-    const result = await extraerPlanificacion(mensaje, context, {env, fetch: async () => { calls++; return response }})
-    assert.equal(calls, 1)
-    assert.ok(result.error)
+test('un error de autenticación termina en el primer intento', async () => {
+  let calls = 0
+  const result = await extraerPlanificacion(mensaje, context, {env,fetch:async () => { calls++; return {ok:false,status:401} }})
+  assert.equal(calls,1)
+  assert.ok(result.error)
+})
+
+test('un rechazo de esquema pasa al respaldo y los logs identifican solo la regla y su ruta', async t => {
+  const logs = []
+  t.mock.method(console,'warn',(...args) => logs.push(args))
+  for (const [invalid,path] of [
+    [{newItems:[{title:secret,quantity:1,due_date:'31/02/2026'}]},'newItems[0].due_date'],
+    [{newItems:[],replanTaskIds:[{ref:completedId,preferred_date:'2026-12-10'}]},'replanTaskIds[0].ref'],
+    [{newItems:[{title:secret,quantity:1,id:'p1'}]},'newItems[0].id'],
+  ]) {
+    const calls = []
+    const result = await extraerPlanificacion(mensaje,context,{env,fetch:async url => {
+      const provider = url.includes('generativelanguage') ? 'gemini' : 'groq'
+      calls.push(provider)
+      return answer(provider,invalid)
+    }})
+    assert.deepEqual(calls,['gemini','groq'])
+    assert.deepEqual(result.error.attempts.map(a => a.provider),calls)
+    assert.ok(result.error.attempts.every(a => a.code === 'INVALID_RESPONSE' && a.detail.includes(path)))
+    assert.ok(JSON.stringify(logs.at(-1)).includes(path))
+  }
+  for (const value of [secret,mensaje,completedId]) assert.ok(!JSON.stringify(logs).includes(value))
+})
+
+test('la extracción de Gemini limita el razonamiento según el modelo y acepta JSON cercado', async () => {
+  for (const [model,thinking] of [['gemini-2.5-flash',{thinkingBudget:0}],['gemini-2.5-pro',{thinkingBudget:128}],
+    ['gemini-3.8-flash',{thinkingLevel:'LOW'}],['otro-modelo',undefined]]) {
+    const result = await extraerPlanificacion(mensaje,context,{env:{...env,GEMINI_MODEL:model},fetch:async (url,{body}) => {
+      assert.ok(url.includes('generativelanguage'))
+      const {generationConfig} = JSON.parse(body)
+      assert.equal(generationConfig.responseMimeType,'application/json')
+      assert.equal(generationConfig.maxOutputTokens,8192)
+      assert.deepEqual(generationConfig.thinkingConfig,thinking)
+      const json = {newItems:[{title:'Repasar',quantity:'1',due_date:'9/12/2026'}]}
+      return Response.json({candidates:[{content:{parts:[{text:'```json\n'+JSON.stringify(json)+'\n```'}]}}]})
+    }})
+    assert.equal(result.providerUsed,'gemini')
+    assert.deepEqual(result.dudas_criticas,[])
+    const [item] = result.newItems
+    assert.deepEqual([item.due_date,item.preferred_date,item.lista,item.priority,item.estimated],['2026-12-09',null,null,'medium',true])
   }
 })
 

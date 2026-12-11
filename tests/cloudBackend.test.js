@@ -125,6 +125,79 @@ test('el dictado largo usa memoria, tareas pendientes y horarios para firmar un 
   assert.deepEqual(writes,[])
 })
 
+test('el dictado de Color y las fichas pasa de Gemini a Groq y firma las operaciones pendientes', async () => {
+  const mensaje = 'Vale, a ver, quiero que cambies lo de color para hoy, o sea, lo de mi parte del trabajo para hacerla mañana, ¿vale? En algún momento del día, no sé cuándo. Y luego, además tengo que hacer también, que yo creo que intentaré hacerlo mañana también, mi parte, digamos, del trabajo de grupal de historia, ¿vale? ¿Qué es eso? Se expone el 14 o el 16, ya lo veremos. Y luego, lo otro que me queda hacer, o sea, la ficha 7 ya la tenemos enviada, el lunes seguramente nos quedaremos por la tarde para hacer una ficha 6 y 9 del transversal. Y luego, realmente, lo que me queda sería el trabajo de evaluación, el TE de dibujo, que lo tengo que hacer. Eso estaría bien quitarmelo también rapidito, aunque todavía tengo que pensar la idea, porque es diseño en un personaje entero, entonces tengo que ver qué hago. y el sketchbook sí que me quedan todavía 14 páginas, que son 5 dibujos libres y 9 de perspectiva. Entonces eso lo tengo que adelantar bastante, que eso claro, se entrega todo el 16. Estaría bastante bien el sketchbook, se puede terminar el mismo 16 en clase, aún así tenerlo ya prácticamente todo o tenerlo todo hecho si es posible y el de pues antes del 16 también sabes y luego ya está'
+  const userId = randomUUID()
+  const color = {id:randomUUID(),user_id:userId,titulo:'Mi parte del trabajo de Color',estado:'pending',
+    google_task_id:'color-google',lista:'upv',fecha_planificada:'2026-12-11',
+    inicio_planificado:'2026-12-11T16:00:00Z',minutos_estimados:60,updated_at:'1'}
+  const supabaseClient = database([color])
+  supabaseClient.rpc = async (name,{amount}) => {
+    assert.equal(name,'reserve_groq_tokens')
+    assert.ok(amount > 0 && amount < 8000)
+    return {data:true}
+  }
+  const providers = []
+  const preview = await ejecutarModoPlan({mode:'plan_preview',message:mensaje},{
+    userId,supabaseClient,now:new Date('2026-12-11T07:00:00Z'),accessToken:'test',
+    env:{...env,LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'groq',GEMINI_PLAN_TIMEOUT_MS:'15',
+      GEMINI_MODEL:'gemini-3.8-flash',GROQ_MODEL:'openai/gpt-oss-120b'},
+    fetch:async (url,init) => {
+      if (['www.googleapis.com','tasks.googleapis.com'].includes(new URL(url).hostname)) {
+        assert.equal(init.method,'GET')
+        if (url.includes('calendarList')) return response({})
+        if (url.includes('users/@me/lists?')) return response({items:[{id:'upv',title:'UPV'}]})
+        assert.ok(url.includes('/lists/upv/tasks?'))
+        return response({items:[{id:color.google_task_id,title:color.titulo,status:'needsAction',due:'2026-12-11T00:00:00Z'}]})
+      }
+      if (url.includes('generativelanguage')) {
+        providers.push('gemini')
+        return new Promise((_,reject) => init.signal.addEventListener('abort',() => reject(init.signal.reason),{once:true}))
+      }
+      assert.equal(new URL(url).hostname,'api.groq.com')
+      providers.push('groq')
+      const body = JSON.parse(init.body)
+      const input = JSON.parse(body.messages[1].content)
+      assert.equal(input.mensaje,mensaje)
+      assert.equal(input.tareasPendientes[0].title,color.titulo)
+      assert.ok(!init.body.includes(color.id))
+      const task = (title,extra={}) => ({title,quantity:1,lista:'UPV',...extra})
+      const content = {replanTaskIds:[{ref:'p1',preferred_date:'12/12/2026'}],newItems:[
+        task(color.titulo),task('Enviar ficha 7',{id:'enviada'}),
+        task('Mi parte del trabajo de Historia',{preferred_date:'2026-12-12'}),
+        task('Ficha 6 del transversal',{preferred_date:'2026-12-14',dependencies:['enviada']}),
+        task('Ficha 9 del transversal',{preferred_date:'2026-12-14'}),
+        task('TE de Dibujo: diseñar el personaje',{due_date:'16/12/2026',preferred_date:'2026-12-15'}),
+        task('Sketchbook libre',{quantity:5,due_date:'2026-12-16'}),
+        task('Sketchbook perspectiva',{quantity:9,due_date:'2026-12-16'}),
+      ]}
+      return response({choices:[{message:{content:'```json\n'+JSON.stringify(content)+'\n```'}}]})
+    },
+  })
+  assert.equal(preview.status,200,JSON.stringify(preview.body.error))
+  assert.deepEqual(providers,['gemini','groq'])
+  assert.equal(preview.body.providerUsed,'groq')
+  assert.deepEqual(preview.body.questions,[])
+  assert.deepEqual(preview.body.conflicts,[])
+  const [payload,mac] = preview.body.planId.split('.')
+  assert.equal(mac,createHmac('sha256',env.GOOGLE_CLIENT_SECRET).update('jarvis:plan:v1:'+payload).digest('base64url'))
+  const {toCreate,toMove} = JSON.parse(Buffer.from(payload,'base64url')).diff
+  const dia = task => task.start.slice(0,10)
+  assert.deepEqual(toMove.map(t => [t.id,t.google_task_id,dia(t)]),[[color.id,color.google_task_id,'2026-12-12']])
+  assert.equal(toCreate.length,18)
+  assert.ok(!toCreate.some(t => /color|ficha 7/i.test(t.title)))
+  const historia = toCreate.find(t => t.title.includes('Historia'))
+  assert.equal(dia(historia),'2026-12-12')
+  assert.equal(historia.due_date,null)
+  for (const n of [6,9]) assert.equal(dia(toCreate.find(t => t.title.startsWith('Ficha '+n))),'2026-12-14')
+  for (const [prefix,count] of [['TE de Dibujo',1],['Sketchbook libre',5],['Sketchbook perspectiva',9]]) {
+    const group = toCreate.filter(t => t.title.startsWith(prefix))
+    assert.equal(group.length,count)
+    assert.ok(group.every(t => dia(t) < '2026-12-16' && t.due_date === '2026-12-16'))
+  }
+  assert.equal(supabaseClient.records[0].fecha_planificada,'2026-12-11')
+})
+
 test('plan_preview deja libres de tareas las clases del lunes 14 y martes 15 del horario UPV', async () => {
   const userId = randomUUID()
   const horario = 'Horario: Lunes-miércoles Dibujo 08:30-11:30 + Historia 12:00-14:00 | Martes-jueves Color 08:30-11:30 + Programación 12:00-14:00'
