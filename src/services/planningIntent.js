@@ -4,14 +4,27 @@ function normalizarPeticion(message) {
     .replace(/^(?:(?:me )?(?:puedes|podrias)|(?:quiero|necesito) que (?:me )?)\s+/, '')
 }
 
+const asuntoCalendario = /^(?:(?:mi|mis|el|la|los|las|un|una|de|fecha|hora|esta|este|esa|ese)\s+)*(?:citas?|eventos?|reuniones?|reunion|quedadas?|clases?|examen(?:es)?|cumpleanos|entrevistas?|recordatorios?|calendarios?)\b/
+const edicion = /^(?:reprogram|muev|mov|cambi|pas|pospon|edit|traslad|modific)\w*\s+/
+
 export function pideAccionCalendario(message) {
   if (typeof message !== 'string') return false
   const text = normalizarPeticion(message)
-  const action = /^(?:pon|mete|crea|anad|agreg|agenda|anota|apunt|program|reprogram|muev|cambi|edit|traslad|modific|borr|elimin|cancel)\w*\s+/.exec(text)
+  const action = /^(?:pon|mete|crea|anad|agreg|agenda|anota|apunt|program|reprogram|muev|mov|cambi|pas|pospon|edit|traslad|modific|borr|elimin|cancel)\w*\s+/.exec(text)
   if (!action) return false
   const request = text.slice(action[0].length)
-  return /^(?:(?:mi|mis|el|la|los|las|un|una|de|fecha|hora|esta|este)\s+)*(?:citas?|eventos?|reuniones?|reunion|calendarios?)\b/.test(request) ||
-    /\b(?:al|en(?: mi| el)?) calendario\b/.test(request.replace(/\s+/g,' '))
+  const horaConcreta = /\ba las?\s+\d{1,2}[:.]\d{2}\b/.test(request)
+  const tareaExplicita = /^(?:(?:la|las|mi|mis|esa|esta|una)\s+)*(?:tareas?|subtareas?|entregas?|listas?)\b/.test(request)
+  return asuntoCalendario.test(request) ||
+    /\b(?:al|en(?: mi| el)?) calendario\b/.test(request.replace(/\s+/g,' ')) ||
+    (edicion.test(text) && horaConcreta && !tareaExplicita)
+}
+
+export function pideEditarEvento(message) {
+  if (!pideAccionCalendario(message)) return false
+  const text = normalizarPeticion(message)
+  return edicion.test(text) &&
+    !/^\w+\s+(?:(?:el|mi|este|un)\s+)?calendario\b/.test(text)
 }
 
 export function pideCrearEvento(message) {

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {pidePlanificacion} from '../src/services/planningIntent.js'
+import {pideEditarEvento,pidePlanificacion} from '../src/services/planningIntent.js'
 
 test('órdenes de planificar y dictados con varias entregas', () => {
   for (const text of ['Planifica mis tareas', 'Replanifica lo pendiente', '¿Puedes reprogramar mi semana?',
@@ -16,4 +16,15 @@ test('consultas y acciones puntuales conservan la ruta rápida', () => {
     'Consulta las actividades de Strava de ayer y hoy', 'Necesito comprar una carpeta mañana, unos 30 minutos']) {
     assert.equal(pidePlanificacion(text),false,text)
   }
+})
+
+test('las órdenes de reprogramar citas usan la edición de Calendar', () => {
+  for (const text of ['Mueve la quedada con los de clase al jueves','Cambia la quedada al día 20',
+    'Pasa Dentista a las 19:00','Reprograma la reunión para mañana']) {
+    assert.equal(pideEditarEvento(text),true,text)
+    assert.equal(pidePlanificacion(text),false,text)
+  }
+  assert.equal(pideEditarEvento('Mueve la tarea Lavar la ropa al jueves'),false)
+  assert.equal(pideEditarEvento('Pasa la tarea Lavar la ropa a las 19:00'),false)
+  assert.equal(pideEditarEvento('¿Qué eventos tengo el jueves?'),false)
 })

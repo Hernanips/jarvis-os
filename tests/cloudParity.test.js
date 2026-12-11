@@ -275,6 +275,85 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
     assert.equal(writes.length,3)
   })
 
+  await t.test('reprogramar la quedada busca por título y conserva el horario o la fecha originales', async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-11T12:00:00+01:00')})
+    const title = 'Quedada con los de clase'
+    const event = {id:'quedada-original',summary:title,etag:'"v1"',
+      start:{dateTime:'2026-12-15T17:00:00+01:00',timeZone:'Europe/Madrid'},
+      end:{dateTime:'2026-12-15T21:00:00+01:00',timeZone:'Europe/Madrid'}}
+    const unrelated = {...event,id:'otro',summary:'Examen de matemáticas'}
+    const searches = [], writes = []
+    let duplicate = false
+    t.mock.method(supabase,'from',name => {
+      assert.equal(name,'chat_messages')
+      return {insert:async () => ({error:null})}
+    })
+    t.mock.method(globalThis,'fetch',async (input,init) => {
+      const {hostname,pathname,searchParams} = new URL(input)
+      if (hostname === 'generativelanguage.googleapis.com') {
+        const request = JSON.parse(init.body)
+        assert.deepEqual(request.tools[0].functionDeclarations.map(tool => tool.name),['editar_evento'])
+        assert.match(request.systemInstruction.parts[0].text,/Fecha de Madrid: 2026-12-11/)
+        const message = request.contents[0].parts[0].text
+        return geminiCall('editar_evento',{
+          search_title:message.includes('inexistente') ? 'Quedada inexistente' : duplicate ? title : 'quedada de clase',
+          start_time:message.includes('19:00') ? '2026-12-11T19:00' : '2026-12-17T09:00',
+          end_time:'2026-12-17T10:00',calendar_name:'Académico',
+        })
+      }
+      assert.equal(hostname,'www.googleapis.com')
+      if (pathname.endsWith('/calendarList')) return Response.json({items:[
+        {id:'personal',summary:'Personal',primary:true,accessRole:'owner'},
+        {id:'academic',summary:'Académico',accessRole:'writer'},
+        {id:'read-only',summary:'Compartido',accessRole:'reader'},
+      ]})
+      if (init.method === 'PATCH') {
+        assert.equal(pathname,'/calendar/v3/calendars/personal/events/quedada-original')
+        assert.equal(init.headers['If-Match'],'"v1"')
+        const patch = JSON.parse(init.body)
+        writes.push(patch)
+        return Response.json({...event,...patch})
+      }
+      assert.match(pathname,/\/calendars\/(personal|academic)\/events$/)
+      assert.ok(searchParams.has('q'),'La búsqueda del evento debe filtrar por título')
+      searches.push(searchParams.get('q'))
+      if (pathname.includes('/personal/')) {
+        return Response.json(searchParams.has('pageToken') ? {items:[event]} : {items:[unrelated],nextPageToken:'next'})
+      }
+      return Response.json({items:duplicate ? [{...event,id:'quedada-otra',
+        start:{dateTime:'2026-12-16T18:00:00+01:00'},end:{dateTime:'2026-12-16T20:00:00+01:00'}}] : [unrelated]})
+    })
+
+    const dateOnly = await send({message:'Mueve la quedada con los de clase al jueves'})
+    assert.equal(dateOnly.status,200)
+    assert.match(dateOnly.reply,/Quedada con los de clase.*2026-12-17 de 17:00 a 21:00.*Personal/)
+    assert.match(dateOnly.actions[0].label,/2026-12-17T17:00/)
+    assert.equal(writes.length,1)
+    assert.deepEqual(writes[0],{
+      start:{dateTime:'2026-12-17T17:00:00.000+01:00',timeZone:'Europe/Madrid'},
+      end:{dateTime:'2026-12-17T21:00:00.000+01:00',timeZone:'Europe/Madrid'},
+    })
+    assert.deepEqual(searches,['quedada','quedada','quedada'])
+
+    const hourOnly = await send({message:'Pasa la quedada con los de clase a las 19:00'})
+    assert.match(hourOnly.reply,/2026-12-15 de 19:00 a 23:00.*Personal/)
+    assert.equal(writes.length,2)
+    assert.match(writes[1].start.dateTime,/^2026-12-15T19:00/)
+    assert.match(writes[1].end.dateTime,/^2026-12-15T23:00/)
+
+    const absent = await send({message:'Reprograma la quedada inexistente al jueves'})
+    assert.match(absent.reply,/No encontré un evento/)
+    assert.deepEqual(absent.actions,[])
+    duplicate = true
+    const ambiguous = await send({message:'Cambia la quedada con los de clase al día 2026-12-17'})
+    assert.match(ambiguous.reply,/¿Cuál quieres mover\?/)
+    assert.match(ambiguous.reply,/2026-12-15 de 17:00 a 21:00 · Personal/)
+    assert.match(ambiguous.reply,/2026-12-16 de 18:00 a 20:00 · Académico/)
+    assert.doesNotMatch(ambiguous.reply,/Examen de matemáticas/)
+    assert.deepEqual(ambiguous.actions,[])
+    assert.equal(writes.length,2)
+  })
+
   await t.test('el chat de nutrición usa Groq si Gemini falla al escoger la consulta', async t => {
     const calls = []
     t.mock.method(supabase,'from',name => {

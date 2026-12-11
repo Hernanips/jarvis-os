@@ -4,7 +4,7 @@ import { ejecutarHerramienta, mensajeErrorUsuario } from '../src/services/execut
 import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/services/stravaApi.js';
 import { contextoChatStrava, detectarConsultaStrava } from '../src/services/stravaInsights.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
-import { pideAccionCalendario, pideCrearEvento, pidePlanificacion } from '../src/services/planningIntent.js';
+import { pideAccionCalendario, pideCrearEvento, pideEditarEvento, pidePlanificacion } from '../src/services/planningIntent.js';
 import { borradorEventoNuevo, esRespuestaEventoPendiente } from '../src/services/googleApi.js';
 import { confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
 import {
@@ -292,7 +292,7 @@ function extraerRecibos(nombre, args, res) {
     return [{ type: 'CALENDAR', label: (res.titulo || args.title) + ' · ' + (res.inicio || args.start_time) }];
   }
   if (nombre === 'editar_evento') {
-    return [{ type: 'CALENDAR', label: 'Editado: ' + (args.new_title || args.search_title) }];
+    return [{type:'CALENDAR',label:'Editado: ' + (res.titulo || args.new_title || args.search_title) + (res.inicio ? ' · ' + res.inicio : '')}];
   }
   if (nombre === 'borrar_evento') {
     return [{ type: 'CALENDAR', label: 'Borrado: ' + args.title }];
@@ -414,6 +414,7 @@ export default async function handler(req, res) {
       const memoriaChat = !body.mode && !body.syncTokenOnly && pideMemoria(body.message);
       const accionCalendario = !body.mode && pideAccionCalendario(body.message);
       const crearEvento = accionCalendario && pideCrearEvento(body.message);
+      const editarEvento = accionCalendario && pideEditarEvento(body.message);
       const analizarNota = !body.mode && pideSintesisNota(body.message);
       const receta = !body.mode && consultaReceta(body.message);
       const tipoReferencia = !body.mode && !accionCalendario && !receta && tipoReferenciaRapida(body.message);
@@ -511,7 +512,7 @@ export default async function handler(req, res) {
           consultarNotaAnterior ? {titulo:referencia.titulo,carpeta:referencia.carpeta} : null;
         let declaraciones = filtrarHerramientas(message)[0].functionDeclarations;
         if (peticionCalendario) declaraciones = assistantTools[0].functionDeclarations.filter(f =>
-          peticionEventoNuevo ? f.name === 'crear_evento' : /calendario|evento/.test(f.name));
+          peticionEventoNuevo ? f.name === 'crear_evento' : editarEvento ? f.name === 'editar_evento' : /calendario|evento/.test(f.name));
         else if (analizarNota) declaraciones = declaraciones.filter(f => f.name === 'leer_nota_drive');
         else if (referencia?.tipo === 'tarea') {
           const accion = /^(?:borr|elimin|quit|suprim)\w*\b/.test(claveMemoria(message)) ? 'borrar_tarea' : 'editar_tarea';
@@ -563,7 +564,7 @@ export default async function handler(req, res) {
         }
         const result = call ? await ejecutarHerramienta(call.name,args,userId,
           catalogo?._newGoogleAccessToken || googleToken,googleRefreshToken,
-          {mensaje:message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,borradorEvento,
+          {mensaje:message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,borradorEvento,editarEvento,
             notaExacta:!receta && (analizarNota || consultarNotaAnterior),tareaExacta:referencia?.tipo === 'tarea'}) : null;
         const actions = result ? extraerRecibos(call.name,args,result) : [];
         const docs = result?._docPreview ? [result._docPreview] : [];

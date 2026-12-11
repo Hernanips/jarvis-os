@@ -1,6 +1,7 @@
 import { supabase } from '../config/clients.js';
 import { reconciliarDesdeGoogle } from './tasksSync.js';
 import { leerPaginasGoogle, rutaMovimientoTarea } from './googleTasksAdapter.js';
+import { instant, isoEnZona } from './googleCalendarAdapter.js';
 
 const CAL_BASE = 'https://www.googleapis.com/calendar/v3';
 const TASKS_BASE = 'https://www.googleapis.com/tasks/v1';
@@ -14,13 +15,15 @@ function normalizar(texto) {
     .trim();
 }
 
-function calendarioMencionado(mensaje, nombres) {
+function calendarioMencionado(mensaje, nombres, soloDestino = false) {
   for (const turno of String(mensaje ?? '').split(/\r?\n/).reverse()) {
-    const destino = [...turno.matchAll(/\b(?:en|al|a)\s+(?:(?:el|mi)\s+)?calendario\s+(?!que\b|el\b|para\b|hoy\b|mañana\b)(?:«([^»]+)»|"([^"]+)"|([^,.!?]+?)(?=\s+(?:que|el|para|a las|hoy|mañana|al calendario)\b|[,.!?]|$))/giu)].at(-1);
+    const destino = [...turno.matchAll(/\b(?:en|al|a)\s+(?:(?:el|mi|otro)\s+)?calendario\s+(?!que\b|el\b|para\b|hoy\b|mañana\b)(?:«([^»]+)»|"([^"]+)"|([^,.!?]+?)(?=\s+(?:que|el|para|a las|hoy|mañana|al calendario)\b|[,.!?]|$))/giu)]
+      .filter(coincidencia => !soloDestino || !/^en\s/i.test(coincidencia[0])).at(-1);
     const nombre = (destino?.[1] ?? destino?.[2] ?? destino?.[3])?.trim();
     if (nombre) return nombre;
-    const frase = ' ' + normalizar(turno).replace(/[^\p{L}\p{N}]+/gu,' ').replace(/\b(?:en|a) (?:el|la|mi) /g,' en ').trim() + ' ';
-    const directos = nombres.filter(cal => frase.includes(' en ' + normalizar(cal) + ' ') || frase.includes(' a ' + normalizar(cal) + ' '));
+    const frase = ' ' + normalizar(turno).replace(/[^\p{L}\p{N}]+/gu,' ').replace(/\b(en|a) (?:el|la|mi) /g,'$1 ').trim() + ' ';
+    const preposiciones = soloDestino ? ['a','al'] : ['en','a','al'];
+    const directos = nombres.filter(cal => preposiciones.some(prep => frase.includes(` ${prep} ${normalizar(cal)} `)));
     if (directos.length === 1) return directos[0];
     if (directos.length > 1) return '';
   }
@@ -112,6 +115,78 @@ export function borradorEventoNuevo(mensaje, calendarios = []) {
   }
   return {pregunta,calendario,horario};
 }
+
+const diasSemana = ['domingo','lunes','martes','miercoles','jueves','viernes','sabado'];
+const fechaIso = /^\d{4}-\d{2}-\d{2}$/;
+const destinoFecha = /\b(?:al|para(?: el)?|a(?: el)?|el)\s+(?:(?:dia|este|proximo)\s+)?(\d{4}-\d{2}-\d{2}|lunes|martes|miercoles|jueves|viernes|sabado|domingo|pasado manana|manana|hoy|\d{1,2})(?=[\s,.!?]|$)/g;
+const milisegundosDia = 86400000;
+
+function moverFechaCivil(fecha, dias) {
+  return new Date(Date.parse(fecha + 'T00:00:00Z') + dias * milisegundosDia).toISOString().slice(0,10);
+}
+
+function pistasEdicionEvento(mensaje) {
+  const texto = normalizar(mensaje);
+  const mencionado = [...texto.matchAll(destinoFecha)].at(-1);
+  const palabra = mencionado?.[1] ?? '';
+  const despues = mencionado ? texto.slice(mencionado.index + mencionado[0].length) : '';
+  const hoy = isoEnZona(Date.now()).slice(0,10);
+  const indiceDia = diasSemana.indexOf(palabra);
+  const calificador = indiceDia >= 0 ? /^\s+\d{1,2}(?![\d:])(?:\s+de\s+[a-z]+(?:\s+de\s+\d{4})?)?/.exec(despues)?.[0] : null;
+  let fecha;
+  if (fechaIso.test(palabra)) fecha = palabra;
+  else if (indiceDia >= 0 && !calificador) {
+    const diferencia = (indiceDia - new Date(hoy + 'T00:00:00Z').getUTCDay() + 7) % 7;
+    fecha = moverFechaCivil(hoy,diferencia || (/\bproximo\b/.test(mencionado[0]) ? 7 : 0));
+  } else if (['hoy','manana','pasado manana'].includes(palabra)) {
+    fecha = moverFechaCivil(hoy,['hoy','manana','pasado manana'].indexOf(palabra));
+  }
+  const tramo = mencionado ? despues.slice(calificador?.length ?? 0) : texto;
+  const franja = /\b(?:por la|de la) (manana|tarde|noche)\b/.exec(tramo)?.[1];
+  const horario = horarioEvento(tramo,franja);
+  const rangoConfirmado = rangoHoras.test(tramo);
+  return {fecha,mencionaFecha:Boolean(mencionado),hora:horario?.inicio,
+    fin:rangoConfirmado ? horario?.fin : null,diaSiguiente:rangoConfirmado && horario?.terminaAlDiaSiguiente};
+}
+
+function franjaEvento({start,end}, zona) {
+  if (start?.date) return `${start.date} (todo el día)`;
+  if (!start?.dateTime || !end?.dateTime) return '';
+  const inicio = isoEnZona(instant(start.dateTime,zona),zona);
+  const fin = isoEnZona(instant(end.dateTime,zona),zona);
+  return `${inicio.slice(0,10)} de ${inicio.slice(11,16)} a ${fin.slice(11,16)}` +
+    (inicio.slice(0,10) === fin.slice(0,10) ? '' : ` del ${fin.slice(0,10)}`);
+}
+
+function nuevosHorariosEvento(evento, args, zona, pistas) {
+  const inicioModelo = String(args.start_time ?? '');
+  const fechaModelo = /^(\d{4}-\d{2}-\d{2})(?:T|$)/.exec(inicioModelo)?.[1];
+  const horaModelo = /^(?:\d{4}-\d{2}-\d{2}T)?(\d{2}:\d{2}(?::\d{2})?)/.exec(inicioModelo)?.[1];
+  const fecha = pistas.fecha || (pistas.mencionaFecha || !pistas.hora ? fechaModelo : null);
+  const hora = pistas.hora || (!pistas.mencionaFecha ? horaModelo : null);
+  const finPedido = pistas.fin ?? (!pistas.mencionaFecha && !pistas.hora ? args.end_time : null);
+  if ((pistas.mencionaFecha && !fecha) || (inicioModelo && !fecha && !hora)) throw new RangeError('Fecha u hora de destino inválida');
+  if (fecha && moverFechaCivil(fecha,0) !== fecha) throw new RangeError('Fecha de destino inválida');
+  if (!fecha && !hora && !finPedido) return {};
+  const fechaFin = dia => pistas.diaSiguiente ? moverFechaCivil(dia,1) : dia;
+  if (evento.start?.date && !hora) {
+    const dias = (Date.parse(evento.end.date) - Date.parse(evento.start.date)) / milisegundosDia;
+    return {start:{date:fecha},end:{date:moverFechaCivil(fecha,dias)}};
+  }
+  const anterior = instant(evento.start?.dateTime ?? evento.start?.date,zona);
+  const inicioLocal = isoEnZona(anterior,zona);
+  const dia = fecha ?? inicioLocal.slice(0,10);
+  const inicio = instant(`${dia}T${hora ?? inicioLocal.slice(11,23)}`,zona);
+  if (evento.start.date && !finPedido) throw new RangeError('Un evento de día completo necesita una franja nueva');
+  const fin = finPedido ? instant(String(finPedido).includes('T') ? finPedido : `${fechaFin(dia)}T${finPedido}`,zona) :
+    inicio + (instant(evento.end?.dateTime,evento.end?.timeZone ?? zona) - anterior);
+  if (fin <= inicio) throw new RangeError('La hora de fin debe ser posterior al inicio');
+  return {start:{dateTime:isoEnZona(inicio,zona),timeZone:zona},end:{dateTime:isoEnZona(fin,zona),timeZone:zona}};
+}
+
+const palabrasTituloEvento = new Set(['a','al','con','de','del','el','en','la','las','los','mi','mis','para','por','un','una','y']);
+const claveEvento = titulo => normalizar(titulo).replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+const palabrasEvento = titulo => [...new Set(claveEvento(titulo).split(/\s+/).filter(p => p && !palabrasTituloEvento.has(p)))];
 
 function limpiarTituloBusqueda(texto) {
   return normalizar(
@@ -482,24 +557,36 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       return elegirMejorCoincidencia(cargasTodas.flat(), query, listaPrefId);
     }
 
-    async function buscarEventoEnTodos(nombreBuscado) {
-      const query = normalizar(nombreBuscado);
+    async function buscarEventosEnTodos(nombreBuscado, {fecha, calendario} = {}) {
+      const titulo = claveEvento(nombreBuscado);
+      const palabras = palabrasEvento(nombreBuscado);
+      const termino = [...palabras].sort((a,b) => b.length - a.length)[0];
+      if (!termino) return [];
       const timeMin = new Date(Date.now() - 180 * 86400000).toISOString();
       const timeMax = new Date(Date.now() + 550 * 86400000).toISOString();
+      const origenes = calendario ? misCalendarios.filter(cal => [cal.summary,cal.summaryOverride].some(label =>
+        label && claveEvento(label) === claveEvento(calendario))) : misCalendarios;
 
       const resultados = await Promise.all(
-        misCalendarios.map(async (cal) => {
+        origenes.map(async (cal) => {
           const eventos = await calendarioPaginas(`/calendars/${encodeURIComponent(cal.id)}/events`,
-            {q:nombreBuscado,timeMin,timeMax,singleEvents:'true'});
-          const match = eventos.find(ev => {
-            const sum = normalizar(ev.summary);
-            return sum && (sum.includes(query) || query.includes(sum));
+            {q:termino,timeMin,timeMax,singleEvents:'true',fields:'nextPageToken,items(id,summary,start,end,status,recurringEventId,etag)'});
+          return eventos.flatMap(ev => {
+            if (!ev.id || ev.status === 'cancelled') return [];
+            const exacto = claveEvento(ev.summary) === titulo;
+            const palabrasTitulo = palabrasEvento(ev.summary);
+            if (!exacto && !palabras.every(palabra => palabrasTitulo.includes(palabra))) return [];
+            const zona = ev.start?.timeZone || cal.timeZone || 'Europe/Madrid';
+            const fechaEvento = ev.start?.date || (ev.start?.dateTime && isoEnZona(instant(ev.start.dateTime,zona),zona).slice(0,10));
+            if (fecha && fecha !== fechaEvento) return [];
+            return [{evento:ev,calendario:cal,zona,exacto}];
           });
-          return match ? { evento: match, calendario: cal } : null;
         })
       );
 
-      return resultados.find(Boolean) || null;
+      const coincidencias = resultados.flat();
+      const exactas = coincidencias.filter(item => item.exacto);
+      return exactas.length ? exactas : coincidencias;
     }
 
     function construirRRULE(tipo, intervalo, diasSemanaStr) {
@@ -750,32 +837,31 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     }
 
     if (accion === 'editar_evento') {
-      const destino = destinoPedido(args.calendar_name);
+      const destino = contexto.editarEvento ? calendarioMencionado(contexto.mensaje,nombresEditables,true) : destinoPedido(args.calendar_name);
       const nuevoCal = destino ? buscarCalendarioPorNombre(destino) : null;
       if (destino && !nuevoCal) return aclararCalendario(destino);
-      const encontrado = await buscarEventoEnTodos(args.search_title);
-      if (!encontrado) return { ok: false, error: 'Evento no encontrado' };
+      const coincidencias = await buscarEventosEnTodos(args.search_title,{fecha:args.search_date,calendario:args.search_calendar});
+      if (!coincidencias.length) return {ok:false,error:`No encontré un evento que coincida con «${args.search_title || ''}».`};
+      if (coincidencias.length > 1) {
+        const opciones = coincidencias.map(({evento,calendario,zona}) =>
+          `• ${evento.summary} · ${franjaEvento(evento,zona)} · ${nombreCalendario(calendario)}`);
+        return {ok:false,requiere_confirmacion:true,error:'Encontré varios eventos que coinciden. ¿Cuál quieres mover? Indica su fecha y calendario.\n\n' + opciones.join('\n')};
+      }
 
-      let { evento: ev, calendario: calActual } = encontrado;
+      let [{evento:ev,calendario:calActual,zona}] = coincidencias;
       const patch = {};
 
       if (args.new_title) patch.summary = args.new_title;
       if (args.description !== undefined) patch.description = args.description;
       if (args.location !== undefined) patch.location = args.location;
 
-      if (args.start_time) {
-        const esTodoElDia = !String(args.start_time).includes('T');
-        patch.start = formatearFechaHoraEvento(args.start_time, false);
-        if (esTodoElDia) {
-          patch.end = formatearFechaHoraEvento(args.start_time, true);
-        } else if (args.end_time) {
-          patch.end = formatearFechaHoraEvento(args.end_time, false);
-        } else {
-          const [fechaP, horaP] = String(args.start_time).split('T');
-          const [hh, mm] = (horaP || '09:00').split(':').map(Number);
-          const hFin = String((hh + 1) % 24).padStart(2, '0');
-          patch.end = formatearFechaHoraEvento(`${fechaP}T${hFin}:${String(mm || 0).padStart(2, '0')}`, false);
-        }
+      try {
+        Object.assign(patch,nuevosHorariosEvento(ev,args,zona,contexto.editarEvento ? pistasEdicionEvento(contexto.mensaje) : {}));
+      } catch (error) {
+        if (!(error instanceof RangeError || error instanceof TypeError)) throw error;
+        return {ok:false,requiere_confirmacion:true,error:ev.start?.date ?
+          'El evento actual dura todo el día. Confirma la nueva fecha o indica la hora de inicio y la de fin.' :
+          'No pude determinar un horario válido para el cambio. ¿Puedes confirmar la nueva fecha o la hora?'};
       }
 
       if (args.reminder_minutes !== undefined) {
@@ -788,10 +874,19 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         }
       }
 
-      const actualizado = Object.keys(patch).length ? await gFetch(
-        `${CAL_BASE}/calendars/${encodeURIComponent(calActual.id)}/events/${encodeURIComponent(ev.id)}`,
-        { method: 'PATCH', body: JSON.stringify(patch) }
-      ) : ev;
+      if (!Object.keys(patch).length && (!nuevoCal || nuevoCal.id === calActual.id)) {
+        return {ok:false,requiere_confirmacion:true,error:`¿Qué fecha, hora o calendario quieres para «${ev.summary}»?`};
+      }
+      let actualizado = ev;
+      if (Object.keys(patch).length) {
+        try {
+          actualizado = await gFetch(`${CAL_BASE}/calendars/${encodeURIComponent(calActual.id)}/events/${encodeURIComponent(ev.id)}`,
+            {method:'PATCH',body:JSON.stringify(patch),...(ev.etag && {headers:{'If-Match':ev.etag}})});
+        } catch (error) {
+          if (error.status !== 412) throw error;
+          return {ok:false,error:'El evento cambió mientras lo preparaba. Vuelve a pedir el cambio para usar su horario actual.'};
+        }
+      }
 
       if (nuevoCal && nuevoCal.id !== calActual.id) {
         await gFetch(
@@ -801,15 +896,19 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         calActual = nuevoCal;
       }
 
+      const resultado = {...ev,...patch,...actualizado};
+      const franja = franjaEvento(resultado,zona);
       return {
         ok: true,
         _newGoogleAccessToken: tokenRenovadoEnEstaLlamada,
-        mensaje: `Evento "${actualizado.summary}" actualizado en "${calActual.summaryOverride || calActual.summary}"`
+        titulo:resultado.summary,
+        inicio:resultado.start?.dateTime ?? resultado.start?.date,
+        mensaje: `Evento «${resultado.summary}» actualizado${franja ? ` el ${franja}` : ''} en «${nombreCalendario(calActual)}».`
       };
     }
 
     if (accion === 'borrar_evento') {
-      const encontrado = await buscarEventoEnTodos(args.title);
+      const [encontrado] = await buscarEventosEnTodos(args.title);
       if (!encontrado) return { ok: false, error: 'Evento no encontrado' };
       const { evento: ev, calendario: cal } = encontrado;
       const targetId = args.delete_series && ev.recurringEventId ? ev.recurringEventId : ev.id;

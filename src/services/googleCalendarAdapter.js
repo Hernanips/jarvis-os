@@ -9,7 +9,7 @@ function offsetAt(time, zone) {
   return parts.find(p => p.type === 'timeZoneName').value.slice(3) || '+00:00'
 }
 
-function instant(value, zone = madrid) {
+export function instant(value, zone = madrid) {
   if (typeof value !== 'string') throw new TypeError('Falta fecha de Calendar')
   const wall = /^\d{4}-\d{2}-\d{2}$/.test(value) ? value + 'T00:00:00' : value
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?$/.test(wall)) {
@@ -30,8 +30,8 @@ function instant(value, zone = madrid) {
   throw new RangeError('Fecha de Calendar inválida o inexistente')
 }
 
-function madridIso(time) {
-  const offset = offsetAt(time, madrid)
+export function isoEnZona(time, zone = madrid) {
+  const offset = offsetAt(time, zone)
   const minutes = Number(offset.slice(1, 3)) * 60 + Number(offset.slice(4))
   const local = time + (offset[0] === '+' ? minutes : -minutes) * 60000
   return new Date(local).toISOString().slice(0, -1) + offset
@@ -161,7 +161,7 @@ export function crearGoogleCalendarAdapter({userId, supabaseClient, accessToken,
       if (previous && interval[0] <= previous[1]) previous[1] = Math.max(previous[1], interval[1])
       else merged.push(interval)
     }
-    return merged.map(([start,end]) => ({start:madridIso(start), end:madridIso(end)}))
+    return merged.map(([start,end]) => ({start:isoEnZona(start), end:isoEnZona(end)}))
   }
   return {leerBloquesOcupados}
 }

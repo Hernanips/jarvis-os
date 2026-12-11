@@ -68,13 +68,15 @@ export const assistantTools = [
         parameters: {
           type: Type.OBJECT,
           properties: {
-            search_title: { type: Type.STRING, description: 'Nombre actual del evento a buscar' },
+            search_title: { type: Type.STRING, description: 'Título actual del evento, sin incluir su nueva fecha ni hora' },
+            search_date: { type: Type.STRING, description: 'Fecha original YYYY-MM-DD, solo si el usuario la indica para identificar el evento' },
+            search_calendar: { type: Type.STRING, description: 'Calendario original, solo si el usuario lo indica para identificar el evento' },
             new_title: { type: Type.STRING, description: 'Nuevo título' },
             calendar_name: { type: Type.STRING, description: 'Nombre del calendario de destino si el usuario pide mover el evento de calendario' },
             description: { type: Type.STRING, description: 'Nueva descripción o notas del evento' },
             location: { type: Type.STRING, description: 'Nueva ubicación' },
-            start_time: { type: Type.STRING, description: 'Nuevo inicio YYYY-MM-DDTHH:mm o YYYY-MM-DD' },
-            end_time: { type: Type.STRING, description: 'Nuevo fin YYYY-MM-DDTHH:mm' },
+            start_time: { type: Type.STRING, description: 'Nueva fecha YYYY-MM-DD si solo cambia el día, HH:mm si solo cambia la hora, o YYYY-MM-DDTHH:mm si cambian ambos' },
+            end_time: { type: Type.STRING, description: 'Nuevo fin YYYY-MM-DDTHH:mm o HH:mm, solo si el usuario especifica un fin' },
             reminder_minutes: { type: Type.NUMBER, description: 'Nuevos minutos antes para el recordatorio' }
           },
           required: ['search_title']
