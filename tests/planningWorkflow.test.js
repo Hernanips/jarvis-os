@@ -30,7 +30,8 @@ function scenario({newItems = [item], dudas_criticas = []} = {}) {
         assert.doesNotMatch(body, /Historia|PRIVADO|obsoleta/)
         assert.match(body, /Inglés/)
         if (new URL(url).hostname === 'generativelanguage.googleapis.com') return {ok:false, status:429}
-        return {ok:true, json:async () => ({choices:[{message:{content:JSON.stringify({newItems, dudas_criticas, replanTaskIds:[rows[1].id]})}}]})}
+        assert.ok(!body.includes(rows[1].id))
+        return {ok:true, json:async () => ({choices:[{message:{content:JSON.stringify({newItems, dudas_criticas, replanTaskIds:['p1']})}}]})}
       },
     },
     async ejecutarAccionGoogleFn(action, args) {

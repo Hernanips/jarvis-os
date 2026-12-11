@@ -8,15 +8,19 @@ const env = {LLM_PRIMARY_PROVIDER: 'gemini', LLM_FALLBACK_PROVIDER: 'groq',
   GEMINI_MODEL: 'mock-primary', GROQ_MODEL: 'mock-backup', GEMINI_API_KEY: 'key-one', GROQ_API_KEY: 'key-two'}
 const mensaje = 'Reprograma Repasar antes de mis dos ejercicios de historia de diez minutos cada uno.'
 const secret = 'dato-privado-de-prueba'
+const pendingId = 'c0d0e0f0-1234-4123-a000-123456789012'
+const completedId = '11111111-1234-4234-a000-123456789012'
 const context = {now, historial: [secret], tokens: {refresh: secret}, drive: [{notes: secret}], peso: secret,
   tablaCalendario: '- 2026-12-09 = miércoles (HOY)\n' + secret,
   busyBlocks: [{start: '2026-12-09T09:00:00+01:00', end: '2026-12-09T10:00:00+01:00', title: secret}],
-  existingTasks: [{id:'otra', status:'pending', title:'Repasar', estimated_minutes_per_unit:10, notes:secret},
-    {id:'hecha', status:'completed', title:secret}],
+  existingTasks: [{id:pendingId, status:'pending', title:'Repasar', estimated_minutes_per_unit:10, notes:secret},
+    {id:completedId, status:'completed', title:'Repasar ya completada'}],
+  memorias: [{title:'Historia', details:[' • Nota:  Repasar    Historia el sábado. ', 'Repasar Historia el sábado.']}],
   config: {cutoff: '21:00', informe: secret}}
 const extraction = {newItems: [{id:'ejercicio', title:'Ejercicio de historia', quantity:2,
   estimated_minutes_per_unit:10, estimated:false, due_date:'2026-12-10', preferred_date:null,
-  priority:'medium', lista:null, asignatura:null, dependencies:['otra']}], replanTaskIds:['otra'], dudas_criticas:[]}
+  priority:'medium', lista:null, asignatura:null, dependencies:['p1']}], replanTaskIds:['p1'], dudas_criticas:[]}
+const normalizedItems = [{...extraction.newItems[0],dependencies:[pendingId]}]
 const answer = (provider, content = extraction) => ({ok:true, json: async () => provider === 'gemini' ?
   {candidates:[{content:{parts:[{text:JSON.stringify(content)}]}}]} :
   {choices:[{message:{content:JSON.stringify(content)}}]}})
@@ -26,7 +30,7 @@ test('proyecta únicamente los campos permitidos en todos los niveles', () => {
   assert.ok(!JSON.stringify(clean).includes(secret))
   assert.deepEqual(clean.tablaCalendario, ['2026-12-09'])
   assert.deepEqual(clean.busyBlocks, [{start:context.busyBlocks[0].start, end:context.busyBlocks[0].end}])
-  assert.deepEqual(clean.tareasPendientes, [{id:'otra',title:'Repasar',lista:null,due_date:null,preferred_date:null}])
+  assert.deepEqual(clean.tareasPendientes, [{title:'Repasar',lista:null,due_date:null,preferred_date:null}])
   assert.deepEqual(clean.config, {cutoff:'21:00'})
 })
 
@@ -37,14 +41,19 @@ test('la extracción de Gemini se pasa directamente a planTasks', async () => {
     assert.match(url, /mock-primary:generateContent$/)
     assert.equal(init.headers['x-goog-api-key'], env.GEMINI_API_KEY)
     assert.ok(!init.body.includes(secret))
+    for (const value of [pendingId,completedId,'Repasar ya completada','busyBlocks']) assert.ok(!init.body.includes(value))
+    const data = JSON.parse(JSON.parse(init.body).contents[0].parts[0].text)
+    assert.deepEqual(data.tareasPendientes,[{title:'Repasar',lista:null,due_date:null,preferred_date:null}])
+    assert.deepEqual(data.memoriaPlanificacion,['Repasar Historia el sábado.'])
     return answer('gemini')
   }})
   assert.equal(calls, 1)
-  assert.deepEqual(result.newItems, extraction.newItems)
+  assert.deepEqual(result.newItems, normalizedItems)
+  assert.deepEqual(result.replanTaskIds,[pendingId])
   const diff = planTasks(result)
   assert.equal(diff.toCreate.length, 2)
   assert.deepEqual(diff.conflicts, [])
-  assert.equal(diff.unchanged[0].id, 'hecha')
+  assert.equal(diff.unchanged[0].id, completedId)
   assert.ok(diff.toCreate.every(r => r.start >= diff.toMove[0].end))
 })
 
@@ -138,10 +147,30 @@ for (const cause of ['502','timeout','network']) {
       return answer('groq')
     }})
     assert.equal(calls, 2)
-    assert.deepEqual(result.newItems, extraction.newItems)
+    assert.deepEqual(result.newItems, normalizedItems)
     if (cause === 'timeout') assert.ok(firstSignal.aborted)
   })
 }
+
+test('el timeout de Gemini principal da paso a Lite antes de Groq', async () => {
+  const calls = []
+  let firstSignal
+  const result = await extraerPlanificacion(mensaje,context,{
+    env:{...env,GEMINI_LITE_MODEL:'models/lite',GEMINI_PLAN_TIMEOUT_MS:'15',GEMINI_LITE_PLAN_TIMEOUT_MS:'1000'},
+    fetch:async (url,init) => {
+      calls.push(url.split('/').at(-1))
+      if (calls.length === 1) {
+        firstSignal = init.signal
+        return new Promise(() => {})
+      }
+      assert.ok(firstSignal.aborted)
+      return answer('gemini')
+    },
+  })
+  assert.deepEqual(calls,['mock-primary:generateContent','lite:generateContent'])
+  assert.equal(result.providerUsed,'gemini')
+  assert.equal(planTasks(result).toCreate.length,2)
+})
 
 test('dos fallos devuelven diagnósticos sin filtrar excepciones de red', async () => {
   let calls = 0
@@ -165,8 +194,10 @@ test('GPT-OSS usa el contrato JSON estricto y conserva solo el diagnóstico sane
         failed_generation:secret}}, {status:400})
     },
   })
-  assert.deepEqual(Object.keys(body).sort(),['max_completion_tokens','messages','model','response_format'])
+  assert.deepEqual(Object.keys(body).sort(),['max_completion_tokens','messages','model','reasoning_effort','response_format'])
   assert.equal(body.model,'openai/gpt-oss-120b')
+  assert.equal(body.reasoning_effort,'low')
+  assert.equal(body.max_completion_tokens,4096)
   assert.match(body.messages[0].content,/JSON/)
   assert.equal(body.response_format.type,'json_schema')
   const {strict,schema} = body.response_format.json_schema
@@ -175,7 +206,7 @@ test('GPT-OSS usa el contrato JSON estricto y conserva solo el diagnóstico sane
     assert.equal(object.additionalProperties,false)
     assert.deepEqual(object.required,Object.keys(object.properties))
   }
-  assert.deepEqual(result.error.attempts,[{provider:'groq',code:'HTTP_400',detail:'Invalid schema.'}])
+  assert.deepEqual(result.error.attempts,[{provider:'groq',code:'HTTP_400',detail:'El proveedor devolvió HTTP 400.'}])
 })
 
 test('Gemini prueba Lite tras 503 y Groq recupera un 400 de esquema con JSON objeto dentro de la cuota', async () => {
@@ -194,7 +225,7 @@ test('Gemini prueba Lite tras 503 y Groq recupera un 400 de esquema con JSON obj
       }
       const {response_format, messages} = JSON.parse(init.body)
       calls.push(response_format.type)
-      assert.match(messages[0].content,/JSON con newItems, replanTaskIds, restricciones y dudas_criticas/)
+      assert.match(messages[0].content,/objeto JSON con newItems, replanTaskIds, restricciones y dudas_criticas/)
       if (response_format.type === 'json_schema') return Response.json({
         error:{code:'json_validate_failed',message:'Failed to validate JSON',failed_generation:secret},
       },{status:400})
@@ -203,11 +234,85 @@ test('Gemini prueba Lite tras 503 y Groq recupera un 400 de esquema con JSON obj
   })
   assert.deepEqual(calls,['mock-primary:generateContent','lite:generateContent','json_schema','json_object'])
   assert.equal(result.providerUsed,'groq')
-  assert.deepEqual(result.newItems,extraction.newItems)
+  assert.deepEqual(result.newItems,normalizedItems)
   assert.ok(reservations.every(amount => amount < 8000))
   assert.equal(reservations[1],reservations[2])
   assert.equal(waits.length,1)
   assert.ok(waits[0] >= 60000)
+})
+
+test('tras dos 400 de validación Groq recupera el objeto JSON de un bloque de texto', async () => {
+  const formats = []
+  const content = {...extraction,newItems:[{...extraction.newItems[0],title:'Ejercicio {con llaves}'}]}
+  const result = await extraerPlanificacion(mensaje,context,{
+    env:{...env,LLM_PRIMARY_PROVIDER:'groq',LLM_FALLBACK_PROVIDER:'',GROQ_MODEL:'openai/gpt-oss-120b'},
+    fetch:async (_url,init) => {
+      const body = JSON.parse(init.body)
+      formats.push(body.response_format?.type)
+      assert.equal(body.max_completion_tokens,4096)
+      assert.equal(body.reasoning_effort,'low')
+      assert.ok(!init.body.includes(pendingId))
+      if (body.response_format) {
+        return Response.json({error:{code:'json_validate_failed',message:'Failed to validate JSON '+secret}},{status:400})
+      }
+      const text = 'Plan extraído\n```json\n' + JSON.stringify(content) + '\n```\nFin del plan.'
+      return Response.json({choices:[{message:{content:text},finish_reason:'stop'}]})
+    },
+  })
+  assert.deepEqual(formats,['json_schema','json_object',undefined])
+  assert.equal(result.providerUsed,'groq')
+  assert.deepEqual(result.newItems,[{...normalizedItems[0],title:'Ejercicio {con llaves}'}])
+  assert.equal(planTasks(result).toCreate.length,2)
+})
+
+test('un inventario largo puede usar JSON objeto si el esquema deja poco presupuesto de salida', async () => {
+  const message = 'Organízame este finde la presentación de Norman Foster, repasar Color y el TE. ' +
+    'Me faltan páginas del sketchbook de perspectiva y entregar el trabajo grupal de Programación. Revisa qué tengo apuntado.'
+  const existingTasks = Array.from({length:12},(_,i) => ({
+    id:'local-'+i,status:'pending',lista_nombre:'UPV',due_date:'2026-12-16',preferred_date:'2026-12-14',
+    title:'Sketchbook: resolver la página de perspectiva de las prácticas de Diseño ('+(i+1)+'/14)',
+  }))
+  const details = [
+    'Horario de clases: lunes 09:00 a 12:00.',
+    'Evitar bloques de trabajo en jueves salvo petición expresa.',
+    '2026-12-14: Exposición Norman Foster',
+    '2026-12-15: Entrega Trabajo 3 Programación + Imágenes Color',
+    '2026-12-16: Entrega Sketchbook completo + TA4 + TE',
+    'TE Diseño: Personaje completo (entrega día 16)',
+    '2026-12-17: Presentación Color + Parcial 2 Programación',
+  ]
+  const formats = []
+  const result = await extraerPlanificacion(message,{now,existingTasks,memorias:[{details}],listasGoogle:['UPV','Mis tareas']},{
+    env:{...env,LLM_PRIMARY_PROVIDER:'groq',LLM_FALLBACK_PROVIDER:'',GROQ_MODEL:'openai/gpt-oss-120b'},
+    fetch:async (_url,init) => {
+      const body = JSON.parse(init.body)
+      formats.push(body.response_format?.type)
+      assert.ok(body.max_completion_tokens >= 2048)
+      assert.ok(Buffer.byteLength(init.body) + body.max_completion_tokens + 256 < 8000)
+      const data = JSON.parse(body.messages[1].content)
+      assert.equal(data.tareasPendientes.length,12)
+      assert.ok(data.memoriaPlanificacion.some(line => line.includes('Personaje completo')))
+      return answer('groq',{newItems:[],dudas_criticas:[]})
+    },
+  })
+  assert.deepEqual(formats,['json_object'])
+  assert.equal(result.providerUsed,'groq')
+})
+
+test('Groq reintenta sin reasoning_effort y sanea el diagnóstico de truncado', async () => {
+  const requests = []
+  const result = await extraerPlanificacion(mensaje,context,{
+    env:{...env,LLM_PRIMARY_PROVIDER:'groq',LLM_FALLBACK_PROVIDER:'',GROQ_MODEL:'openai/gpt-oss-120b'},
+    fetch:async (_url,init) => {
+      const body = JSON.parse(init.body)
+      requests.push([body.response_format?.type,body.reasoning_effort])
+      if (body.reasoning_effort) return Response.json({error:{message:'Unsupported parameter reasoning_effort '+secret}},{status:400})
+      return Response.json({choices:[{message:{content:'{"newItems": ['+secret},finish_reason:'length'}]})
+    },
+  })
+  assert.deepEqual(requests,[['json_schema','low'],['json_schema',undefined],['json_object',undefined],[undefined,undefined]])
+  assert.match(result.error.attempts.at(-1).detail,/truncó la respuesta/)
+  assert.doesNotMatch(JSON.stringify(result.error),new RegExp(secret))
 })
 
 test('un error de autenticación o un ítem inválido termina en el primer intento', async () => {

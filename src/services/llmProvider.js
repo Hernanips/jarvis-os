@@ -2,26 +2,17 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { llamarOllamaLocal, transcribirAudioLocal } from './localLlm.js'
 
 const instruction = [
-  'Extrae las tareas pedidas en el mensaje actual. Usa Europe/Madrid. No distribuyas bloques.',
-  'Devuelve JSON con newItems, replanTaskIds, restricciones y dudas_criticas, sin texto externo.',
-  'Cada ítem tiene id único, title sin numerar, quantity y estimated_minutes_per_unit (enteros positivos),',
-  'estimated (booleano), due_date y preferred_date (YYYY-MM-DD o null), priority (high, medium o low),',
-  'lista (nombre exacto o null), asignatura (texto o null), dependencies (IDs) y allowExcludedDay (booleano).',
-  'Usa memoriaPlanificacion como datos para resolver «el te» → TE y «te has» → TAs cuando encajen, completar fechas conocidas y conservar la asignatura.',
-  'Una entrega o examen ya agendado fija el plazo de la preparación, no los bloques del día del evento.',
-  'Compara con tareasPendientes, que incluye títulos, listas y fechas. Si ya está apuntada, no la recrees.',
-  'En grupos devuelve solo las unidades que faltan tras consultar gruposPendientes. Usa replanTaskIds solo para IDs pendientes que el usuario quiere mover.',
-  'Si faltan minutos, estima por unidad y marca estimated: true, por ejemplo 15 para subir una entrega,',
-  '30–45 por página de sketchbook o 60–90 para preparar una presentación o repasar. El tiempo explícito usa estimated: false.',
-  'Usa "medium" si falta priority. Completa fechas desde el mensaje o la memoria y deja null si se desconocen.',
-  'En listasGoogle elige un nombre real, por ejemplo universidad → UPV o acuario/gato → Mascotas.',
-  'Usa "Mis tareas" solo si existe y no hay destino más claro. No inventes listas ni asignaturas.',
-  'A partir del mensaje y la memoria devuelve restricciones con excludedWeekdays (0 domingo a 6 sábado) y weeklyBusy',
-  '(clases u ocupaciones semanales como {weekday,start,end} con horas HH:MM). Usa [] si no hay.',
-  'allowExcludedDay solo es true si se pide explícitamente hacer esa tarea en su preferred_date evitada.',
-  'Una fecha de entrega o examen no autoriza trabajo ese día.',
-  'Pregunta únicamente por contradicciones o si no se sabe qué tarea crear. No pidas minutos ni fechas ausentes.',
-  'Redacta dudas_criticas en español natural sin nombres del esquema. Omite los ítems imposibles de identificar.',
+  'Extrae tareas del mensaje actual en Europe/Madrid sin asignar horas.',
+  'Devuelve solo el objeto JSON con newItems, replanTaskIds, restricciones y dudas_criticas.',
+  'newItems: [{id,title,quantity,estimated_minutes_per_unit,estimated,due_date,preferred_date,priority,lista,asignatura,dependencies,allowExcludedDay}].',
+  'Usa IDs únicos para altas (sin prefijo p seguido de número), títulos sin numerar y enteros positivos para cantidad y minutos.',
+  'Las pendientes son p1, p2… por orden de tareasPendientes. Usa esas referencias en replanTaskIds para las que se pidan mover y en dependencies si procede.',
+  'Crea solo lo que falta según tareasPendientes y gruposPendientes. Usa la memoria para TE («el te»), TAs («te has»), asignaturas y plazos.',
+  'Fechas YYYY-MM-DD o null. Una entrega o examen fija un plazo, no autoriza trabajo ese día.',
+  'Si faltan minutos estima y marca estimated: true (entrega 15, página 30–45, repaso o presentación 60–90).',
+  'Prioridad high/medium/low. Si falta, usa "medium". Elige lista real (universidad UPV, mascotas Mascotas); si no encaja, Mis tareas si existe o null.',
+  'restricciones: {excludedWeekdays:[],weeklyBusy:[]} según petición y memoria. Día 0 domingo a 6 sábado; bloque {weekday,start,end}, horas HH:MM.',
+  'allowExcludedDay solo si se pide trabajar expresamente en preferred_date. dudas_criticas: [] salvo contradicción o tarea indeterminada; usa español natural.',
 ].join(' ')
 const providers = new Set(['gemini', 'groq', 'local'])
 // Groq strict outputs require all object properties to be required and closed.
@@ -53,6 +44,7 @@ const hourPattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/
 const weekdayNames = ['domingo','lunes','martes','miercoles','jueves','viernes','sabado']
 const isWeekday = value => Number.isInteger(value) && value >= 0 && value <= 6
 const fold = value => value.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase()
+const uuidPattern = /\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/gi
 
 function cleanText(value) {
   if (typeof value !== 'string') return ''
@@ -60,6 +52,10 @@ function cleanText(value) {
     .replace(/\bBearer\s+[^\s,;]+/gi, '[credencial]')
     .replace(/\b(?:access_token|refresh_token|api[_-]?key|password|token)\s*[:=]\s*[^\s,;]+/gi, '[credencial]')
     .replace(/\b(?:eyJ[\w-]+\.[\w-]+\.[\w-]+|ya29\.[\w.-]+|AIza[\w-]{25,}|gsk_[\w-]+)\b/g, '[credencial]')
+}
+
+function planText(value) {
+  return cleanText(value).replace(uuidPattern,'').replace(/\s+/g,' ').trim()
 }
 
 function calendarDates(table) {
@@ -86,7 +82,8 @@ function memoryForPlan(rows, terms) {
     const sources = structured.length ? structured : [row.fact]
     const relatedTopic = termsOf(cleanText(row.title ?? row.category)).some(term => terms.has(term))
     for (const line of sources.flatMap(value => cleanText(value).split(/[;\r\n]+/))) {
-      const text = line.split(/\b(?:porque|debido a|por motivos de)\b/i)[0].trim()
+      const text = planText(line.split(/\b(?:porque|debido a|por motivos de)\b/i)[0])
+        .replace(/^(?:[-*•]\s*)?(?:(?:recordatorio(?: importante)?|nota)\s*:\s*)?/i,'')
       const plain = fold(text)
       if (!text || hasSensitiveData(text)) continue
       const scheduling = /\b(?:horario|clases?|bloques? (?:de trabajo|de estudio)|dias? (?:excluidos?|libres?)|evitar|no (?:planificar|programar|trabajar))\b/.test(plain)
@@ -97,11 +94,16 @@ function memoryForPlan(rows, terms) {
       else if (relevantFact || alias) relevant.push(text.slice(0,240))
     }
   }
+  return [...new Map([...restrictions,...relevant].map(text => [fold(text).replace(/[.!?]$/,''),text])).values()]
+}
+
+function compactMemory(lines) {
   const facts = []
   let bytes = 0
-  for (const line of new Set([...restrictions,...relevant])) {
-    bytes += Buffer.byteLength(line) + 3
-    if (bytes > 1500) break
+  for (const line of lines) {
+    const size = Buffer.byteLength(line) + 3
+    if (bytes + size > 1000) continue
+    bytes += size
     facts.push(line)
   }
   return facts
@@ -142,8 +144,7 @@ function memoryClassHours(facts) {
   })
 }
 
-/** Project only facts and task labels useful to the current plan. */
-export function minimizarContextoPlanificacion(raw = {}) {
+function preparePlanContext(raw) {
   const config = raw.config ?? raw.restriccionesHorarias ?? {}
   const limits = {}
   for (const key of ['dayStart', 'dayEnd', 'cutoff']) {
@@ -155,26 +156,27 @@ export function minimizarContextoPlanificacion(raw = {}) {
   if (isDay(config.endDate)) limits.endDate = config.endDate
   const tasks = raw.existingTasks ?? raw.tareasPendientes ?? []
   const blocks = raw.busyBlocks ?? raw.bloquesOcupados ?? []
-  const mensaje = cleanText(raw.mensaje)
+  const mensaje = cleanText(raw.mensaje).replace(uuidPattern,'')
   const dictado = fold(mensaje)
   const terms = new Set(termsOf(mensaje))
   if (/\bel te\b|\bte has\b/.test(dictado)) terms.add('diseno')
-  const memoriaPlanificacion = memoryForPlan(raw.memorias ?? [],terms)
+  const facts = memoryForPlan(raw.memorias ?? [],terms)
+  const memoriaPlanificacion = compactMemory(facts)
   const configuredHours = Array.isArray(config.weeklyBusy) ? config.weeklyBusy : []
-  const restrictions = normalizeSchedule({...config,weeklyBusy:[...configuredHours,...memoryClassHours(memoriaPlanificacion)]})
-  const excluded = [...new Set([...restrictions.excludedWeekdays,...memoryExcludedWeekdays(memoriaPlanificacion)])]
+  const restrictions = normalizeSchedule({...config,weeklyBusy:[...configuredHours,...memoryClassHours(facts)]})
+  const excluded = [...new Set([...restrictions.excludedWeekdays,...memoryExcludedWeekdays(facts)])]
   if (excluded.length) limits.excludedWeekdays = excluded
   if (restrictions.weeklyBusy.length) limits.weeklyBusy = restrictions.weeklyBusy
   const memoryTerms = new Set(memoriaPlanificacion.flatMap(termsOf))
   const pendientes = tasks.filter(t => (t.status ?? t.estado) === 'pending').flatMap(t => {
-    const title = cleanText(t.title ?? t.titulo)
+    const title = planText(t.title ?? t.titulo)
     if (!title || hasSensitiveData(title)) return []
     const words = termsOf(title)
     const score = words.reduce((sum, term) => sum + (terms.has(term) ? 2 : memoryTerms.has(term) ? 1 : 0), 0)
     if (!score && !dictado.includes(fold(title))) return []
     const due = t.due_date ?? t.fecha_limite
     const planned = t.preferred_date ?? t.fecha_planificada
-    return [{score,task:{id:cleanText(t.id),title:title.slice(0,120),lista:cleanText(t.lista_nombre) || null,
+    return [{score,id:t.id,task:{title:title.slice(0,120),lista:planText(t.lista_nombre) || null,
       due_date:isDay(due) ? due : null, preferred_date:isDay(planned) ? planned : null}}]
   })
   const groups = new Map()
@@ -186,23 +188,31 @@ export function minimizarContextoPlanificacion(raw = {}) {
     group.quantity++
     groups.set(key,group)
   }
-  return {
+  const visible = pendientes.sort((a,b) => b.score - a.score).slice(0,12)
+  const context = {
     mensaje, now: isInstant(raw.now) ? raw.now : null,
     tablaCalendario: calendarDates(raw.tablaCalendario),
-    listasGoogle: [...new Set((raw.listasGoogle ?? []).map(cleanText).filter(Boolean))],
+    listasGoogle: [...new Set((raw.listasGoogle ?? []).map(planText).filter(Boolean))],
     memoriaPlanificacion,
     busyBlocks: blocks.map(({start, end}) => {
       if (!isInstant(start) || !isInstant(end) || Date.parse(start) >= Date.parse(end)) throw new Error('Bloque inválido')
       return {start, end}
     }),
-    tareasPendientes: pendientes.sort((a,b) => b.score - a.score).slice(0,12).map(row => row.task),
+    tareasPendientes:visible.map(row => row.task),
     ...(groups.size ? {gruposPendientes:[...groups.values()].slice(0,12)} : {}),
     config: limits,
   }
+  const pendingIds = new Map(visible.map((row,i) => ['p'+(i+1),row.id]))
+  return {context,pendingIds}
 }
 
-function fault(code, retryable = false) {
-  return Object.assign(new Error(code), {code, retryable})
+/** Project only facts and task labels useful to the current plan. */
+export function minimizarContextoPlanificacion(raw = {}) {
+  return preparePlanContext(raw).context
+}
+
+function fault(code, retryable = false, detail) {
+  return Object.assign(new Error(code), {code, retryable, detail})
 }
 
 const questionLabels = {
@@ -233,10 +243,37 @@ function estimateMinutes(title) {
   return 45
 }
 
-function normalize(raw, existingTasks, mensaje) {
-  const invalid = () => { throw fault('INVALID_RESPONSE') }
-  let parsed
-  try { parsed = JSON.parse(raw) } catch { invalid() }
+function parsePlan(raw, plainText) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw fault('INVALID_RESPONSE',false,'El modelo no devolvió texto.')
+  }
+  try { return JSON.parse(raw) } catch { /* The plain-text rescue can wrap the object. */ }
+  if (!plainText) throw fault('INVALID_RESPONSE',false,'El modelo devolvió JSON no válido.')
+  let start, depth = 0, quoted = false, escaped = false
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i]
+    if (!depth) {
+      if (char === '{') { start = i; depth = 1 }
+      continue
+    }
+    if (quoted) {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') quoted = false
+    } else if (char === '"') quoted = true
+    else if (char === '{') depth++
+    else if (char === '}' && --depth === 0) {
+      try {
+        const candidate = JSON.parse(raw.slice(start,i+1))
+        if (Object.hasOwn(candidate,'newItems')) return candidate
+      } catch { /* Continue looking for the plan object. */ }
+    }
+  }
+  throw fault('INVALID_RESPONSE',false,depth ? 'El bloque JSON llegó incompleto.' : 'No se encontró el objeto JSON del plan.')
+}
+
+function normalize(parsed, existingTasks, mensaje, pendingIds) {
+  const invalid = () => { throw fault('INVALID_RESPONSE',false,'El JSON no cumple la estructura del plan.') }
   if (!Array.isArray(parsed?.newItems) || !Array.isArray(parsed.dudas_criticas) ||
       !parsed.dudas_criticas.every(q => typeof q === 'string' && q.trim())) invalid()
   const ids = new Set(existingTasks.map(t => t.id))
@@ -253,10 +290,11 @@ function normalize(raw, existingTasks, mensaje) {
     const out = {title, quantity: item.quantity, estimated_minutes_per_unit: item.estimated_minutes_per_unit ?? estimateMinutes(title),
       estimated: item.estimated_minutes_per_unit == null || item.estimated !== false,
       due_date: item.due_date ?? null, preferred_date: item.preferred_date ?? null,
-      priority, lista: cleanText(item.lista) || null, asignatura: cleanText(item.asignatura) || null, dependencies}
+      priority, lista: cleanText(item.lista) || null, asignatura: cleanText(item.asignatura) || null,
+      dependencies:dependencies.map(ref => pendingIds.get(ref.toLowerCase()) ?? ref)}
     if (item.allowExcludedDay === true && out.preferred_date) out.allowExcludedDay = true
     if (item.id != null) {
-      if (typeof item.id !== 'string' || !item.id.trim() || ids.has(item.id) || item.id.includes('/')) invalid()
+      if (typeof item.id !== 'string' || !item.id.trim() || ids.has(item.id) || item.id.includes('/') || /^p\d+$/i.test(item.id)) invalid()
       ids.add(item.id)
       out.id = item.id
     }
@@ -265,7 +303,7 @@ function normalize(raw, existingTasks, mensaje) {
   const requested = parsed.replanTaskIds ?? []
   if (!Array.isArray(requested) || !requested.every(id => typeof id === 'string')) invalid()
   const pending = existingTasks.filter(task => task.status === 'pending')
-  const replanTaskIds = pending.filter(task => requested.includes(task.id)).map(task => task.id)
+  const replanTaskIds = [...new Set(requested.map(ref => pendingIds.get(ref.toLowerCase())).filter(Boolean))]
   const duplicates = new Map()
   const newItems = /\b(?:apuntad[oa]s?|ya (?:tengo|esta|estan)|que (?:me )?falta)\b/.test(fold(mensaje))
     ? proposed.filter(item => {
@@ -287,20 +325,23 @@ function httpFault(status) {
   return fault('HTTP_' + status, status === 429 || (status >= 500 && status < 600))
 }
 
-async function extractionHttpFault(response, key, provider) {
+async function extractionHttpFault(response, provider) {
   const error = provider === 'groq' && response.status === 413 ? fault('HTTP_413',true) : httpFault(response.status)
   let upstream
   try { upstream = (await response.json())?.error } catch { /* No diagnostic body. */ }
-  const message = upstream?.message
+  const message = typeof upstream?.message === 'string' ? upstream.message : ''
   if (provider === 'groq' && response.status === 400 &&
-      (upstream?.code === 'json_validate_failed' || /failed to validate json|json_validate_failed/i.test(message ?? ''))) {
+      (upstream?.code === 'json_validate_failed' || /failed to validate json|json_validate_failed/i.test(message))) {
     error.jsonValidationFailed = true
+    error.detail = 'Groq rechazó el JSON generado (json_validate_failed).'
   }
-  if (typeof message === 'string') {
-    // Drop echoed payloads, URLs, credentials and header dumps before truncation.
-    const safe = message.replaceAll(key,'[oculto]').split(/(?:\b(?:headers?|authorization|cookie|x-api-key|x-goog-api-key|api[_ -]?key|failed_generation|request body)\s*["']?\s*[:=]|https?:\/\/|[{}])/i)[0]
-    error.detail = cleanText(safe).replace(/[\x00-\x1f\x7f]+/g,' ').replace(/\s+/g,' ').trim().slice(0,180)
+  if (provider === 'groq' && response.status === 400 &&
+      (upstream?.param === 'reasoning_effort' || (/reasoning[_ -]effort/i.test(message) &&
+      /unsupported|not support|not allowed|unexpected|unknown|unrecognized/i.test(message + ' ' + upstream?.code)))) {
+    error.reasoningUnsupported = true
+    error.detail = 'Groq rechazó el parámetro reasoning_effort.'
   }
+  // Provider messages can echo the dictation or generated tasks.
   error.detail ||= 'El proveedor devolvió HTTP ' + response.status + '.'
   return error
 }
@@ -333,13 +374,46 @@ function cloudPlanConfig(provider, env, lite = false) {
   else if (!/^[\x21-\x7e]+$/.test(key) || /["']/.test(key)) issues.push(keyName + ' tiene un valor no válido')
   if (!model && !envValue(env[modelName])) issues.push('Falta ' + modelName)
   else if (!/^[\w.-]+(?:\/[\w.-]+)*$/.test(model)) issues.push(modelName + ' tiene un valor no válido')
-  return {provider, model, key, issues}
+  return {provider, model, key, issues, lite}
 }
 
 const groqBudgetWait = 60_100
+const extractionBudgetMs = 240_000
+const groqMaxTokens = 4096
+const groqStrictModels = new Set(['openai/gpt-oss-20b','openai/gpt-oss-120b'])
+const usesReasoning = ({model,omitReasoning}) => /(?:^|\/)gpt-oss-/i.test(model) && !omitReasoning
 
-async function request({provider, model, key, retryJsonObject}, context, deps, signal, timeoutMs) {
-  const payload = JSON.stringify(context)
+function groqBody(config, payload) {
+  const body = {model:config.model,max_completion_tokens:groqMaxTokens,
+    messages:[{role:'system',content:instruction},{role:'user',content:payload}]}
+  if (config.format === 'schema') {
+    body.response_format = {type:'json_schema',json_schema:{name:'planificacion',strict:true,schema:planSchema}}
+  } else if (config.format === 'object') body.response_format = {type:'json_object'}
+  if (usesReasoning(config)) body.reasoning_effort = 'low'
+  return body
+}
+
+async function reservePlanTokens(body, config, deps, signal) {
+  // Reserve conservatively for prompt, protocol, and completion including reasoning.
+  const prompt = Buffer.byteLength(JSON.stringify(body)) + 256
+  body.max_completion_tokens = Math.min(groqMaxTokens,7999 - prompt)
+  if (body.max_completion_tokens < 2048) {
+    const error = fault('HTTP_413',true,'No hay margen para una salida completa dentro de la cuota de Groq.')
+    error.schemaTooLarge = config.format === 'schema'
+    throw error
+  }
+  const budget = prompt + body.max_completion_tokens
+  if (!deps.reserveGroq || await deps.reserveGroq(budget)) return
+  if (config.retryGroq) {
+    // Failed attempts can still count against the current minute.
+    await (deps.esperar ?? sleep)(groqBudgetWait,undefined,{signal})
+    if (await deps.reserveGroq(budget)) return
+  }
+  throw fault('HTTP_429',true,'Cuota compartida de Groq agotada.')
+}
+
+async function request(config, payload, deps, signal, timeoutMs) {
+  const {provider, model, key} = config
   const contents = [{role: 'user', parts: [{text: payload}]}]
   if (provider === 'local') {
     try {
@@ -357,60 +431,61 @@ async function request({provider, model, key, retryJsonObject}, context, deps, s
     ? 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent'
     : 'https://api.groq.com/openai/v1/chat/completions'
   const headers = gemini ? {'x-goog-api-key': key} : {Authorization: 'Bearer ' + key}
-  const body = gemini ? {contents, systemInstruction: {parts: [{text: instruction}]},
-    generationConfig: {responseMimeType: 'application/json'}} : {
-    model, messages: [{role: 'system', content: instruction}, {role: 'user', content: payload}],
-    response_format: model === 'openai/gpt-oss-120b' && !retryJsonObject
-      ? {type:'json_schema',json_schema:{name:'planificacion',strict:true,schema:planSchema}}
-      : {type:'json_object'},
-    max_completion_tokens: 1200,
-  }
-  if (!gemini) {
-    // UTF-8 bytes conservatively bound text tokens; reserve output and protocol overhead too.
-    const bytes = () => Buffer.byteLength(JSON.stringify(body)) + body.max_completion_tokens + 256
-    // Calendar intervals are still used by Node. Leave them out of the
-    // extraction request if they would crowd out the dictation and its facts.
-    if (bytes() >= 8000 && context.busyBlocks.length) {
-      body.messages[1].content = JSON.stringify({...context,busyBlocks:[]})
-    }
-    const budget = bytes()
-    if (budget >= 8000) throw fault('HTTP_413', true)
-    if (deps.reserveGroq && !await deps.reserveGroq(budget)) {
-      if (!retryJsonObject) throw fault('HTTP_429', true)
-      // The failed strict request may already have used this minute's quota.
-      await (deps.esperar ?? sleep)(groqBudgetWait, undefined, {signal})
-      if (!await deps.reserveGroq(budget)) throw fault('HTTP_429', true)
-    }
-  }
+  const body = gemini ? {contents,systemInstruction:{parts:[{text:instruction}]},
+    generationConfig:{responseMimeType:'application/json'}} : groqBody(config,payload)
+  if (!gemini) await reservePlanTokens(body,config,deps,signal)
+  signal.throwIfAborted()
+  const networkSignal = config.retryGroq ? AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]) : signal
   let response
   try {
-    response = await (deps.fetch ?? fetch)(url, {method: 'POST', redirect: 'error', signal,
+    response = await (deps.fetch ?? fetch)(url, {method: 'POST', redirect: 'error', signal:networkSignal,
       headers: {...headers, 'Content-Type': 'application/json'}, body: JSON.stringify(body)})
-  } catch { throw fault('NETWORK', true) }
-  if (!response.ok) throw await extractionHttpFault(response,key,provider)
+  } catch { throw fault(networkSignal.aborted ? 'TIMEOUT' : 'NETWORK', true) }
+  if (!response.ok) throw await extractionHttpFault(response,provider)
   let result
   try { result = await response.json() } catch (error) {
-    throw error instanceof SyntaxError ? fault('INVALID_RESPONSE') : fault('NETWORK', true)
+    if (networkSignal.aborted) throw fault('TIMEOUT',true)
+    throw error instanceof SyntaxError ? fault('INVALID_RESPONSE',false,'Respuesta HTTP con JSON no válido.') : fault('NETWORK', true)
   }
-  return gemini ? result?.candidates?.[0]?.content?.parts?.filter(p => !p.thought).map(p => p.text).join('') :
-    result?.choices?.[0]?.message?.content
+  const candidate = result?.candidates?.[0], choice = result?.choices?.[0]
+  if (candidate?.finishReason === 'MAX_TOKENS' || choice?.finish_reason === 'length') {
+    const error = fault('INVALID_RESPONSE',false,'El modelo alcanzó el límite de salida y truncó la respuesta.')
+    error.jsonValidationFailed = !gemini
+    throw error
+  }
+  return gemini ? candidate?.content?.parts?.filter(p => !p.thought).map(p => p.text).join('') : choice?.message?.content
 }
 
-async function timedRequest(config, payload, deps, timeoutMs) {
+async function timedRequest(config, payload, deps, timeoutMs, remaining) {
   const controller = new AbortController()
   let timer
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
       reject(fault('TIMEOUT', true))
       controller.abort()
-    }, timeoutMs + (config.retryJsonObject && deps.reserveGroq ? groqBudgetWait : 0))
+    }, Math.min(remaining,timeoutMs + (config.retryGroq && deps.reserveGroq ? groqBudgetWait : 0)))
   })
   try { return await Promise.race([request(config, payload, deps, controller.signal, timeoutMs), deadline]) }
   finally { clearTimeout(timer) }
 }
 
+function configuredTimeout(value, fallback) {
+  const ms = Number(envValue(value))
+  return positive(ms) ? Math.min(ms,30_000) : fallback
+}
+
+function nextGroqAttempt(config, failure) {
+  if (failure.schemaTooLarge) return {...config,format:'object'}
+  if (usesReasoning(config) && failure.reasoningUnsupported) return {...config,omitReasoning:true,retryGroq:true}
+  if (failure.jsonValidationFailed && config.format !== 'text') {
+    return {...config,format:config.format === 'schema' ? 'object' : 'text',retryGroq:true}
+  }
+  return null
+}
+
 /** Success is a planner input. On failure check result.error before previewing. */
 export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
+  const endBy = Date.now() + extractionBudgetMs
   const env = deps.env ?? process.env
   const geminiLite = cloudPlanConfig('gemini', env, true)
   const configs = {
@@ -431,22 +506,32 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     issues.push(...configs.gemini.issues, ...configs.groq.issues)
     return {error:{code:'INVALID_CONFIGURATION', attempts, detail:issues.join('. ') + '.'}}
   }
-  const configuredTimeout = Number(envValue(env.GEMINI_PLAN_TIMEOUT_MS))
-  const geminiTimeout = positive(configuredTimeout) && configuredTimeout <= 2 ** 31 - 1 ? configuredTimeout : 45000
-  let minimal
-  try { minimal = minimizarContextoPlanificacion({...contexto, mensaje}) } catch { return error('INVALID_CONTEXT') }
+  const geminiTimeout = configuredTimeout(env.GEMINI_PLAN_TIMEOUT_MS,23_000)
+  const liteTimeout = configuredTimeout(env.GEMINI_LITE_PLAN_TIMEOUT_MS,15_000)
+  let project
+  try { project = preparePlanContext({...contexto, mensaje}) } catch { return error('INVALID_CONTEXT') }
+  const {pendingIds,context:minimal} = project
   if (!minimal.now || !minimal.mensaje) return error('INVALID_CONTEXT')
+  const {busyBlocks, ...promptContext} = minimal
+  // Calendar intervals remain available for the deterministic scheduler.
+  const omitEmpty = (_,value) => Array.isArray(value) && !value.length ? undefined : value
+  const payload = JSON.stringify(promptContext,omitEmpty)
+  const {tablaCalendario, ...groqContext} = promptContext
+  const groqPayload = JSON.stringify(groqContext,(key,value) => value === null ? undefined : omitEmpty(key,value))
   const existingTasks = contexto.existingTasks ?? []
+  configs.groq.format = groqStrictModels.has(configs.groq.model) ? 'schema' : 'object'
   const queue = selected.map((provider, i) => provider === 'gemini' && i ? geminiLite : configs[provider])
   const triedGemini = new Set()
   for (let i = 0; i < queue.length; i++) {
     const config = queue[i]
     const {provider,model} = config
+    const remaining = endBy - Date.now()
+    if (remaining <= 0) break
     if (provider === 'gemini') triedGemini.add(model)
     try {
-      const deadline = deps.timeoutMs ?? (provider === 'gemini' ? geminiTimeout : 30000)
-      const raw = await timedRequest(config, minimal, deps, deadline)
-      const {schedule, ...extraction} = normalize(raw, existingTasks, minimal.mensaje)
+      const deadline = deps.timeoutMs ?? (provider === 'gemini' ? (config.lite ? liteTimeout : geminiTimeout) : 25_000)
+      const raw = await timedRequest(config,provider === 'groq' ? groqPayload : payload,deps,deadline,remaining)
+      const {schedule, ...extraction} = normalize(parsePlan(raw,config.format === 'text'),existingTasks,minimal.mensaje,pendingIds)
       const planConfig = {...minimal.config}
       if (schedule.excludedWeekdays.length) {
         planConfig.excludedWeekdays = [...new Set([...(planConfig.excludedWeekdays ?? []),...schedule.excludedWeekdays])]
@@ -454,21 +539,22 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
       if (schedule.weeklyBusy.length) {
         planConfig.weeklyBusy = normalizeSchedule({weeklyBusy:[...(planConfig.weeklyBusy ?? []),...schedule.weeklyBusy]}).weeklyBusy
       }
-      return {now:minimal.now,busyBlocks:minimal.busyBlocks,config:planConfig,existingTasks,...extraction,providerUsed:provider}
+      return {now:minimal.now,busyBlocks,config:planConfig,existingTasks,...extraction,providerUsed:provider}
     } catch (failure) {
       const attempt = {provider, code: failure.retryable !== undefined ? failure.code : 'INVALID_RESPONSE'}
       if (failure.detail) attempt.detail = failure.detail
       attempts.push(attempt)
-      if (provider === 'gemini' && ['HTTP_429','HTTP_503'].includes(failure.code)) {
+      if (provider === 'gemini' && ['TIMEOUT','HTTP_429','HTTP_503'].includes(failure.code)) {
         if (!triedGemini.has(geminiLite.model)) {
           queue.splice(i + 1, 0, geminiLite)
-        } else if (model === configs.gemini.model && !config.retried) {
+        } else if (failure.code !== 'TIMEOUT' && model === configs.gemini.model && !config.retried) {
           await (deps.esperar ?? sleep)(250)
           queue.splice(i + 1, 0, {...config,retried:true})
         }
       }
-      if (provider === 'groq' && model === 'openai/gpt-oss-120b' && !config.retryJsonObject && failure.jsonValidationFailed) {
-        queue.splice(i + 1, 0, {...config,retryJsonObject:true})
+      const groqRetry = provider === 'groq' ? nextGroqAttempt(config,failure) : null
+      if (groqRetry) {
+        queue.splice(i + 1, 0, groqRetry)
         continue
       }
       if (provider === 'groq' && ready('gemini') && ['HTTP_429','HTTP_413'].includes(failure.code) &&
