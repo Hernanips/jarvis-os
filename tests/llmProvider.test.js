@@ -34,6 +34,22 @@ test('proyecta únicamente los campos permitidos en todos los niveles', () => {
   assert.deepEqual(clean.config, {cutoff:'21:00'})
 })
 
+test('el horario asigna cada franja solo a los días enumerados con guion, coma o y', () => {
+  for (const [first,second] of [
+    ['Lunes-miércoles','Martes-jueves'],
+    ['Lunes y miércoles','Martes, jueves'],
+    ['Lunes, miércoles','Martes y jueves'],
+  ]) {
+    const {config} = minimizarContextoPlanificacion({now,memorias:[{
+      summary:'Horario: ' + first + ' Dibujo 08:30-11:30 | ' + second + ' Color 09:00-12:00',
+    }]})
+    assert.deepEqual(config.weeklyBusy,[
+      {weekday:1,start:'08:30',end:'11:30'}, {weekday:3,start:'08:30',end:'11:30'},
+      {weekday:2,start:'09:00',end:'12:00'}, {weekday:4,start:'09:00',end:'12:00'},
+    ])
+  }
+})
+
 test('la extracción de Gemini se pasa directamente a planTasks', async () => {
   let calls = 0
   const result = await extraerPlanificacion(mensaje, context, {env, fetch: async (url, init) => {

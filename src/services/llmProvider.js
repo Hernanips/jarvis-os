@@ -12,6 +12,7 @@ const instruction = [
   'Si faltan minutos estima y marca estimated: true (entrega 15, página 30–45, repaso o presentación 60–90).',
   'Prioridad high/medium/low. Si falta, usa "medium". Elige lista real (universidad UPV, mascotas Mascotas); si no encaja, Mis tareas si existe o null.',
   'restricciones: {excludedWeekdays:[],weeklyBusy:[]} según petición y memoria. Día 0 domingo a 6 sábado; bloque {weekday,start,end}, horas HH:MM.',
+  'config.weeklyBusy ya está reservado. En un horario, lunes-miércoles enumera lunes y miércoles.',
   'allowExcludedDay solo si se pide trabajar expresamente en preferred_date. dudas_criticas: [] salvo contradicción o tarea indeterminada; usa español natural.',
 ].join(' ')
 const providers = new Set(['gemini', 'groq', 'local'])
@@ -135,12 +136,33 @@ function memoryExcludedWeekdays(facts) {
 }
 
 function memoryClassHours(facts) {
-  const slots = new RegExp('\\b(' + weekdayNames.join('|') + ')(?:s)?\\s+(?:de\\s+)?' +
-    '(\\d{2}:\\d{2})\\s*(?:a|hasta|[-–])\\s*(\\d{2}:\\d{2})\\b','g')
+  const weekday = '(?:' + weekdayNames.join('|') + ')s?'
+  const groups = new RegExp('\\b' + weekday + '(?:\\s*(?:[-–—]|,\\s*(?:y\\s+)?|\\by\\b)\\s*' + weekday + ')*\\b','g')
+  const day = new RegExp('\\b(' + weekdayNames.join('|') + ')s?\\b','g')
+  const times = /\b(\d{2}:\d{2})\s*(?:a|hasta|[-–—])\s*(\d{2}:\d{2})\b/g
+  const minutes = time => Number(time.slice(0,2)) * 60 + Number(time.slice(3))
   return facts.flatMap(fact => {
     const text = fold(fact)
-    if (!/\bclases?\b/.test(text)) return []
-    return [...text.matchAll(slots)].map(([,day,start,end]) => ({weekday:weekdayNames.indexOf(day),start,end}))
+    if (!/^(?:mi\s+)?horario\s*:|\bclases?\b/.test(text)) return []
+    return text.split('|').flatMap(part => {
+      const sections = [...part.matchAll(groups)]
+      return sections.flatMap((section, index) => {
+        const [days] = section
+        const segment = part.slice(section.index + days.length,sections[index+1]?.index)
+        const blocks = [...segment.matchAll(times)]
+          .filter(([,start,end]) => hourPattern.test(start) && hourPattern.test(end) && start < end)
+          .map(([,start,end]) => ({start,end}))
+          .sort((a,b) => a.start.localeCompare(b.start))
+        // A short transition between classes joined by "+" belongs to the same session.
+        const transitions = segment.includes('+') ? blocks.slice(1).flatMap(({start:end}, i) => {
+          const start = blocks[i].end
+          const gap = minutes(end) - minutes(start)
+          return gap > 0 && gap <= 30 ? [{start,end}] : []
+        }) : []
+        return [...days.matchAll(day)].flatMap(([,name]) =>
+          [...blocks,...transitions].map(block => ({weekday:weekdayNames.indexOf(name),...block})))
+      })
+    })
   })
 }
 

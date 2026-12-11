@@ -125,6 +125,43 @@ test('el dictado largo usa memoria, tareas pendientes y horarios para firmar un 
   assert.deepEqual(writes,[])
 })
 
+test('plan_preview deja libres de tareas las clases del lunes 14 y martes 15 del horario UPV', async () => {
+  const userId = randomUUID()
+  const horario = 'Horario: Lunes-miércoles Dibujo 08:30-11:30 + Historia 12:00-14:00 | Martes-jueves Color 08:30-11:30 + Programación 12:00-14:00'
+  const supabaseClient = database([], [{user_id:userId,title:'Académico y Proyectos UPV',details:[horario]}])
+  const dates = ['2026-12-14','2026-12-15']
+  const newItems = dates.map((day,i) => ({
+    id:'repaso-'+i,title:'Repasar el tema '+i,quantity:1,estimated_minutes_per_unit:30,
+    preferred_date:day,due_date:day,estimated:false,
+  }))
+  const preview = await ejecutarModoPlan({mode:'plan_preview',message:'Planifica dos repasos de 30 minutos, uno el lunes y otro el martes'},{
+    userId,supabaseClient,env:{...env,LLM_PRIMARY_PROVIDER:'gemini'},accessToken:'test',
+    now:new Date('2026-12-11T07:00:00Z'),
+    fetch:async (url,init) => {
+      if (url.includes('calendarList')) return response({items:[{id:'clases'}]})
+      if (url.includes('/calendars/clases/events')) return response({items:[{
+        start:{dateTime:'2026-12-15T14:00:00+01:00'},end:{dateTime:'2026-12-15T15:00:00+01:00'},
+      }]})
+      if (url.includes('users/@me/lists?')) return response({})
+      const {contents} = JSON.parse(init.body)
+      const {config} = JSON.parse(contents[0].parts[0].text)
+      assert.deepEqual(config.weeklyBusy,[1,3,2,4].flatMap(weekday => [
+        {weekday,start:'08:30',end:'11:30'},
+        {weekday,start:'12:00',end:'14:00'},
+        {weekday,start:'11:30',end:'12:00'},
+      ]))
+      const text = JSON.stringify({newItems,replanTaskIds:[],dudas_criticas:[],restricciones:{weeklyBusy:[],excludedWeekdays:[]}})
+      return response({candidates:[{content:{parts:[{text}]}}]})
+    },
+  })
+  assert.equal(preview.status,200,JSON.stringify(preview.body.error))
+  assert.ok(preview.body.planId)
+  assert.deepEqual(preview.body.diff.toCreate.map(task => [task.start,task.end]), [
+    [dates[0]+'T13:00:00.000Z', dates[0]+'T13:30:00.000Z'],
+    [dates[1]+'T14:00:00.000Z', dates[1]+'T14:30:00.000Z'],
+  ])
+})
+
 for (const reason of [429,413,'oversize','shared-budget']) {
   test('Groq pasa a Gemini Lite ante ' + reason, async () => {
     const calls = []
