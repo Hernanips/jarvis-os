@@ -141,6 +141,90 @@ test('Strava obtiene métricas y responde al usuario identificado con un resumen
     assert.match(reply,/Vueltas/)
   })
 
+  await t.test('el resumen y el listado de fuerza muestran duración y esfuerzo con los datos de la lista',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-11T09:00:00+01:00')})
+    const brazo = {id:31,name:'Brazooo',sport_type:'WeightTraining',start_date_local:'2026-11-25T18:00:00Z',
+      distance:0,average_speed:0,total_elevation_gain:0,moving_time:1500,elapsed_time:2700,
+      average_heartrate:119,max_heartrate:154,calories:260,suffer_score:14}
+    const yoga = {...brazo,id:32,name:'Yoga en casa',sport_type:'Yoga',distance:15,calories:null,suffer_score:null}
+    const withoutDistance = {...run,id:33,name:'Rodaje sin distancia',distance:0,average_speed:0,total_elevation_gain:0}
+    const recordedRun = {...run,start_date_local:'2026-11-27T09:00:00Z'}
+    const requests = []
+    t.mock.method(globalThis,'fetch',async (url,options) => {
+      const request = new URL(url)
+      requests.push(request.pathname)
+      assert.equal(request.hostname,'www.strava.com')
+      assert.equal(request.pathname,'/api/v3/athlete/activities')
+      assert.equal(options.headers.Authorization,'Bearer strava-fixture')
+      return Response.json(request.searchParams.get('page') === '1' ? [withoutDistance,recordedRun,brazo,yoga] : [])
+    })
+
+    const {reply} = await send('Resumen de mis entrenos de noviembre')
+    const fuerza = reply.split('\n').find(line => line.startsWith('• Fuerza'))
+    const lineaBrazo = reply.split('\n').find(line => line.startsWith('• Brazooo'))
+    assert.match(reply,/3 sesiones · 5 km totales/)
+    assert.match(reply,/Rodaje del domingo.*5:00 min\/km.*82 m D\+/)
+    assert.match(fuerza,/1 sesión · 45 min de tiempo total · 119 ppm de media · 154 ppm de máxima · 260 kcal registradas · 14 de esfuerzo relativo medio/)
+    assert.match(lineaBrazo,/45 min · 119 ppm de media · 154 ppm de máxima · 260 kcal · 14 de esfuerzo relativo/)
+    for (const line of [fuerza,lineaBrazo,reply.split('\n').find(line => line.startsWith('• Yoga en casa'))]) {
+      assert.doesNotMatch(line,/\bkm\b|\bm D\+|desnivel/)
+    }
+
+    const list = await send('Lístame mis últimos entrenamientos con descripción')
+    assert.ok(list.reply.includes(lineaBrazo))
+    assert.match(list.reply,/Rodaje sin distancia · 2026-12-06 · 26 min · 154 ppm de media/)
+    assert.doesNotMatch(list.reply.split('\n').find(line => line.startsWith('• Rodaje sin distancia')),/\bkm\b|\bm D\+/)
+    await send('Resumen de mis entrenos de fuerza de la semana pasada')
+    assert.ok(requests.every(path => path === '/api/v3/athlete/activities'))
+  })
+
+  await t.test('pide solo el detalle del entreno de fuerza elegido por título o por fecha',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-11T09:00:00+01:00')})
+    const brazo = {id:31,upload_id_str:'910031',name:'Brazooo',sport_type:'WeightTraining',start_date_local:'2026-12-07T18:00:00Z',
+      distance:0,average_speed:0,total_elevation_gain:0,moving_time:1500,elapsed_time:2700,
+      average_heartrate:119,max_heartrate:154}
+    const pecho = {...brazo,id:32,name:'Pecho',sport_type:'Workout',start_date_local:'2026-12-08T18:00:00Z',
+      elapsed_time:3000,average_heartrate:123,max_heartrate:159}
+    const bike = {...ride,id:33,name:'Brazos cansados en bici',start_date_local:'2026-12-09T18:00:00Z'}
+    const detailPaths = []
+    t.mock.method(globalThis,'fetch',async (url,options) => {
+      const request = new URL(url)
+      assert.equal(request.hostname,'www.strava.com')
+      assert.equal(options.headers.Authorization,'Bearer strava-fixture')
+      if (request.pathname === '/api/v3/athlete/activities') {
+        return Response.json(request.searchParams.get('page') === '1' ? [bike,pecho,brazo] : [])
+      }
+      detailPaths.push(request.pathname)
+      if (request.pathname === '/api/v3/activities/31') {
+        return Response.json({description:'Curl inclinado 3 × 10\nExtensión de tríceps 3 × 12',calories:265})
+      }
+      assert.equal(request.pathname,'/api/v3/activities/32')
+      return Response.json({description:'Press banca 4 × 8',calories:295})
+    })
+
+    const arm = await send('¿Qué hice en mi último entreno de brazo?')
+    assert.deepEqual(detailPaths.splice(0),['/api/v3/activities/31'])
+    assert.equal(arm.provider,'formateador')
+    assert.match(arm.reply,/Brazooo.*Duración de 45 min.*119 ppm de media, 154 ppm de máxima, 265 kcal/)
+    assert.match(arm.reply,/Ejercicios anotados\nCurl inclinado 3 × 10\nExtensión de tríceps 3 × 12/)
+    assert.doesNotMatch(arm.reply,/Brazos cansados|0 km|0 m D\+/)
+
+    const latest = await send('¿Qué tal mi último entreno de fuerza?')
+    assert.deepEqual(detailPaths.splice(0),['/api/v3/activities/32'])
+    assert.match(latest.reply,/Pecho.*Duración de 50 min.*123 ppm de media, 159 ppm de máxima, 295 kcal/)
+    assert.match(latest.reply,/Ejercicios anotados\nPress banca 4 × 8/)
+
+    const titled = await send('¿Qué tal mi entreno «Brazooo»?')
+    assert.deepEqual(detailPaths.splice(0),['/api/v3/activities/31'])
+    assert.match(titled.reply,/Curl inclinado/)
+
+    const multiple = await send('¿Qué hice en mis últimos entrenos de gimnasio?')
+    assert.deepEqual(detailPaths,[])
+    assert.match(multiple.reply,/Pecho/)
+    assert.match(multiple.reply,/Brazooo/)
+    assert.doesNotMatch(multiple.reply,/Ejercicios anotados/)
+  })
+
   await t.test('las consultas de periodo, tendencia, récord y pulso pasan por Strava sin modelos ni Calendar',async t => {
     t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-11T09:00:00+01:00')})
     const later = {id:100,name:'Actividad futura de prueba',sport_type:'Ride',

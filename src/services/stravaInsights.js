@@ -5,6 +5,14 @@ const meses = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto'
 const mesMencionado = new RegExp('\\b(' + meses.join('|') + ')(?:\\s+(?:de\\s+)?(\\d{4}))?\\b');
 const diaIso = date => date.toISOString().slice(0,10);
 const unDia = 86400000;
+const tiposGimnasio = new Set(['WeightTraining','Crossfit','Yoga','Pilates','HighIntensityIntervalTraining','Elliptical','StairStepper']);
+const gruposMusculares = {
+  brazo:/\b(?:braz|bicep|tricep)/, biceps:/\bbicep/, triceps:/\btricep/,
+  pecho:/\b(?:pech|pectoral|empuje)/, espalda:/\b(?:espald|dorsal|tiron)/,
+  pierna:/\b(?:piern|cuadricep|femoral|isquio|glute|gemel)/, hombro:/\b(?:hombr|deltoid)/,
+  abdominal:/\b(?:abdominal|abdomen|core)/, core:/\b(?:abdominal|abdomen|core)/,
+  empuje:/\b(?:empuje|push)\b/, tiron:/\b(?:tiron|pull)\b/,
+};
 
 export const contextoChatStrava = 'Jarvis integra Strava mediante su consulta deportiva independiente. ' +
   'Si una consulta deportiva no llegó a esa ruta, pide que concrete el deporte, periodo o actividad. ' +
@@ -13,7 +21,17 @@ export const contextoChatStrava = 'Jarvis integra Strava mediante su consulta de
 export function deporteStrava(type = '') {
   if (/ride|cycling|bike/i.test(type)) return 'Ride';
   if (/run/i.test(type)) return 'Run';
+  if (type === 'Workout') return 'WeightTraining';
   return type;
+}
+
+export const esSesionGimnasio = row => tiposGimnasio.has(deporteStrava(row.sport_type || row.type));
+const sinMetricasDeRecorrido = row => row.distance === 0 || esSesionGimnasio(row);
+
+export function coincideNombreStrava(name, {titulo, grupo_muscular}) {
+  const normalizado = fold(name || '');
+  return (!titulo || normalizado.includes(fold(titulo))) &&
+    (!grupo_muscular || gruposMusculares[grupo_muscular]?.test(normalizado));
 }
 
 export function detectarConsultaStrava(message, now = new Date()) {
@@ -25,9 +43,15 @@ export function detectarConsultaStrava(message, now = new Date()) {
       /\b(?:que|cual(?:es)?)\s+(?:entren\w*|salidas?)\s+(?:tengo|hay|voy a hacer)\s+(?:hoy|manana|esta semana|la proxima semana)\b/.test(text)) return null;
   const periodo = periodoStrava(text,now);
   const pregunta = /\b(?:que|cual(?:es)?|cuando|como|analiza\w*|compar\w*|revisa\w*|resume\w*|dime|ensena\w*|muestra\w*|lista\w*|enumera\w*|cuant[oa]s?|historial|rendimiento)\b/;
-  const ultima = /\b(?:mi |el |la )?ultim[oa]\s+(?:salida|rodaje|entreno|entrenamiento|carrera|actividad)\b/.test(text);
+  const contextoEntreno = /\b(?:entrenos?|entrenamientos?|sesion(?:es)?|rutinas?|dia de|ejercicios? que hice)\b/.test(text);
+  const gimnasio = /\b(?:gimnasio|gym|pesas|musculacion|crossfit|yoga|pilates|hiit)\b/.test(text) ||
+    ((contextoEntreno || Boolean(periodo)) && /\bfuerza\b/.test(text));
+  const grupo = /\b(brazo|biceps|triceps|pecho|pierna|espalda|hombro|abdominal|core|empuje|tiron)(?:s|es)?\b/.exec(text)?.[1];
+  const grupoMuscular = contextoEntreno && Boolean(grupo);
+  const ultima = /\bultim[oa]\s+(?:salida|rodaje|entreno|entrenamiento|carrera|actividad)\b/.test(text) ||
+    ((gimnasio || grupoMuscular) && /\b(?:ultima (?:sesion|rutina)|ultimo dia)\b/.test(text));
   const otroDominio = /\b(?:comidas?|nutricion|peso|gastos?|trabajos?|tareas?|clases?|academico|proyecto|upv|facturas?|estudio)\b/.test(text);
-  const dominio = /\b(?:strava|entren\w*|rodajes?|ciclismo|bicis?|bicicletas?|mtb|btt|running|correr|corr(?:i|iendo|ido)|carreras?|gimnasio|sesiones deportivas)\b/.test(text) ||
+  const dominio = gimnasio || grupoMuscular || /\b(?:strava|entren\w*|rodajes?|ciclismo|bicis?|bicicletas?|mtb|btt|running|correr|corr(?:i|iendo|ido)|carreras?|sesiones deportivas)\b/.test(text) ||
     (!otroDominio && /\b(?:pulso|pulsaciones|frecuencia cardiaca|parciales|vueltas|ritmo|velocidad|desnivel|mis? salidas?)\b/.test(text));
   const valorDeTiempo = /\b(?:mas tiempo|mayor duracion|mas duracion|que mas duro|mas duraron?|mas largo en tiempo)\b/.test(text);
   const tendencia = /\b(?:evolucion|progreso|ritmo ultimamente|velocidad ultimamente|he mejorado|mejorando)\b/.test(text) ||
@@ -42,19 +66,25 @@ export function detectarConsultaStrava(message, now = new Date()) {
   const resumenPeriodo = periodo && !otroDominio && /^(?:resumen|balance|como voy|como me fue)\b/.test(text);
   if (!(ultima || resumenPeriodo || (dominio && (pregunta.test(text) || periodo || tendencia || record || pulso)))) return null;
   const valoracion = /\b(?:que tal|como (?:voy|fue|estuvo)|analiza\w*|compar\w*)\b/.test(text);
-  const listado = !valoracion && /\b(?:listame|listado|lista|enumera\w*)\b/.test(text);
   const sport_filter = /\b(?:bicis?|bicicletas?|ciclismo|mtb|btt)\b/.test(text) ? 'Ride' :
     /\b(?:correr|corr(?:i|iendo)|carreras?|running|maraton|5k|10k)\b/.test(text) ? 'Run' :
-      /\bgimnasio\b/.test(text) ? 'WeightTraining' : null;
+      /\bcrossfit\b/.test(text) ? 'Crossfit' : /\byoga\b/.test(text) ? 'Yoga' :
+        /\bpilates\b/.test(text) ? 'Pilates' : /\bhiit\b/.test(text) ? 'HighIntensityIntervalTraining' :
+          gimnasio || grupoMuscular ? 'WeightTraining' : null;
   const title = message.match(/«([^»]+)»|"([^"]+)"/);
-  const detail = /\b(?:parciales|vueltas|laps|splits|descripcion|notas)\b/.test(text);
-  const explicitCount = /\b(\d{1,2})\s+(?:(?:ultimos?|ultimas?)\s+)?(?:entrenos?|entrenamientos?|actividades|salidas|carreras)\b/.exec(text);
-  const modo = listado && (!periodo || explicitCount) ? 'listado' : tendencia ? 'tendencia' :
-    record && !ultima && !title ? 'record' : periodo && !ultima && !title ? 'periodo' : 'actividad';
+  const titulo = title?.[1] ?? title?.[2] ?? message.match(/\b(?:llamad[oa]|titulad[oa])\s+([^?!]+)[?!]*$/iu)?.[1]?.trim();
+  const detail = /\b(?:parciales|vueltas|laps|splits|descripcion|notas|ejercicios?)\b/.test(text);
+  const explicitCount = /\b(\d{1,2})\s+(?:ultim[oa]s?\s+)?(?:entrenos?|entrenamientos?|actividades|salidas|carreras|sesion(?:es)?|rutinas)\b/.exec(text);
+  const listado = !valoracion && /\b(?:listame|listado|lista|enumera\w*)\b/.test(text);
+  const plural = /\bultim[oa]s (?:\d{1,2} )?(?:entrenos|entrenamientos|actividades|salidas|carreras|sesiones|rutinas)\b/.test(text);
+  const modo = tendencia ? 'tendencia' : (listado || plural || Number(explicitCount?.[1]) > 1) && (!periodo || explicitCount) ? 'listado' :
+    record && !ultima && !titulo ? 'record' : periodo && !ultima && !titulo ? 'periodo' : 'actividad';
   return {
-    modo, sport_filter, titulo:title?.[1] ?? title?.[2] ?? null, include_latest_details:detail && !listado,
+    modo, sport_filter, titulo:titulo ?? null,
+    grupo_muscular:sport_filter === 'WeightTraining' && grupoMuscular && !titulo ? grupo : null,
+    include_latest_details:modo === 'actividad' && Boolean(detail || titulo),
     periodo, record, pulso, ahora:now.getTime(),
-    limit: listado ? Math.min(20,Math.max(1,Number(explicitCount?.[1]) || 5)) : tendencia ? 6 : 5,
+    limit: modo === 'listado' ? Math.min(20,Math.max(1,Number(explicitCount?.[1]) || 5)) : tendencia ? 6 : 5,
   };
 }
 
@@ -88,6 +118,7 @@ function duracion(seconds) {
 }
 
 function velocidad(row, max = false) {
+  if (sinMetricasDeRecorrido(row)) return '';
   const kmh = max ? row.max_speed_kmh : row.average_speed_kmh;
   const pace = max ? row.max_pace_seconds_per_km : row.average_pace_seconds_per_km;
   if (pace != null) {
@@ -99,16 +130,28 @@ function velocidad(row, max = false) {
 
 const titulo = row => row.name || row.sport_type || 'Actividad';
 const dia = row => row.start_date_local?.slice(0,10);
-const distancia = row => row.distance != null ? decimal.format(row.distance / 1000) + ' km' : '';
-const desnivel = row => row.total_elevation_gain != null ? decimal.format(row.total_elevation_gain) + ' m D+' : '';
+const distancia = row => !sinMetricasDeRecorrido(row) && row.distance != null ? decimal.format(row.distance / 1000) + ' km' : '';
+const desnivel = row => !sinMetricasDeRecorrido(row) && row.total_elevation_gain != null ? decimal.format(row.total_elevation_gain) + ' m D+' : '';
+const positivo = value => Number.isFinite(value) && value > 0;
+const duracionSesion = row => sinMetricasDeRecorrido(row) ? row.elapsed_time ?? row.moving_time : row.moving_time ?? row.elapsed_time;
+
+function medidasEsfuerzo(row) {
+  return [
+    positivo(row.average_heartrate) ? Math.round(row.average_heartrate) + ' ppm de media' : '',
+    positivo(row.max_heartrate) ? Math.round(row.max_heartrate) + ' ppm de máxima' : '',
+    positivo(row.calories) ? decimal.format(row.calories) + ' kcal' : '',
+    row.suffer_score != null ? decimal.format(row.suffer_score) + ' de esfuerzo relativo' : '',
+  ].filter(Boolean);
+}
 
 function ficha(row) {
-  return [titulo(row),dia(row),distancia(row),row.moving_time != null ? duracion(row.moving_time) : '',
-    velocidad(row),desnivel(row)].filter(Boolean).join(' · ');
+  const duration = duracionSesion(row);
+  const details = sinMetricasDeRecorrido(row) ? medidasEsfuerzo(row) : [velocidad(row),desnivel(row)];
+  return [titulo(row),dia(row),distancia(row),duration != null ? duracion(duration) : '',...details].filter(Boolean).join(' · ');
 }
 
 function comparar(activity, prior) {
-  if (!prior) return '';
+  if (!prior || sinMetricasDeRecorrido(activity) || sinMetricasDeRecorrido(prior)) return '';
   const pace = activity.average_pace_seconds_per_km;
   const beforePace = prior.average_pace_seconds_per_km;
   const speed = activity.average_speed_kmh, beforeSpeed = prior.average_speed_kmh;
@@ -134,29 +177,33 @@ function explicar(activity) {
   const heading = 'En «' + titulo(activity) + '»' + (dia(activity) ? ' (' + dia(activity) + ')' : '');
   const numbers = [distancia(activity),desnivel(activity),activitySpeed && activitySpeed + ' de media',peak && peak + ' de pico'].filter(Boolean);
   const lines = [numbers.length ? heading + ' registraste ' + numbers.join(', ') + '.' : heading + ' guardaste una actividad en Strava.'];
-  if (activity.moving_time != null && activity.elapsed_time != null) {
+  if (sinMetricasDeRecorrido(activity)) {
+    const duration = duracionSesion(activity);
+    if (duration != null) lines.push('Duración de ' + duracion(duration) + '.');
+  } else if (activity.moving_time != null && activity.elapsed_time != null) {
     const difference = Math.max(0,activity.elapsed_time - activity.moving_time);
     lines.push('Estuviste ' + duracion(activity.moving_time) + ' en movimiento de ' + duracion(activity.elapsed_time) +
       ' totales' + (difference ? ', con ' + duracion(difference) + ' de diferencia.' : '.'));
   } else if (activity.moving_time != null) lines.push('Tiempo en movimiento de ' + duracion(activity.moving_time) + '.');
   else if (activity.elapsed_time != null) lines.push('Tiempo total de ' + duracion(activity.elapsed_time) + '.');
   const intensity = [
-    activity.average_heartrate != null ? Math.round(activity.average_heartrate) + ' ppm de media' : '',
-    activity.max_heartrate != null ? Math.round(activity.max_heartrate) + ' ppm de máxima' : '',
+    ...medidasEsfuerzo(activity),
     activity.average_watts != null ? decimal.format(activity.average_watts) + ' W medios' : '',
     activity.kilojoules != null ? decimal.format(activity.kilojoules) + ' kJ de trabajo' : '',
-    activity.suffer_score != null ? decimal.format(activity.suffer_score) + ' de esfuerzo relativo' : '',
   ].filter(Boolean);
   if (intensity.length) lines.push('Strava registró ' + intensity.join(', ') + '.');
   return lines.join(' ');
 }
 
-const nombresDeporte = {Ride:'Bici',Run:'Carrera',WeightTraining:'Fuerza',Walk:'Caminata',Hike:'Senderismo',Swim:'Natación'};
+const nombresDeporte = {
+  Ride:'Bici',Run:'Carrera',WeightTraining:'Fuerza',Crossfit:'CrossFit',Yoga:'Yoga',Pilates:'Pilates',
+  HighIntensityIntervalTraining:'HIIT',Elliptical:'Elíptica',StairStepper:'Escaladora',Walk:'Caminata',Hike:'Senderismo',Swim:'Natación',
+};
 const nombresRecord = {
   distance:'Mayor distancia',moving_time:'Mayor tiempo en movimiento',elapsed_time:'Mayor duración total',
   total_elevation_gain:'Mayor desnivel',average_speed:'Mayor velocidad media',max_speed:'Mayor velocidad punta',
 };
-const deporteDe = row => deporteStrava(row.sport_type) || 'Otro deporte';
+const deporteDe = row => deporteStrava(row.sport_type || row.type) || 'Otro deporte';
 const listado = rows => rows.map(row => '• ' + ficha(row)).join('\n');
 
 function numMedido(rows, field, predicate = Number.isFinite) {
@@ -170,15 +217,31 @@ function mediaMedida(rows, field, predicate) {
 }
 
 function totalesStrava(rows) {
-  const distance = numMedido(rows,'distance'), elevation = numMedido(rows,'total_elevation_gain');
+  const recorridos = rows.filter(row => !sinMetricasDeRecorrido(row));
+  const distance = numMedido(recorridos,'distance'), elevation = numMedido(recorridos,'total_elevation_gain');
   const moving = numMedido(rows,'moving_time'), elapsed = numMedido(rows,'elapsed_time');
+  const esfuerzo = recorridos.length ? [] : totalesEsfuerzo(rows);
   return [
     rows.length + (rows.length === 1 ? ' sesión' : ' sesiones'),
     distance.count ? decimal.format(distance.total / 1000) + ' km totales' : '',
     elapsed.count ? duracion(elapsed.total) + ' de tiempo total' + (elapsed.count === rows.length ? '' : ' registrado') : '',
-    moving.count ? duracion(moving.total) + ' en movimiento' : '',
+    moving.count && (recorridos.length || !elapsed.count) ? duracion(moving.total) + ' en movimiento' : '',
     elevation.count ? decimal.format(elevation.total) + ' m de desnivel acumulado' : '',
+    ...esfuerzo,
   ].filter(Boolean).join(' · ');
+}
+
+function totalesEsfuerzo(rows) {
+  const avg = mediaMedida(rows,'average_heartrate',positivo).media;
+  const peak = rows.reduce((max,row) => positivo(row.max_heartrate) ? Math.max(max,row.max_heartrate) : max,0);
+  const kcal = numMedido(rows,'calories',positivo).total;
+  const effort = mediaMedida(rows,'suffer_score').media;
+  return [
+    avg != null ? Math.round(avg) + ' ppm de media' : '',
+    peak ? Math.round(peak) + ' ppm de máxima' : '',
+    kcal ? decimal.format(kcal) + ' kcal registradas' : '',
+    effort != null ? decimal.format(effort) + ' de esfuerzo relativo medio' : '',
+  ];
 }
 
 function resumirPeriodo(rows, periodo) {
@@ -199,12 +262,12 @@ function resumirTendencia(rows) {
   const recent = rows.slice(0,size), earlier = rows.slice(size,2*size);
   const pace = deporteDe(rows[0]) === 'Run';
   const field = pace ? 'average_pace_seconds_per_km' : 'average_speed_kmh';
-  const positive = n => Number.isFinite(n) && n > 0;
-  const now = mediaMedida(recent,field,positive), before = mediaMedida(earlier,field,positive);
+  const withRoute = group => group.filter(row => !sinMetricasDeRecorrido(row));
+  const now = mediaMedida(withRoute(recent),field,positivo), before = mediaMedida(withRoute(earlier),field,positivo);
   const label = pace ? 'ritmo medio' : 'velocidad media';
   const sport = nombresDeporte[deporteDe(rows[0])] ?? deporteDe(rows[0]);
   const describeGroup = (group, measured, title) => {
-    const d = mediaMedida(group,'total_elevation_gain');
+    const d = mediaMedida(withRoute(group),'total_elevation_gain');
     const metric = measured.media == null ? 'sin ' + label + ' registrado' :
       velocidad({[field]:measured.media}) + ' de ' + label + (measured.count === group.length ? '' : ' en ' + measured.count + ' sesiones');
     return '• ' + title + ' (' + group.length + ' sesiones) · ' + metric +
@@ -226,7 +289,7 @@ function compararPulso(activity, previous) {
   const readings = [];
   for (const [field,label] of [['average_heartrate','medio'],['max_heartrate','máximo']]) {
     if (!(activity[field] > 0)) continue;
-    const prior = mediaMedida(previous,field,n => Number.isFinite(n) && n > 0);
+    const prior = mediaMedida(previous,field,positivo);
     if (prior.media == null) continue;
     const diff = Math.round(activity[field] - prior.media);
     const comparison = diff ? Math.abs(diff) + ' ppm ' + (diff > 0 ? 'por encima' : 'por debajo') : 'en línea';
@@ -256,7 +319,10 @@ export function resumirConsultaStrava(result) {
   const comparison = comparar(activity,sameSport[0]);
   if (comparison) paragraphs.push(comparison + ' Para comparar ritmos o velocidades, fíjate también en el desnivel y en el tipo de recorrido.');
   if (previous.length) paragraphs.push('Sesiones previas del mismo deporte\n' + listado(previous));
-  if (activity.description) paragraphs.push('Nota de la actividad\n' + activity.description);
+  if (activity.description) {
+    const label = esSesionGimnasio(activity) ? 'Ejercicios anotados' : 'Nota de la actividad';
+    paragraphs.push(label + '\n' + activity.description);
+  }
   for (const [label, splits] of [['Parciales',activity.splits_metric],['Vueltas',activity.laps]]) {
     if (splits?.length) paragraphs.push(label + '\n' + splits.map((split,index) =>
       '• ' + [String(split.split ?? split.lap_index ?? index+1),distancia(split),
