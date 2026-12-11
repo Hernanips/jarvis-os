@@ -37,8 +37,11 @@ function changeText(entry) {
   return details.join(' · ') || 'actualizada';
 }
 
-function conflictText(c) {
-  if (c.reason === 'dependency') return 'Dependencias pendientes: ' + c.dependencies.join(', ');
+function conflictText(c,names) {
+  if (c.reason === 'dependency') {
+    const pending = [...new Set(c.dependencies.map(id => names.get(id)).filter(Boolean))];
+    return pending.length ? 'Pendiente de completar: ' + pending.join(', ') : 'Queda una tarea previa por completar.';
+  }
   if (c.reason === 'fragmentation') return 'Necesita un hueco continuo de ' + c.requiredMinutes + ' min.';
   const hours = Math.floor(c.missingMinutes / 60), minutes = c.missingMinutes % 60;
   return 'Faltan ' + [hours && hours + ' h', minutes && minutes + ' min'].filter(Boolean).join(' ') + '.';
@@ -88,7 +91,8 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
   section('Cambios en Google Tasks', (data.cambiosExternos?.cambios ?? []).map(e =>
     (e.title?.trim() || e.cambios?.titulo || names.get(e.id) || e.id) + ' · ' + changeText(e)));
   section('Por aclarar', questions);
-  section('Conflictos', conflicts.map(c => (names.get(c.id) || c.id) + ' · ' + conflictText(c)));
+  for (const c of conflicts) if (c.title) names.set(c.id,c.title);
+  section('Conflictos', conflicts.map(c => (names.get(c.id) || c.id) + ' · ' + conflictText(c,names)));
 
   const status = append(card, 'p', '');
   status.setAttribute('role','status');

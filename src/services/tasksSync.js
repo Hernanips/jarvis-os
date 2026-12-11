@@ -168,6 +168,7 @@ export async function sincronizarHaciaGoogle(db, userId, diff, fn) {
     ids.add(entry.id)
     if (gid) remoteIds.add(gid)
   }
+  const approvedIds = new Map(work.map(({task,id}) => [task.id,id]))
   async function apply({task, move, planId, id}) {
     let row = await data(rows(db, userId).eq('id', id).maybeSingle())
     if (task.google_task_id && row?.google_task_id && task.google_task_id !== row.google_task_id)
@@ -175,6 +176,7 @@ export async function sincronizarHaciaGoogle(db, userId, diff, fn) {
     if (!row && task.google_task_id) row = await data(rows(db, userId).eq('google_task_id', task.google_task_id).maybeSingle())
     if (!row && move && !task.google_task_id) throw new Error('No existe la tarea que se quiere mover')
     const fields = plannedFields(task, row, planId)
+    if (task.dependencies?.length) fields.dependencias = task.dependencies.map(ref => approvedIds.get(ref) ?? ref)
     const args = {title: fields.titulo, lista: fields.lista, due_date: fields.fecha_planificada}
     if (!row) {
       if (task.google_task_id) {

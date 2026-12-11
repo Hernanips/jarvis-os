@@ -317,7 +317,8 @@ test('un inventario largo puede usar JSON objeto si el esquema deja poco presupu
   assert.deepEqual(formats,['json_object'])
   assert.equal(result.providerUsed,'groq')
   assert.equal(logs.length,1)
-  assert.deepEqual(Object.keys(logs[0]).sort(),['durationMs','estimatedPromptTokens','promptChars','provider','result'])
+  assert.deepEqual(Object.keys(logs[0]).sort(),['durationMs','estimatedPromptTokens','model','promptChars','provider','result'])
+  assert.equal(logs[0].model,'openai/gpt-oss-120b')
   assert.equal(logs[0].result,'OK')
   assert.ok(logs[0].promptChars > 0 && logs[0].estimatedPromptTokens > 0 && logs[0].durationMs >= 0)
 })
@@ -384,6 +385,35 @@ test('agrupa páginas que llegaron enumeradas y sitúa los dependientes tras el 
   const delivery = diff.toCreate.find(task => task.source_id === 'cerrar')
   assert.equal(delivery.dependencies.length,2)
   assert.ok(blocks.every(task => task.end <= delivery.start))
+})
+
+test('el proveedor elegido solo para planificación pasa de Groq a Gemini Lite inmediatamente tras 429', async t => {
+  const attempts = []
+  t.mock.method(console,'info',(_,metrics) => attempts.push([metrics.provider,metrics.model,metrics.result]))
+  const result = await extraerPlanificacion(mensaje,context,{
+    env:{...env,PLAN_EXTRACTION_PROVIDER:' " GroQ " ',GEMINI_LITE_MODEL:'models/ligero'},
+    esperar:assert.fail,fetch:async url => url.includes('api.groq.com') ? Response.json({},{status:429}) : answer('gemini'),
+  })
+  assert.equal(result.providerUsed,'gemini')
+  assert.deepEqual(attempts,[['groq','mock-backup','HTTP_429'],['gemini','ligero','OK']])
+})
+
+test('el timeout de extracción de Gemini por defecto es de 20 segundos y activa Groq', async t => {
+  t.mock.timers.enable({apis:['setTimeout']})
+  const calls = []
+  const pending = extraerPlanificacion(mensaje,context,{env,fetch:async (url,init) => {
+    if (url.includes('generativelanguage')) {
+      calls.push('gemini')
+      return new Promise((_,reject) => init.signal.addEventListener('abort',() => reject(init.signal.reason),{once:true}))
+    }
+    calls.push('groq')
+    return answer('groq')
+  }})
+  t.mock.timers.tick(19_999)
+  assert.deepEqual(calls,['gemini'])
+  t.mock.timers.tick(1)
+  assert.equal((await pending).providerUsed,'groq')
+  assert.deepEqual(calls,['gemini','groq'])
 })
 
 test('un error de autenticación termina en el primer intento', async () => {

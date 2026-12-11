@@ -170,3 +170,24 @@ test('identifica huecos fragmentados aunque sumen la duración pedida', () => {
   assert.equal(diff.conflicts[0].missingHours, 0)
   assert.equal(diff.toCreate.length, 0)
 })
+
+test('solo el trabajo flexible aprovecha huecos cortos y sus dependientes esperan al último bloque', () => {
+  const task = item('entrega',1,{title:'Montaje',estimated_minutes_per_unit:240,due_date:day})
+  const busyBlocks = [block('10:00','11:00'),block('12:00','13:00'),block('14:00','15:00')]
+  const config = {dayEnd:'16:30',endDate:day}
+  const after = item('enviar',1,{estimated_minutes_per_unit:30,due_date:day,dependencies:['entrega/1']})
+  const diff = run({newItems:[task,after],busyBlocks,config})
+  assert.deepEqual(diff.conflicts,[])
+  const sessions = diff.toCreate.filter(t => t.source_id === task.id)
+  assert.equal(sessions.reduce((sum,t) => sum+t.estimated_minutes_per_unit,0),240)
+  assert.ok(sessions.every(t => busyBlocks.every(b => Date.parse(t.end)<=Date.parse(b.start) || Date.parse(t.start)>=Date.parse(b.end))))
+  const delivery = diff.toCreate.find(t => t.source_id === after.id)
+  assert.deepEqual(delivery.dependencies,[sessions.at(-1).id])
+  assert.ok(delivery.start >= sessions.at(-1).end)
+  for (const flags of [{fixedSlot:true},{splittable:false},{work_date:day,work_start:'09:00',work_end:'16:30'}]) {
+    const fixed = run({newItems:[{...task,...flags}],busyBlocks,config})
+    assert.deepEqual(fixed.toCreate,[])
+    assert.equal(fixed.conflicts[0].reason,'fragmentation')
+    assert.equal(fixed.conflicts[0].title,'Montaje')
+  }
+})

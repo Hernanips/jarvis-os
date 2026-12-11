@@ -10,7 +10,7 @@ const instruction = [
   'ID nuevo breve. Para mover pendientes usa replanTaskIds:[{ref:"p1",preferred_date:"YYYY-MM-DD"}]; conserva su ID. dependencies admite p1.',
   'Prevalece la última corrección. Omite lo enviado. Cruza pendientes y memoria (el te=TE, te has=TAs). Fechas inciertas: null.',
   'Agrupa lotes repetitivos en 2–4 bloques en total antes del plazo: 14 páginas de sketchbook (5 libres, 9 perspectiva) no son 14 tareas. Un ítem por bloque, quantity:1, número/tipo de páginas en título y minutos de todo el bloque. Conserva todas las páginas.',
-  'Si faltan minutos estima y marca estimated: true (entrega 15, página 30–45, repaso o presentación 60–90).',
+  'splittable: false solo para citas o trabajo que exige una sesión continua; true para trabajo repartible. Si faltan minutos estima y marca estimated: true (entrega 15, página 30–45, repaso o presentación 60–90).',
   'Prioridad high/medium/low; si falta usa "medium". Lista real: universidad UPV, mascotas Mascotas; defecto Mis tareas o null.',
   'restricciones:{excludedWeekdays:[],weeklyBusy:[]}. Domingo=0; bloque {weekday,start,end} HH:MM. config ya está reservado.',
   'allowExcludedDay solo por petición expresa. dudas_criticas: [] salvo contradicción o tarea indeterminada; en español.',
@@ -27,7 +27,7 @@ const planSchema = strictObject({
     estimated:{type:'boolean'}, due_date:nullableString, preferred_date:nullableString,
     work_date:nullableString,work_start:nullableString,work_end:nullableString,
     priority:{type:'string',enum:['high','medium','low']}, lista:nullableString, asignatura:nullableString,
-    dependencies:{type:'array',items:{type:'string'}}, allowExcludedDay:{type:'boolean'}
+    dependencies:{type:'array',items:{type:'string'}}, allowExcludedDay:{type:'boolean'},splittable:{type:'boolean'}
   })},
   replanTaskIds:{type:'array',items:strictObject({ref:{type:'string'},preferred_date:nullableString,work_start:nullableString,work_end:nullableString})},
   restricciones:strictObject({
@@ -489,6 +489,9 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
       priority, lista: cleanText(item.lista) || null, asignatura: cleanText(item.asignatura) || null,
       dependencies:[...new Set(resolved)],...workHours(item,path)}
     if (item.work_date != null) out.work_date = planDay(item.work_date,path+'.work_date')
+    if (item.splittable != null && typeof item.splittable !== 'boolean') invalidPlan(path+'.splittable','se esperaba un booleano')
+    if (item.splittable != null) out.splittable = item.splittable
+    if (item.fixedSlot) out.splittable = false
     if (item.allowExcludedDay === true && out.preferred_date) out.allowExcludedDay = true
     return out
   })
@@ -756,12 +759,15 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
   const configs = {
     gemini: cloudPlanConfig('gemini', env),
     groq: cloudPlanConfig('groq', env),
-    local: {provider:'local', issues:[]},
+    local: {provider:'local',model:envValue(env.LOCAL_LLM_MODEL) || 'qwen3.5:9b',issues:[]},
   }
-  const selectorNames = ['LLM_PRIMARY_PROVIDER', 'LLM_FALLBACK_PROVIDER']
+  const selectorNames = ['PLAN_EXTRACTION_PROVIDER','LLM_PRIMARY_PROVIDER','LLM_FALLBACK_PROVIDER']
   const preferred = selectorNames.map(name => normalizarProveedor(env[name]))
   const ready = provider => providers.has(provider) && !configs[provider].issues.length
   const selected = [...new Set(preferred)].filter(ready)
+  if (['groq','gemini'].includes(preferred[0])) {
+    for (const cloud of ['gemini','groq']) if (ready(cloud) && !selected.includes(cloud)) selected.push(cloud)
+  }
   if (!selected.length) selected.push(...['gemini', 'groq'].filter(ready))
   const attempts = []
   const error = code => ({error: {code, attempts}})
@@ -771,7 +777,7 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     issues.push(...configs.gemini.issues, ...configs.groq.issues)
     return {error:{code:'INVALID_CONFIGURATION', attempts, detail:issues.join('. ') + '.'}}
   }
-  const geminiTimeout = configuredTimeout(env.GEMINI_PLAN_TIMEOUT_MS,45_000,60_000)
+  const geminiTimeout = configuredTimeout(env.GEMINI_PLAN_TIMEOUT_MS,20_000,60_000)
   const liteTimeout = configuredTimeout(env.GEMINI_LITE_PLAN_TIMEOUT_MS,15_000)
   let project
   try { project = preparePlanContext({...contexto, mensaje}) } catch { return error('INVALID_CONTEXT') }
@@ -795,7 +801,7 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     const input = provider === 'groq' ? groq.payload : payload
     const prompt = instruction + input + (config.format === 'schema' ? JSON.stringify(planSchema) : '')
     const started = performance.now()
-    const metrics = {provider,promptChars:prompt.length,estimatedPromptTokens:Math.ceil(Buffer.byteLength(prompt)/3),
+    const metrics = {provider,model:config.model,promptChars:prompt.length,estimatedPromptTokens:Math.ceil(Buffer.byteLength(prompt)/3),
       result:'OK'}
     try {
       const deadline = deps.timeoutMs ?? (provider === 'gemini' ? (config.lite ? liteTimeout : geminiTimeout) : 30_000)

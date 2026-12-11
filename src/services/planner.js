@@ -1,6 +1,7 @@
 // All interval endpoints are exclusive at the end. Internal times are epoch minutes.
 const MINUTE = 60_000
 const DAY = 1440
+const MAX_SESSION = 180, MIN_SESSION = 90
 const madrid = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
@@ -61,6 +62,69 @@ function interval(block) {
   return [start, end]
 }
 
+// Allocate minutes only after looking at real gaps and the remaining daily quota.
+// Prefer 90–180 minute sessions; shorter gaps are a last resort before reporting a deficit.
+function fitSessions(available, minutes, dailyLimit, job) {
+  const slots = []
+  for (const {d,slots:gaps} of available) {
+    let quota = Math.max(0,dailyLimit - d.used), allocated = 0
+    // When the daily quota binds, spend it on useful continuous gaps first.
+    for (const [a,b] of gaps.toSorted((x,y) => Math.min(MAX_SESSION,y[1]-y[0]) - Math.min(MAX_SESSION,x[1]-x[0]) || x[0]-y[0])) {
+      let spare = Math.min(b-a,quota)
+      const gap = {d,start:a}
+      quota -= spare
+      while (spare > 0) {
+        const capacity = Math.min(spare,MAX_SESSION)
+        slots.push({d,start:a,gap,capacity,load:d.used+allocated})
+        spare -= capacity
+        allocated += capacity
+      }
+    }
+  }
+  slots.sort((a,b) => Number(a.d.day > job.target) - Number(b.d.day > job.target) ||
+    Number(a.d.day === job.deadline) - Number(b.d.day === job.deadline) ||
+    Number(b.d.day === job.row.preferred_date) - Number(a.d.day === job.row.preferred_date) ||
+    a.load-b.load || a.start-b.start)
+  // Select enough slots before assigning durations, so an uneven last slot can still fit.
+  function select(candidates) {
+    let capacity = 0
+    const chosen = []
+    for (const slot of candidates) {
+      chosen.push(slot)
+      capacity += slot.capacity
+      if (capacity >= minutes) return chosen
+    }
+    return []
+  }
+  const earlier = slots.filter(s => s.d.day < job.deadline)
+  const candidates = earlier.reduce((n,s) => n+s.capacity,0) >= minutes ? earlier : slots
+  let chosen = select(candidates.filter(s => s.capacity >= MIN_SESSION))
+  if (!chosen.length || chosen.length*MIN_SESSION > minutes) {
+    chosen = select(candidates.toSorted((a,b) => b.capacity-a.capacity))
+  }
+  let remaining = minutes
+  let capacity = chosen.reduce((sum,s) => sum+s.capacity,0)
+  const minimum = chosen.length*MIN_SESSION <= minutes ? MIN_SESSION : 1
+  const byGap = new Map()
+  chosen.forEach((s,i) => {
+    capacity -= s.capacity
+    const duration = Math.min(s.capacity,Math.max(minimum,remaining-capacity,Math.ceil(remaining/(chosen.length-i))))
+    remaining -= duration
+    byGap.set(s.gap,(byGap.get(s.gap) ?? 0)+duration)
+  })
+  const sessions = []
+  for (const [gap,total] of byGap) {
+    let start = gap.start, left = total
+    while (left > 0) {
+      const duration = Math.ceil(left / Math.ceil(left/MAX_SESSION))
+      sessions.push({d:gap.d,start,end:start+duration})
+      start += duration
+      left -= duration
+    }
+  }
+  return sessions.sort((a,b) => a.start-b.start)
+}
+
 const ranks = { high: 3, medium: 2, low: 1 }
 function rank(priority = 'medium') {
   if (Number.isFinite(priority)) return priority
@@ -101,18 +165,18 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   const ids = new Set()
   const selected = new Set(replanTaskIds), preservedBlocks = []
   const groups = new Map(), scheduledUnits = new Map(), done = new Map(), jobs = []
-  const series = new Map()
+  const series = new Map(), numberedSources = new Set()
   let last = shift(today, 6)
   function register(id) {
     if (typeof id !== 'string' || !id || ids.has(id)) throw new TypeError('ID vacío o duplicado')
     ids.add(id)
   }
-  function job(row, id, duration, existing, big, unit = 0) {
+  function job(row, id, duration, existing, big, unit = 0, flexible = false) {
     if (row.due_date) last = [last, date(row.due_date)].sort().at(-1)
     if (row.preferred_date) last = [last, date(row.preferred_date)].sort().at(-1)
     if (row.work_date) last = [last,date(row.work_date)].sort().at(-1)
     if (existing && row.start) last = [last, local(instant(row.start)).slice(0, 10)].sort().at(-1)
-    jobs.push({row, id, duration: integer(duration, 1), existing, big, unit, priority: rank(row.priority)})
+    jobs.push({row, id, duration: integer(duration, 1), existing, big, unit, flexible, priority: rank(row.priority)})
   }
   for (const row of existingTasks) {
     register(row.id)
@@ -150,13 +214,15 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
       series.get(key).push({number:Number(block[2]),sourceId})
     }
     const quantity = integer(item.quantity, 1), minutes = integer(item.estimated_minutes_per_unit, 1)
+    const flexible = quantity === 1 && minutes > MAX_SESSION && !item.fixedSlot && item.splittable !== false &&
+      (item.splittable === true || !(item.work_date && (item.work_start || item.work_end)))
     const units = []
     for (let unit = 1; unit <= quantity; unit++) {
       const id = sourceId + '/' + unit
       register(id)
       units.push(id)
       const row = {...item, id, source_id: sourceId, quantity: 1, unit: unit + '/' + quantity, status: 'pending'}
-      job(row, id, minutes, false, minutes * quantity >= large, unit)
+      job(row, id, minutes, false, minutes * quantity >= large, unit, flexible)
     }
     groups.set(sourceId, units)
     scheduledUnits.set(sourceId, [])
@@ -183,6 +249,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     // Repeated numbers do not identify a unique series. Keep its explicit dependencies.
     if (new Set(seriesBlocks.map(b => b.number)).size !== seriesBlocks.length) continue
     seriesBlocks.sort((a,b) => a.number-b.number)
+    if (seriesBlocks.length > 1) for (const block of seriesBlocks) numberedSources.add(block.sourceId)
     for (let i=1; i<seriesBlocks.length; i++) predecessor.set(seriesBlocks[i].sourceId,seriesBlocks[i-1].sourceId)
   }
   for (const j of jobs) {
@@ -256,11 +323,13 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     }))
   }
   const missed = []
+  const completionIds = new Map()
   while (pending.length) {
     const ready = pending.filter(j => j.deps.every(id => done.has(id))).map(j => {
-      const choices = options(j).filter(({d}) => d.used + j.duration <= dailyLimit)
+      const available = options(j)
+      const choices = available.filter(({d}) => d.used + j.duration <= dailyLimit)
         .flatMap(({d, slots}) => slots.filter(([a, b]) => b - a >= j.duration).map(([a]) => ({d, a})))
-      return {j, choices}
+      return {j, choices, available}
     })
     if (!ready.length) {
       for (const j of pending) diff.conflicts.push({id: j.id, reason: 'dependency', dependencies: j.deps.filter(id => !done.has(id))})
@@ -268,10 +337,30 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     }
     ready.sort((a, b) => compare(a.j.row.work_date ?? a.j.deadline,b.j.row.work_date ?? b.j.deadline) ||
       Number(Boolean(b.j.row.work_date)) - Number(Boolean(a.j.row.work_date)) || b.j.priority - a.j.priority ||
-      a.choices.length - b.choices.length || b.j.duration - a.j.duration ||
+      Number(a.j.flexible) - Number(b.j.flexible) || a.choices.length - b.choices.length || b.j.duration - a.j.duration ||
       compare(a.j.row.source_id ?? a.j.id, b.j.row.source_id ?? b.j.id) || a.j.unit - b.j.unit)
-    const {j, choices} = ready[0]
+    const {j, choices, available} = ready[0]
     pending.splice(pending.indexOf(j), 1)
+    // Preserve sessions already divided by the extractor when they fit as proposed.
+    const alreadyDivided = numberedSources.has(j.row.source_id) || /\(bloque \d+\/(?:[2-9]|\d{2,})\)$/i.test(j.row.title ?? '')
+    if (j.flexible && (!alreadyDivided || !choices.length)) {
+      const sessions = fitSessions(available,j.duration,dailyLimit,j)
+      if (!sessions.length) { missed.push(j); continue }
+      let previous
+      for (const [index,{d,start,end}] of sessions.entries()) {
+        const id = j.row.source_id + '/' + (index+1)
+        if (index) register(id)
+        d.slots = cut(d.slots,start,end)
+        d.used += end-start
+        diff.toCreate.push({...j.row,id,unit:(index+1)+'/'+sessions.length,estimated_minutes_per_unit:end-start,
+          dependencies:previous ? [previous] : j.row.dependencies ?? [],start:iso(start),end:iso(end)})
+        previous = id
+      }
+      done.set(j.id,sessions.at(-1).end)
+      completionIds.set(j.id,previous)
+      completionIds.set(j.row.source_id,previous)
+      continue
+    }
     choices.sort((x, y) => Number(x.d.day > j.target) - Number(y.d.day > j.target) ||
       Number(y.d.day === j.row.preferred_date) - Number(x.d.day === j.row.preferred_date) ||
       x.d.used - y.d.used || x.a - y.a)
@@ -300,6 +389,16 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     }
     diff.conflicts.push({id: j.id, reason: missing ? 'capacity' : 'fragmentation',
       requiredMinutes: j.duration, missingMinutes: missing, missingHours: missing / 60})
+  }
+  // An external reference to the original single unit waits for the entire job.
+  const titles = new Map(jobs.map(j => [j.id,j.row.title ?? j.row.titulo]))
+  for (const row of [...diff.toCreate,...diff.toMove]) {
+    if (row.dependencies?.length) row.dependencies = row.dependencies.map(id =>
+      id === row.source_id+'/1' ? id : completionIds.get(id) ?? id)
+  }
+  for (const conflict of diff.conflicts) {
+    const title = titles.get(conflict.id)
+    if (title) conflict.title = title
   }
   return finish()
 }

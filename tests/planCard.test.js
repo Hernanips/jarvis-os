@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { mostrarPropuesta, mostrarSiEsPropuesta } from '../public/js/planCard.js';
 import { reconciliarDesdeGoogle } from '../src/services/tasksSync.js';
+import { planTasks } from '../src/services/planner.js';
 import { database } from './helpers/tasksDatabase.js';
 
 class Element {
@@ -92,6 +93,18 @@ test('bloquea dudas, conflictos, ausencia de firma y propuestas caducadas', t =>
     card.button('Descartar').click();
     assert.equal(card.children.length,1);
   }
+});
+
+test('un déficit real muestra el título de la tarea que no entró ni siquiera en bloques', t => {
+  const diff = planTasks({now:'2026-12-15T21:30:00+01:00',config:{maxDailyMinutes:90,endDate:'2026-12-16'},
+    newItems:[{id:'new_3',title:'Sketchbook (14 páginas)',quantity:1,estimated_minutes_per_unit:450,due_date:'2026-12-16'}]});
+  assert.equal(diff.conflicts[0].id,'new_3/1');
+  assert.equal(diff.conflicts[0].missingMinutes,360);
+  const card = render(t,{diff,planId:null});
+  const text = card.nodes().map(node => node.textContent).join('\n');
+  assert.match(text,/Sketchbook \(14 páginas\) · Faltan 6 h\./);
+  assert.doesNotMatch(text,/new_3/);
+  assert.equal(card.button('Aplicar plan'),undefined);
 });
 
 test('una respuesta de aplicación incierta permite reintentar la misma propuesta o revisarla', async t => {

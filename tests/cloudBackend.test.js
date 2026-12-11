@@ -4,6 +4,7 @@ import { createHmac, randomUUID } from 'node:crypto'
 import { database } from './helpers/tasksDatabase.js'
 import { elegirAccionRapida, extraerPlanificacion, transcribirAudio } from '../src/services/llmProvider.js'
 import { ejecutarModoPlan } from '../src/services/planningApi.js'
+import { sincronizarHaciaGoogle } from '../src/services/tasksSync.js'
 
 const now = new Date('2026-12-10T07:00:00Z')
 const env = {LLM_PRIMARY_PROVIDER:'groq', GEMINI_MODEL:'models/plan', GEMINI_LITE_MODEL:'models/lite',
@@ -238,6 +239,53 @@ for (const numbered of [false,true]) test('el dictado de Color y las fichas firm
     assert.ok(group.every(t => dia(t) < '2026-12-16' && t.due_date === '2026-12-16' && t.lista_nombre === 'UPV'))
   }
   assert.equal(supabaseClient.records[0].fecha_planificada,'2026-12-11')
+})
+
+test('una extracción de 450 min en new_3 ocupa sábado, domingo y lunes y conserva las fichas del lunes', async () => {
+  const supabaseClient = database()
+  supabaseClient.rpc = async () => ({data:true})
+  const message = 'El lunes por la tarde hacer las fichas 6 y 9 del transversal. Preparar el sketchbook antes del 16.'
+  const preview = await ejecutarModoPlan({mode:'plan_preview',message,config:{maxDailyMinutes:240}},{
+    userId:randomUUID(),supabaseClient,now:new Date('2026-12-11T21:15:00+01:00'),accessToken:'test',
+    env:{...env,LLM_PRIMARY_PROVIDER:'gemini',PLAN_EXTRACTION_PROVIDER:'groq'},
+    fetch:async (url,init) => {
+      if (url.includes('api.groq.com')) return response({choices:[{message:{content:JSON.stringify({newItems:[
+        {id:'new_3',title:'Sketchbook (14 páginas)',quantity:1,estimated_minutes_per_unit:450,due_date:'2026-12-16',lista:'UPV'},
+        {id:'fichas',title:'Fichas 6 y 9 del transversal',quantity:1,estimated_minutes_per_unit:90,lista:'UPV'},
+      ]})}}]})
+      assert.equal(init.method,'GET')
+      if (url.includes('calendarList')) return response({items:[{id:'clases'}]})
+      if (url.includes('/clases/events')) return response({items:[{summary:'Entrega Fichas 6 y 9 (Proyecto Transversal)',
+        start:{date:'2026-12-18'},end:{date:'2026-12-19'}}]})
+      if (url.includes('users/@me/lists?')) return response({items:[{id:'upv',title:'UPV'}]})
+      assert.ok(url.includes('/lists/upv/tasks?'))
+      return response({})
+    },
+  })
+  assert.equal(preview.status,200)
+  assert.equal(preview.body.providerUsed,'groq')
+  assert.deepEqual(preview.body.conflicts,[])
+  const rows = JSON.parse(Buffer.from(preview.body.planId.split('.')[0],'base64url')).diff.toCreate
+  const blocks = rows.filter(t => t.source_id === 'new_3').sort((a,b) => a.start.localeCompare(b.start))
+  assert.deepEqual(blocks.map(t => [t.unit,t.start.slice(0,10),t.estimated_minutes_per_unit]),[
+    ['1/3','2026-12-12',150],['2/3','2026-12-13',150],['3/3','2026-12-14',150],
+  ])
+  for (const [i,t] of blocks.entries()) {
+    assert.equal(t.title,'Sketchbook (14 páginas) ('+t.unit+')')
+    assert.equal(t.due_date,'2026-12-16')
+    assert.equal(Date.parse(t.end)-Date.parse(t.start),150*60_000)
+    if (i) assert.deepEqual(t.dependencies,[blocks[i-1].id])
+  }
+  const fichas = rows.find(t => t.source_id === 'fichas')
+  assert.deepEqual([fichas.start,fichas.end,fichas.due_date],['2026-12-14T14:00:00.000Z','2026-12-14T15:30:00.000Z','2026-12-18'])
+  const {diff} = preview.body
+  let created = 0
+  const create = async () => ({id:'google-'+(++created)})
+  await sincronizarHaciaGoogle(supabaseClient,diff.user_id,diff,create)
+  await sincronizarHaciaGoogle(supabaseClient,diff.user_id,diff,create)
+  assert.equal(created,rows.length)
+  const saved = blocks.map(t => supabaseClient.records.find(r => r.titulo === t.title))
+  assert.deepEqual(saved.map(r => r.dependencias),[[],[saved[0].id],[saved[1].id]])
 })
 
 test('plan_preview deja libres de tareas las clases del lunes 14 y martes 15 del horario UPV', async () => {
