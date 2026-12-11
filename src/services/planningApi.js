@@ -41,10 +41,10 @@ export async function ejecutarModoPlan(body, {userId, supabaseClient, accessToke
   if (typeof endDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(endDate) || !Number.isFinite(Date.parse(endDate)) ||
       new Date(endDate).toISOString().slice(0,10) !== endDate || endDate < today) return {status:400,body:{error:'Rango de planificación inválido.'}}
   const timeMax = new Date(Date.parse(endDate) + dayMs).toISOString().slice(0,10)
-  const [busyBlocks,tareasGoogleActuales] = await Promise.all([
-    crearGoogleCalendarAdapter(options).leerBloquesOcupados({timeMin:now.toISOString(),timeMax}),deps.leerTareasGoogle()])
+  const [calendar,tareasGoogleActuales] = await Promise.all([
+    crearGoogleCalendarAdapter(options).leerCalendarioPlan({timeMin:now.toISOString(),timeMax}),deps.leerTareasGoogle()])
   const proposal = await prepararPropuestaPlan({userId,mensaje,deps,contexto:{now:now.toISOString(),
-    busyBlocks,tareasGoogleActuales,config:{...body.config,endDate}}})
+    ...calendar,tareasGoogleActuales,config:{...body.config,endDate}}})
   if (proposal.error) return {status:502,body:proposal}
   let planId = null
   if (!proposal.questions.length && !proposal.conflicts.length) {

@@ -121,6 +121,25 @@ test('descuenta clases, exámenes y entrenos aunque se solapen', () => {
   checkIntervals(diff.toCreate)
 })
 
+test('una franja obligatoria agotada devuelve el déficit dentro de esa franja', () => {
+  const monday = '2026-12-14'
+  const diff = run({newItems:[item('fichas',1,{work_date:monday,work_start:'15:00',work_end:'21:00',
+    due_date:'2026-12-18',estimated_minutes_per_unit:150})],busyBlocks:[
+    {start:monday+'T16:00:00+01:00',end:monday+'T21:00:00+01:00'},
+  ]})
+  assert.deepEqual(diff.toCreate,[])
+  assert.deepEqual(diff.conflicts,[{id:'fichas/1',reason:'capacity',requiredMinutes:150,missingMinutes:90,missingHours:1.5}])
+})
+
+test('el día y la franja pueden fijarse por separado, también durante el horario de verano', () => {
+  const day = '2027-06-14'
+  const diff = run({now:'2027-06-12T08:00:00+02:00',config:{endDate:day},
+    newItems:[item('visita',1,{work_date:day,due_date:null}),item('estudio',1,{work_start:'16:00',work_end:'18:00',due_date:null})]})
+  assert.deepEqual(diff.conflicts,[])
+  assert.equal(diff.toCreate.find(t => t.source_id === 'visita').start,day+'T07:00:00.000Z')
+  assert.equal(diff.toCreate.find(t => t.source_id === 'estudio').start,'2027-06-12T14:00:00.000Z')
+})
+
 test('cuarenta horas en doce disponibles dejan exactamente veintiocho de déficit', () => {
   const diff = run({newItems: [item('examen', 40, {estimated_minutes_per_unit: 60, due_date: '2026-12-11'})],
     config: {maxDailyMinutes: 240}})

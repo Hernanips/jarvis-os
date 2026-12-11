@@ -123,11 +123,11 @@ export function crearGoogleCalendarAdapter({userId, supabaseClient, accessToken,
     }
   }
 
-  async function leerBloquesOcupados({timeMin, timeMax}) {
+  async function leerCalendarioPlan({timeMin, timeMax}) {
     const from = instant(timeMin), until = instant(timeMax)
     if (until <= from) throw new RangeError('Rango de Calendar vacío o invertido')
     const range = {timeMin:new Date(from).toISOString(), timeMax:new Date(until).toISOString(), timeZone:madrid}
-    const intervals = []
+    const intervals = [], entregas = []
     function add(start, end) {
       if (end <= start) throw new RangeError('Evento con intervalo vacío o invertido')
       if (end > from && start < until) intervals.push([Math.max(start,from), Math.min(end,until)])
@@ -146,9 +146,14 @@ export function crearGoogleCalendarAdapter({userId, supabaseClient, accessToken,
       const path = '/calendars/' + encodeURIComponent(cal.id) + '/events'
       for await (const event of pages(path, {...range, singleEvents:'true',
         fields:'nextPageToken,items(start,end,status,transparency,summary,eventType,attendees(self,responseStatus))'})) {
-        if (event.status === 'cancelled' || event.transparency === 'transparent' ||
+        if (event.status === 'cancelled' ||
             event.attendees?.some(a => a.self && a.responseStatus === 'declined')) continue
         const {start, end} = event
+        if (/\b(?:entregas?|fecha limite|deadline)\b/.test(normalizeLabel(event.summary))) {
+          const date = start?.date ?? isoEnZona(instant(start?.dateTime,start?.timeZone ?? cal.timeZone)).slice(0,10)
+          entregas.push({title:event.summary,date})
+        }
+        if (event.transparency === 'transparent') continue
         if (start?.date && !start.dateTime && !blocksAllDay(event, cal.summary)) continue
         add(instant(start?.dateTime ?? start?.date, start?.timeZone ?? cal.timeZone),
           instant(end?.dateTime ?? end?.date, end?.timeZone ?? cal.timeZone))
@@ -161,7 +166,8 @@ export function crearGoogleCalendarAdapter({userId, supabaseClient, accessToken,
       if (previous && interval[0] <= previous[1]) previous[1] = Math.max(previous[1], interval[1])
       else merged.push(interval)
     }
-    return merged.map(([start,end]) => ({start:isoEnZona(start), end:isoEnZona(end)}))
+    const busyBlocks = merged.map(([start,end]) => ({start:isoEnZona(start), end:isoEnZona(end)}))
+    return {busyBlocks,entregas}
   }
-  return {leerBloquesOcupados}
+  return {leerCalendarioPlan,leerBloquesOcupados:async range => (await leerCalendarioPlan(range)).busyBlocks}
 }

@@ -126,7 +126,8 @@ test('el dictado largo usa memoria, tareas pendientes y horarios para firmar un 
   assert.deepEqual(writes,[])
 })
 
-test('el dictado de Color y las fichas pasa de Gemini a Groq y firma las operaciones pendientes', async () => {
+for (const numbered of [false,true]) test('el dictado de Color y las fichas firma el lunes por la tarde y ordena el sketchbook: ' +
+  (numbered ? 'bloques ya numerados' : 'páginas por agrupar'), async () => {
   const mensaje = 'Vale, a ver, quiero que cambies lo de color para hoy, o sea, lo de mi parte del trabajo para hacerla mañana, ¿vale? En algún momento del día, no sé cuándo. Y luego, además tengo que hacer también, que yo creo que intentaré hacerlo mañana también, mi parte, digamos, del trabajo de grupal de historia, ¿vale? ¿Qué es eso? Se expone el 14 o el 16, ya lo veremos. Y luego, lo otro que me queda hacer, o sea, la ficha 7 ya la tenemos enviada, el lunes seguramente nos quedaremos por la tarde para hacer una ficha 6 y 9 del transversal. Y luego, realmente, lo que me queda sería el trabajo de evaluación, el TE de dibujo, que lo tengo que hacer. Eso estaría bien quitarmelo también rapidito, aunque todavía tengo que pensar la idea, porque es diseño en un personaje entero, entonces tengo que ver qué hago. y el sketchbook sí que me quedan todavía 14 páginas, que son 5 dibujos libres y 9 de perspectiva. Entonces eso lo tengo que adelantar bastante, que eso claro, se entrega todo el 16. Estaría bastante bien el sketchbook, se puede terminar el mismo 16 en clase, aún así tenerlo ya prácticamente todo o tenerlo todo hecho si es posible y el de pues antes del 16 también sabes y luego ya está'
   const userId = randomUUID()
   const color = {id:randomUUID(),user_id:userId,titulo:'Mi parte del trabajo de Color',estado:'pending',
@@ -146,7 +147,17 @@ test('el dictado de Color y las fichas pasa de Gemini a Groq y firma las operaci
     fetch:async (url,init) => {
       if (['www.googleapis.com','tasks.googleapis.com'].includes(new URL(url).hostname)) {
         assert.equal(init.method,'GET')
-        if (url.includes('calendarList')) return response({})
+        if (url.includes('calendarList')) return response({items:[{id:'academico'}]})
+        if (url.includes('/academico/events')) {
+          const entrega = (title,day,extra={}) => ({summary:title,start:{date:'2026-12-'+day},
+            end:{date:'2026-12-'+(day+1)},...extra})
+          return response({items:[
+            entrega('Entrega Ficha 7 (Proyecto Transversal)',14),
+            entrega('Entrega Fichas 6 y 9 (Proyecto Transversal)',18,{transparency:'transparent'}),
+            entrega('Entrega Fichas 6 y 9 (Proyecto Transversal)',15,{status:'cancelled'}),
+            {summary:'Tutoría privada',start:{dateTime:'2026-12-14T15:00:00+01:00'},end:{dateTime:'2026-12-14T16:00:00+01:00'}},
+          ]})
+        }
         if (url.includes('users/@me/lists?')) return response({items:[{id:'upv',title:'UPV'}]})
         assert.ok(url.includes('/lists/upv/tasks?'))
         return response({items:[{id:color.google_task_id,title:color.titulo,status:'needsAction',due:'2026-12-11T00:00:00Z'}]})
@@ -165,15 +176,25 @@ test('el dictado de Color y las fichas pasa de Gemini a Groq y firma las operaci
       assert.ok(Buffer.byteLength(init.body) + body.max_completion_tokens + 256 < 8000)
       assert.deepEqual(input.tareasPendientes,[{id:'p1',title:color.titulo,lista:'UPV',preferred_date:'2026-12-11'}])
       assert.ok(!init.body.includes(color.id))
+      assert.doesNotMatch(init.body,/Tutoría privada|Entrega Ficha 7 \(Proyecto Transversal\)/)
       const task = (title,extra={}) => ({title,quantity:1,lista:'UPV',...extra})
       const content = {replanTaskIds:[{ref:'p1',preferred_date:'12/12/2026'}],newItems:[
         task(color.titulo),task('Enviar ficha 7',{id:'enviada'}),
         task('Mi parte del trabajo de Historia',{id:'',preferred_date:'2026-12-12'}),
-        task('Ficha 6 del transversal',{preferred_date:'2026-12-14',dependencies:['enviada']}),
-        task('Ficha 9 del transversal',{id:'p1',preferred_date:'2026-12-14'}),
+        ...(numbered ? [task('Fichas 6 y 9 del transversal',{preferred_date:'2026-12-12',due_date:'2026-12-14',
+          estimated_minutes_per_unit:150})] : [
+          task('Ficha 6 del transversal',{preferred_date:'2026-12-12',due_date:'2026-12-14',dependencies:['enviada']}),
+          task('Ficha 9 del transversal',{id:'p1',preferred_date:'2026-12-12',due_date:'2026-12-14'}),
+        ]),
         task('TE de Dibujo: diseñar el personaje',{due_date:'16/12/2026',preferred_date:'2026-12-15'}),
-        task('Sketchbook libre',{id:'lote',quantity:5,due_date:'2026-12-16'}),
-        task('Sketchbook perspectiva',{id:'lote',quantity:9,due_date:'2026-12-16'}),
+        ...(numbered ? [
+          task('Sketchbook: Bloque 3 (4 páginas de perspectiva restantes)',{estimated_minutes_per_unit:160,due_date:'2026-12-16'}),
+          task('Sketchbook: Bloque 1 (5 páginas libres)',{estimated_minutes_per_unit:200,due_date:'2026-12-16'}),
+          task('Sketchbook: Bloque 2 (5 páginas de perspectiva)',{estimated_minutes_per_unit:200,due_date:'2026-12-16'}),
+        ] : [
+          task('Sketchbook libre',{id:'lote',quantity:5,due_date:'2026-12-16'}),
+          task('Sketchbook perspectiva',{id:'lote',quantity:9,due_date:'2026-12-16'}),
+        ]),
       ]}
       return response({choices:[{message:{content:'```json\n'+JSON.stringify(content)+'\n```'}}]})
     },
@@ -188,16 +209,28 @@ test('el dictado de Color y las fichas pasa de Gemini a Groq y firma las operaci
   const {toCreate,toMove} = JSON.parse(Buffer.from(payload,'base64url')).diff
   const dia = task => task.start.slice(0,10)
   assert.deepEqual(toMove.map(t => [t.id,t.google_task_id,dia(t)]),[[color.id,color.google_task_id,'2026-12-12']])
-  assert.equal(toCreate.length,8)
+  assert.equal(toCreate.length,numbered ? 6 : 8)
   assert.equal(new Set(toCreate.map(t => t.id)).size,toCreate.length)
   assert.ok(!toCreate.some(t => /color|ficha 7/i.test(t.title)))
   const historia = toCreate.find(t => t.title.includes('Historia'))
   assert.equal(dia(historia),'2026-12-12')
   assert.equal(historia.due_date,null)
-  for (const n of [6,9]) assert.equal(dia(toCreate.find(t => t.title.startsWith('Ficha '+n))),'2026-12-14')
+  const fichas = toCreate.filter(t => t.title.startsWith('Ficha'))
+  assert.equal(fichas.length,numbered ? 1 : 2)
+  for (const t of fichas) {
+    assert.equal(dia(t),'2026-12-14')
+    assert.ok(Date.parse(t.start) >= Date.parse('2026-12-14T16:00:00+01:00'))
+    assert.ok(Date.parse(t.end) <= Date.parse('2026-12-14T21:00:00+01:00'))
+    assert.equal(t.due_date,'2026-12-18')
+  }
+  if (numbered) assert.deepEqual([fichas[0].start,fichas[0].end],['2026-12-14T15:00:00.000Z','2026-12-14T17:30:00.000Z'])
   const te = toCreate.find(t => t.title.startsWith('TE de Dibujo'))
   assert.ok(dia(te) < '2026-12-16')
-  for (const [prefix,pages] of [['Sketchbook libre',5],['Sketchbook perspectiva',9]]) {
+  if (numbered) {
+    const blocks = toCreate.filter(t => t.title.startsWith('Sketchbook')).sort((a,b) => a.start.localeCompare(b.start))
+    assert.deepEqual(blocks.map(t => /Bloque (\d+)/.exec(t.title)[1]),['1','2','3'])
+    assert.ok(blocks.every((t,i) => !i || t.start >= blocks[i-1].end))
+  } else for (const [prefix,pages] of [['Sketchbook libre',5],['Sketchbook perspectiva',9]]) {
     const group = toCreate.filter(t => t.title.startsWith(prefix))
     assert.equal(group.length,2)
     assert.equal(group.reduce((sum,t) => sum + Number(/(\d+) páginas?/.exec(t.title)[1]),0),pages)

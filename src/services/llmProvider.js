@@ -5,7 +5,8 @@ import { contextoChatStrava, resumirConsultaStrava } from './stravaInsights.js'
 const instruction = [
   'Extrae el plan en Europe/Madrid. Node asigna los huecos.',
   'Devuelve solo el objeto JSON con newItems, replanTaskIds, restricciones y dudas_criticas.',
-  'newItems: [{id,title,quantity,estimated_minutes_per_unit,estimated,due_date,preferred_date,priority,lista,asignatura,dependencies,allowExcludedDay}].',
+  'newItems: [{id,title,quantity,estimated_minutes_per_unit,estimated,due_date,preferred_date,work_date,work_start,work_end,priority,lista,asignatura,dependencies,allowExcludedDay}].',
+  'Día de trabajo pedido → work_date; franja obligatoria → work_start/work_end HH:MM Madrid (tarde 15:00–21:00). Si faltan, null. preferred_date es flexible; due_date solo la entrega del mismo trabajo. Enlaza cada bloque numerado con el anterior.',
   'ID nuevo breve. Para mover pendientes usa replanTaskIds:[{ref:"p1",preferred_date:"YYYY-MM-DD"}]; conserva su ID. dependencies admite p1.',
   'Prevalece la última corrección. Omite lo enviado. Cruza pendientes y memoria (el te=TE, te has=TAs). Fechas inciertas: null.',
   'Agrupa lotes repetitivos en 2–4 bloques en total antes del plazo: 14 páginas de sketchbook (5 libres, 9 perspectiva) no son 14 tareas. Un ítem por bloque, quantity:1, número/tipo de páginas en título y minutos de todo el bloque. Conserva todas las páginas.',
@@ -24,10 +25,11 @@ const planSchema = strictObject({
   newItems:{type:'array',items:strictObject({
     id:{type:'string'}, title:{type:'string'}, quantity:{type:'integer'}, estimated_minutes_per_unit:{type:'integer'},
     estimated:{type:'boolean'}, due_date:nullableString, preferred_date:nullableString,
+    work_date:nullableString,work_start:nullableString,work_end:nullableString,
     priority:{type:'string',enum:['high','medium','low']}, lista:nullableString, asignatura:nullableString,
     dependencies:{type:'array',items:{type:'string'}}, allowExcludedDay:{type:'boolean'}
   })},
-  replanTaskIds:{type:'array',items:strictObject({ref:{type:'string'},preferred_date:nullableString})},
+  replanTaskIds:{type:'array',items:strictObject({ref:{type:'string'},preferred_date:nullableString,work_start:nullableString,work_end:nullableString})},
   restricciones:strictObject({
     excludedWeekdays:{type:'array',items:{type:'integer'}},
     weeklyBusy:{type:'array',items:strictObject({weekday:{type:'integer'},start:{type:'string'},end:{type:'string'}})},
@@ -320,8 +322,8 @@ function previewIds(items, existingTasks, pendingIds) {
   const existing = new Set(existingTasks.flatMap(({id}) => [id, id.split('/')[0]]))
   const reserved = new Set([...existing,...aliases])
   for (const item of items) {
-    if (Array.isArray(item?.dependencies)) {
-      for (const ref of item.dependencies) if (typeof ref === 'string') reserved.add(ref.trim().split('/')[0])
+    for (const refs of [item?.dependencies,item?.dependsOn]) {
+      if (Array.isArray(refs)) for (const ref of refs) if (typeof ref === 'string') reserved.add(ref.trim().split('/')[0])
     }
   }
   let sequence = 0
@@ -441,6 +443,17 @@ function groupSketchbookPages(proposed, allocate) {
   }))
 }
 
+function workHours(item, path) {
+  const hours = {}
+  for (const key of ['work_start','work_end']) {
+    if (item?.[key] == null) continue
+    if (!hourPattern.test(item[key])) invalidPlan(path+'.'+key,'se esperaba una hora HH:MM')
+    hours[key] = item[key]
+  }
+  if (hours.work_start && hours.work_end && hours.work_start >= hours.work_end) invalidPlan(path+'.work_end','franja vacía o invertida')
+  return hours
+}
+
 function normalize(parsed, existingTasks, mensaje, pendingIds) {
   if (!Array.isArray(parsed?.newItems)) invalidPlan('newItems','se esperaba una lista')
   const questions = parsed.dudas_criticas ?? []
@@ -462,7 +475,8 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
     const dependencies = item.dependencies ?? []
     if (!title) invalidPlan(path+'.title','se esperaba un título')
     if (!['high','medium','low'].includes(priority)) invalidPlan(path+'.priority','prioridad desconocida')
-    const resolved = Array.isArray(dependencies) && dependencies.map(refs.resolve)
+    const dependsOn = item.dependsOn ?? []
+    const resolved = Array.isArray(dependencies) && Array.isArray(dependsOn) && [...dependencies,...dependsOn].map(refs.resolve)
     if (!resolved || !resolved.every(Boolean)) {
       invalidPlan(path+'.dependencies','se esperaba una lista de referencias')
     }
@@ -473,13 +487,14 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
       estimated: minutes == null || item.estimated !== false,
       due_date:planDay(item.due_date,path+'.due_date'), preferred_date:planDay(item.preferred_date,path+'.preferred_date'),
       priority, lista: cleanText(item.lista) || null, asignatura: cleanText(item.asignatura) || null,
-      dependencies:[...new Set(resolved)]}
+      dependencies:[...new Set(resolved)],...workHours(item,path)}
+    if (item.work_date != null) out.work_date = planDay(item.work_date,path+'.work_date')
     if (item.allowExcludedDay === true && out.preferred_date) out.allowExcludedDay = true
     return out
   })
   const requested = parsed.replanTaskIds ?? []
   if (!Array.isArray(requested)) invalidPlan('replanTaskIds','se esperaba una lista')
-  const moves = new Map()
+  const moves = new Map(), moveHours = new Map()
   for (const [index,move] of requested.entries()) {
     const path = 'replanTaskIds[' + index + ']'
     const ref = typeof move === 'string' ? move : move?.ref
@@ -488,6 +503,7 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
     const day = planDay(move?.preferred_date,path+'.preferred_date')
     if (moves.has(id) && moves.get(id) !== day) invalidPlan(path+'.preferred_date','destinos contradictorios')
     moves.set(id,day)
+    moveHours.set(id,workHours(move,path))
   }
   const pending = existingTasks.filter(task => task.status === 'pending')
   const replanTaskIds = [...moves.keys()]
@@ -519,7 +535,8 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
     invalidPlan('newItems','extracción vacía con solo preguntas opcionales')
   }
   const replanDates = Object.fromEntries([...moves].filter(([,day]) => day))
-  const tasks = existingTasks.map(task => {
+  const tasks = existingTasks.map(original => {
+    const task = moveHours.has(original.id) ? {...original,...moveHours.get(original.id)} : original
     if (!moves.get(task.id) || task.estimated_minutes_per_unit || (task.start && task.end)) return task
     return {...task, estimated_minutes_per_unit:estimateMinutes(cleanText(task.title ?? task.titulo)), estimated:true}
   })

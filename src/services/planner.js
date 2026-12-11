@@ -70,7 +70,7 @@ function rank(priority = 'medium') {
 
 /**
  * Pure preview. now and busyBlocks/existingTasks start/end use ISO with offset.
- * due_date is inclusive. preferred_date is soft. Existing start/end are optional.
+ * due_date is inclusive. preferred_date is soft; work_date and local work_start/end are mandatory.
  * Supply stable item IDs for cross-item dependencies. Anonymous items use
  * their input position as a preview ID. A group dependency requires all units.
  * busyBlocks are external commitments, excluding the tasks being planned.
@@ -101,6 +101,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   const ids = new Set()
   const selected = new Set(replanTaskIds), preservedBlocks = []
   const groups = new Map(), scheduledUnits = new Map(), done = new Map(), jobs = []
+  const series = new Map()
   let last = shift(today, 6)
   function register(id) {
     if (typeof id !== 'string' || !id || ids.has(id)) throw new TypeError('ID vacío o duplicado')
@@ -109,6 +110,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   function job(row, id, duration, existing, big, unit = 0) {
     if (row.due_date) last = [last, date(row.due_date)].sort().at(-1)
     if (row.preferred_date) last = [last, date(row.preferred_date)].sort().at(-1)
+    if (row.work_date) last = [last,date(row.work_date)].sort().at(-1)
     if (existing && row.start) last = [last, local(instant(row.start)).slice(0, 10)].sort().at(-1)
     jobs.push({row, id, duration: integer(duration, 1), existing, big, unit, priority: rank(row.priority)})
   }
@@ -141,6 +143,12 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
       while (ids.has(sourceId) || sourceIds.has(sourceId)) sourceId += '-'
     }
     register(sourceId)
+    const block = /^(.+?)[\s:·–—-]+bloque\s+(\d+)\b/iu.exec(item.title ?? '')
+    if (block) {
+      const key = JSON.stringify([item.lista ?? '',block[1].trim().normalize('NFC').toLocaleLowerCase('es')])
+      if (!series.has(key)) series.set(key,[])
+      series.get(key).push({number:Number(block[2]),sourceId})
+    }
     const quantity = integer(item.quantity, 1), minutes = integer(item.estimated_minutes_per_unit, 1)
     const units = []
     for (let unit = 1; unit <= quantity; unit++) {
@@ -170,7 +178,16 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     }
     days.push({day, slots, used, excluded:excludedWeekdays.has(weekday)})
   }
+  const predecessor = new Map()
+  for (const seriesBlocks of series.values()) {
+    // Repeated numbers do not identify a unique series. Keep its explicit dependencies.
+    if (new Set(seriesBlocks.map(b => b.number)).size !== seriesBlocks.length) continue
+    seriesBlocks.sort((a,b) => a.number-b.number)
+    for (let i=1; i<seriesBlocks.length; i++) predecessor.set(seriesBlocks[i].sourceId,seriesBlocks[i-1].sourceId)
+  }
   for (const j of jobs) {
+    const previous = predecessor.get(j.row.source_id)
+    if (previous) j.row.dependencies = [...new Set([...(j.row.dependencies ?? []),previous])]
     j.deps = (j.row.dependencies ?? []).flatMap(id => groups.get(id) ?? [id])
     j.deadline = j.row.due_date ?? last
     j.target = j.big && j.row.due_date ? shift(j.deadline, -lead) : j.deadline
@@ -181,8 +198,14 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     done.set(j.id, end)
   }
   function allowsDay(j, d) {
+    if (j.row.work_date) return j.row.work_date === d.day
     if (j.existing && Object.hasOwn(replanDates,j.id) && d.day !== replanDates[j.id]) return false
     return !d.excluded || (j.row.allowExcludedDay === true && j.row.preferred_date === d.day)
+  }
+  function workSlots(j,d,after = -Infinity) {
+    const start = j.row.work_start ? boundary(d.day,clock(j.row.work_start),false) : -Infinity
+    const end = j.row.work_end ? boundary(d.day,clock(j.row.work_end),true) : Infinity
+    return d.slots.map(([a,b]) => [Math.max(a,start,after),Math.min(b,end)]).filter(([a,b]) => a < b)
   }
   function recordNewUnit(row) {
     // Units of an item are interchangeable when allocating time. Insert each
@@ -220,7 +243,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
       done.set(j.id, b)
     } else if (d && allowsDay(j,d) && d.day <= j.deadline && d.used + j.duration <= dailyLimit &&
         b - a === j.duration && j.deps.every(id => done.has(id) && done.get(id) <= a) &&
-        d.slots.some(([l, r]) => l <= a && b <= r)) {
+        workSlots(j,d).some(([l, r]) => l <= a && b <= r)) {
       reserve(d, a, b, j)
     } else continue
     diff.unchanged.push(j.row)
@@ -229,7 +252,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   function options(j) {
     const after = j.deps.reduce((t, id) => Math.max(t, done.get(id) ?? Infinity), -Infinity)
     return days.filter(d => allowsDay(j,d) && d.day <= j.deadline && !(late && d.day === today)).map(d => ({
-      d, slots: d.slots.map(([a, b]) => [Math.max(a, Math.ceil(after)), b]).filter(([a, b]) => a < b),
+      d, slots: workSlots(j,d,Math.ceil(after)),
     }))
   }
   const missed = []
@@ -243,7 +266,8 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
       for (const j of pending) diff.conflicts.push({id: j.id, reason: 'dependency', dependencies: j.deps.filter(id => !done.has(id))})
       break
     }
-    ready.sort((a, b) => compare(a.j.deadline, b.j.deadline) || b.j.priority - a.j.priority ||
+    ready.sort((a, b) => compare(a.j.row.work_date ?? a.j.deadline,b.j.row.work_date ?? b.j.deadline) ||
+      Number(Boolean(b.j.row.work_date)) - Number(Boolean(a.j.row.work_date)) || b.j.priority - a.j.priority ||
       a.choices.length - b.choices.length || b.j.duration - a.j.duration ||
       compare(a.j.row.source_id ?? a.j.id, b.j.row.source_id ?? b.j.id) || a.j.unit - b.j.unit)
     const {j, choices} = ready[0]
