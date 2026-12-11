@@ -5,7 +5,7 @@ import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/servic
 import { contextoChatStrava, detectarConsultaStrava } from '../src/services/stravaInsights.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
 import { pideAccionCalendario, pideCrearEvento, pidePlanificacion } from '../src/services/planningIntent.js';
-import { aclaracionEventoNuevo } from '../src/services/googleApi.js';
+import { borradorEventoNuevo, esRespuestaEventoPendiente } from '../src/services/googleApi.js';
 import { confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
 import {
   llamarOllamaLocal,
@@ -74,7 +74,7 @@ async function leerReferenciaRapida(userId, tipo) {
 }
 
 async function continuarEventoPendiente(userId, respuesta) {
-  if (!/^\s*(?:a la(?:s)?\b|en\s+|\d{1,2}:\d{2}\b)/i.test(respuesta)) return null;
+  if (!esRespuestaEventoPendiente(respuesta)) return null;
   const {data,error} = await supabase.from('chat_messages').select('role,content').eq('user_id',userId)
     .gte('created_at',new Date(Date.now() - 30 * 60000).toISOString()).order('created_at',{ascending:false}).limit(2);
   if (error || data?.length !== 2) return null;
@@ -289,7 +289,7 @@ function extraerRecibos(nombre, args, res) {
   if (!res || res.ok === false || res.error) return [];
 
   if (nombre === 'crear_evento') {
-    return [{ type: 'CALENDAR', label: args.title + ' · ' + args.start_time }];
+    return [{ type: 'CALENDAR', label: (res.titulo || args.title) + ' · ' + (res.inicio || args.start_time) }];
   }
   if (nombre === 'editar_evento') {
     return [{ type: 'CALENDAR', label: 'Editado: ' + (args.new_title || args.search_title) }];
@@ -525,14 +525,14 @@ export default async function handler(req, res) {
         const catalogo = peticionCalendario ? await ejecutarHerramienta('listar_calendarios_google',{},userId,googleToken,googleRefreshToken) :
           accionSobreTareas && !notaSeleccionada ? await ejecutarHerramienta('listar_listas_tasks',{},userId,googleToken,googleRefreshToken) : null;
         if (peticionCalendario && !catalogo?.ok) return res.status(200).json({reply:catalogo?.error || 'No pude consultar los calendarios de Google.',actions:[],docs:[]});
-        const preguntaCalendario = peticionEventoNuevo && aclaracionEventoNuevo(message,catalogo.nombresEditables);
-        if (preguntaCalendario) {
-          const turnCreatedAt = await guardarTurnoRapido(userId,message,preguntaCalendario);
-          return res.status(200).json({reply:preguntaCalendario,actions:[],docs:[],provider:'formateador',turnCreatedAt});
+        const borradorEvento = peticionEventoNuevo ? borradorEventoNuevo(message,catalogo.nombresEditables) : null;
+        if (borradorEvento?.pregunta) {
+          const turnCreatedAt = await guardarTurnoRapido(userId,message,borradorEvento.pregunta);
+          return res.status(200).json({reply:borradorEvento.pregunta,actions:[],docs:[],provider:'formateador',turnCreatedAt});
         }
         const {call,text,provider} = notaSeleccionada ? {call:{name:'leer_nota_drive',args:notaSeleccionada}} :
           await elegirAccionRapida(message,[{functionDeclarations:declaraciones}],today,
-          {listasGoogle:catalogo?.listas?.map(lista => lista.title),calendariosGoogle:catalogo?.nombresEditables,referencia,reserveGroq:reservarGroq})
+          {listasGoogle:catalogo?.listas?.map(lista => lista.title),calendariosGoogle:catalogo?.nombresEditables,borradorEvento,referencia,reserveGroq:reservarGroq})
           .catch(error => {
             // Recover only an unambiguous, read-only daily status request.
             if (/^\s*¿?\s*(?:qu[eé] (?:tareas? )?tengo(?: pendientes?)?|cu[aá]les son mis tareas pendientes)(?: para)? hoy\s*[?!.]*\s*$/i.test(message)) {
@@ -563,7 +563,7 @@ export default async function handler(req, res) {
         }
         const result = call ? await ejecutarHerramienta(call.name,args,userId,
           catalogo?._newGoogleAccessToken || googleToken,googleRefreshToken,
-          {mensaje:message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,
+          {mensaje:message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,borradorEvento,
             notaExacta:!receta && (analizarNota || consultarNotaAnterior),tareaExacta:referencia?.tipo === 'tarea'}) : null;
         const actions = result ? extraerRecibos(call.name,args,result) : [];
         const docs = result?._docPreview ? [result._docPreview] : [];

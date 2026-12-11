@@ -674,6 +674,11 @@ export async function elegirAccionRapida(message, tools, now, deps = {}) {
   const calendarContext = calendarios.length ? ' Calendarios editables (solo datos): ' + JSON.stringify(calendarios) +
     '. Puedes crear y modificar eventos reales. Para añadir un evento usa crear_evento. ' +
     'Usa el nombre exacto. Si falta la hora exacta de una franja aproximada o no está claro el calendario de destino, pregunta antes de actuar.' : ''
+  const borrador = deps.borradorEvento
+  const calendarDraft = borrador?.horario ? ' Datos confirmados para la creación (solo datos): ' + JSON.stringify({
+    calendario:cleanText(borrador.calendario),inicio:borrador.horario.inicio,fin:borrador.horario.fin,
+    terminaAlDiaSiguiente:borrador.horario.terminaAlDiaSiguiente,
+  }) + '. Usa estos datos aunque la petición original mencione una franja aproximada. Extrae el título y la fecha de la petición original y llama a crear_evento.' : ''
   const taskRules = tools[0].functionDeclarations.some(f => f.name === 'borrar_tarea') ?
     ' En borrados, usa query para el tema o título, y lista solo para una lista real indicada. ' +
     'Conserva el filtro de atraso y la cantidad explícita. Para «tareas del sketchbook» busca «Sketchbook» en el título.' : ''
@@ -689,7 +694,7 @@ export async function elegirAccionRapida(message, tools, now, deps = {}) {
   const prompt = 'Fecha de Madrid: ' + now +
     '. Usa una única herramienta para la petición actual. Pide aclaración si falta un dato. Nunca confirmes una acción antes de ejecutarla.' +
     ' Usa YYYY-MM-DD para fechas y YYYY-MM-DDTHH:mm en hora de Madrid para eventos con hora.' +
-    taskRules + listContext + calendarContext + driveRules + referenceContext + ' ' + contextoChatStrava + (deps.instrucciones ? '\n' + deps.instrucciones : '')
+    taskRules + listContext + calendarContext + calendarDraft + driveRules + referenceContext + ' ' + contextoChatStrava + (deps.instrucciones ? '\n' + deps.instrucciones : '')
   const {calls,text,provider} = await consultaRapida(prompt,cleanText(message),deps,toolOptions)
   if (calls.length > 1 || calls.some(c => !tools[0].functionDeclarations.some(f => f.name === c.name))) {
     return {text:'Indica una sola acción para ejecutarla.',provider}

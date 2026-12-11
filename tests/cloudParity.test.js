@@ -60,7 +60,7 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
   }
   const {supabase} = await import('../src/config/clients.js')
   const {default:handler} = await import('../api/index.js')
-  const {ejecutarAccionGoogle} = await import('../src/services/googleApi.js')
+  const {borradorEventoNuevo,ejecutarAccionGoogle} = await import('../src/services/googleApi.js')
   t.mock.method(supabase.auth,'getUser',async () => ({data:{user:{id:userId}}}))
   t.mock.method(supabase,'rpc',async name => {
     assert.equal(name,'reserve_groq_tokens')
@@ -192,6 +192,87 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
     const clarified = await send({message:'A las 17:30 en Académico'})
     assert.match(clarified.reply,/Quedada con los de clase.*Académico/)
     assert.equal(writes.at(-1),'/calendar/v3/calendars/academic/events')
+  })
+
+  await t.test('Calendar conserva el destino y las horas de las dos conversaciones de Preview', async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-11T12:00:00+01:00')})
+    const history = [], writes = [], modelos = []
+    const calendars = ['Personal','Deporte','Académico','Extraacadémico']
+    t.mock.method(supabase,'from',name => {
+      assert.equal(name,'chat_messages')
+      return {insert:async rows => {history.push(...rows); return {error:null}},select(){return this},eq(){return this},
+        gte(){return this},order(){return this},async limit(n){return {data:history.slice(-n).reverse()}}}
+    })
+    t.mock.method(globalThis,'fetch',async (input,init) => {
+      const {hostname,pathname} = new URL(input)
+      if (hostname === 'generativelanguage.googleapis.com') {
+        const body = JSON.parse(init.body)
+        modelos.push(body)
+        assert.deepEqual(body.tools[0].functionDeclarations.map(tool => tool.name),['crear_evento'])
+        assert.match(body.systemInstruction.parts[0].text,/Fecha de Madrid: 2026-12-11/)
+        // The backend owns the confirmed slots, even if a model proposes different times or destination.
+        return geminiCall('crear_evento',{title:'Quedada con los de clase',start_time:'2026-12-15T16:00',end_time:'2026-12-15T16:30',calendar_name:'Deporte'})
+      }
+      assert.equal(hostname,'www.googleapis.com')
+      if (pathname.endsWith('/calendarList')) return Response.json({items:calendars.map((summary,i) => ({
+        id:'calendar-'+i,summary,accessRole:'owner',primary:i === 0,
+      }))})
+      if (init.method === 'POST') {
+        writes.push({pathname,...JSON.parse(init.body)})
+        return Response.json({id:'created-event'})
+      }
+      assert.ok(modelos.length,'No debe listar los eventos mientras falten datos')
+      assert.match(pathname,/\/calendars\/calendar-\d\/events$/)
+      return Response.json({items:[]})
+    })
+    const original = 'Pon en el calendario que el martes he quedado por la tarde con los de clase'
+    const originalPersonal = 'Pon en el calendario personal que el martes he quedado por la tarde con los de clase'
+    const first = await send({message:original})
+    assert.match(first.reply,/hora exacta y en qué calendario.*Personal, Deporte, Académico, Extraacadémico/)
+    const second = await send({message:'Pues en el personal'})
+    assert.equal(second.reply,'¿A qué hora exacta quieres que ponga el evento?')
+    assert.deepEqual(writes,[])
+    assert.deepEqual(modelos,[])
+    const range = await send({message:'De 5pm a 9pm'})
+    assert.equal(range.status,200)
+    assert.match(range.reply,/Quedada con los de clase.*Personal.*2026-12-15 de 17:00 a 21:00/)
+    assert.equal(writes.length,1)
+    assert.equal(writes[0].pathname,'/calendar/v3/calendars/calendar-0/events')
+    assert.deepEqual(writes[0].start,{dateTime:'2026-12-15T17:00:00',timeZone:'Europe/Madrid'})
+    assert.deepEqual(writes[0].end,{dateTime:'2026-12-15T21:00:00',timeZone:'Europe/Madrid'})
+    assert.match(modelos[0].contents[0].parts[0].text,/Pues en el personal\nDe 5pm a 9pm/)
+    assert.match(modelos[0].systemInstruction.parts[0].text,/"calendario":"Personal","inicio":"17:00","fin":"21:00"/)
+
+    history.length = 0
+    modelos.length = 0
+    const named = await send({message:originalPersonal})
+    assert.equal(named.reply,'¿A qué hora exacta quieres que ponga el evento?')
+    assert.deepEqual(modelos,[])
+    const hour = await send({message:'A las 5pm'})
+    assert.equal(hour.status,200)
+    assert.match(hour.reply,/Quedada con los de clase.*Personal.*2026-12-15 de 17:00 a 18:00/)
+    assert.equal(writes.length,2)
+    assert.equal(writes[1].pathname,'/calendar/v3/calendars/calendar-0/events')
+    assert.deepEqual(writes[1].start,{dateTime:'2026-12-15T17:00:00',timeZone:'Europe/Madrid'})
+    assert.deepEqual(writes[1].end,{dateTime:'2026-12-15T18:00:00',timeZone:'Europe/Madrid'})
+
+    for (const [respuesta,inicio,fin] of [
+      ['5 pm','17:00','18:00'], ['5:30pm','17:30','18:30'], ['17h','17:00','18:00'], ['a las 5','17:00','18:00'],
+      ['de 17 a 21','17:00','21:00'], ['17:00-21:00','17:00','21:00'], ['en Personal a las 17:00','17:00','18:00'],
+      ['a las cinco y media','17:30','18:30'], ['a las 5 de la mañana','05:00','06:00'],
+    ]) {
+      const borrador = borradorEventoNuevo(originalPersonal + '\n' + respuesta,calendars)
+      assert.equal(borrador.calendario,'Personal',respuesta)
+      assert.equal(borrador.pregunta,'',respuesta)
+      assert.deepEqual(borrador.horario,{inicio,fin,terminaAlDiaSiguiente:false},respuesta)
+    }
+    const dated = borradorEventoNuevo('Pon en el calendario Personal que el martes 15 a las 5pm tengo clase',calendars)
+    assert.deepEqual(dated.horario,{inicio:'17:00',fin:'18:00',terminaAlDiaSiguiente:false})
+    history.length = 0
+    await send({message:original})
+    const complete = await send({message:'en Personal a las 17:00'})
+    assert.match(complete.reply,/Personal.*2026-12-15 de 17:00 a 18:00/)
+    assert.equal(writes.length,3)
   })
 
   await t.test('el chat de nutrición usa Groq si Gemini falla al escoger la consulta', async t => {

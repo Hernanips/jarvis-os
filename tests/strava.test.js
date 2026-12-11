@@ -23,9 +23,9 @@ const banned = /pendientes de hoy|atrasad[ao]s|sin fecha/i
 test('fuerza sin ejercicios anotados explica el límite de Strava y oculta las vueltas vacías', () => {
   for (const sport_type of ['WeightTraining','Workout']) {
     const reply = resumirConsultaStrava({conectado:true,modo:'actividad',entrenos:[{
-      name:'Brazooo',sport_type,distance:0,elapsed_time:2700,description:'',laps:[{lap_index:0,distance:0,moving_time:0}],
+      name:'Brazooo',sport_type,distance:0,elapsed_time:3455,description:'',laps:[{lap_index:0,distance:0,moving_time:3455}],
     }]})
-    assert.match(reply,/Duración de 45 min/)
+    assert.match(reply,/Duración de 57 min 35 s/)
     assert.match(reply,/La API pública de Strava no expone las series de Garmin/)
     assert.match(reply,/anotas los ejercicios en la descripción/)
     assert.doesNotMatch(reply,/Vueltas|Ejercicios anotados|No pude consultar/)

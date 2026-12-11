@@ -329,7 +329,8 @@ export function resumirConsultaStrava(result) {
       'Esta actividad no tiene una descripción. La API pública de Strava no expone las series de Garmin. Si anotas los ejercicios en la descripción, aparecerán aquí.' :
       'Esta actividad no tiene una descripción guardada en Strava.');
   }
-  for (const [label, splits] of [['Parciales',activity.splits_metric],['Vueltas',activity.laps]]) {
+  const vueltas = esSesionGimnasio(activity) ? [] : activity.laps;
+  for (const [label, splits] of [['Parciales',activity.splits_metric],['Vueltas',vueltas]]) {
     const medidas = splits?.flatMap((split,index) => {
       const duration = split.moving_time || split.elapsed_time;
       const fields = [distancia(split),positivo(duration) && duracion(duration),

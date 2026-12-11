@@ -15,28 +15,102 @@ function normalizar(texto) {
 }
 
 function calendarioMencionado(mensaje, nombres) {
-  const texto = String(mensaje ?? '');
-  const destino = [...texto.matchAll(/\b(?:en|al|a)\s+(?:(?:el|mi)\s+)?calendario\s+(?!que\b|el\b|para\b|hoy\b|mañana\b)(?:«([^»]+)»|"([^"]+)"|([^,.!?\n]+?)(?=\s+(?:el|para|a las|hoy|mañana|al calendario)\b|[,.!?\n]|$))/giu)].at(-1);
-  const nombre = (destino?.[1] ?? destino?.[2] ?? destino?.[3])?.trim();
-  if (nombre) return nombre;
-  const frase = ' ' + normalizar(texto).replace(/[^\p{L}\p{N}]+/gu,' ').trim() + ' ';
-  const directos = nombres.filter(cal => frase.includes(' en ' + normalizar(cal) + ' ') || frase.includes(' a ' + normalizar(cal) + ' '));
-  return directos.length === 1 ? directos[0] : '';
+  for (const turno of String(mensaje ?? '').split(/\r?\n/).reverse()) {
+    const destino = [...turno.matchAll(/\b(?:en|al|a)\s+(?:(?:el|mi)\s+)?calendario\s+(?!que\b|el\b|para\b|hoy\b|mañana\b)(?:«([^»]+)»|"([^"]+)"|([^,.!?]+?)(?=\s+(?:que|el|para|a las|hoy|mañana|al calendario)\b|[,.!?]|$))/giu)].at(-1);
+    const nombre = (destino?.[1] ?? destino?.[2] ?? destino?.[3])?.trim();
+    if (nombre) return nombre;
+    const frase = ' ' + normalizar(turno).replace(/[^\p{L}\p{N}]+/gu,' ').replace(/\b(?:en|a) (?:el|la|mi) /g,' en ').trim() + ' ';
+    const directos = nombres.filter(cal => frase.includes(' en ' + normalizar(cal) + ' ') || frase.includes(' a ' + normalizar(cal) + ' '));
+    if (directos.length === 1) return directos[0];
+    if (directos.length > 1) return '';
+  }
+  return '';
 }
 
-export function aclaracionEventoNuevo(mensaje, calendarios = []) {
-  if (!mensaje) return '';
-  if (!calendarios.length) return 'No encontré calendarios editables en tu cuenta de Google.';
-  const texto = normalizar(mensaje);
-  const franja = /\b(?:(?:por la|esta|de) (?:manana|tarde|noche)|a (?:primera|ultima) hora)\b/.test(texto);
-  const hora = /\b(?:(?:[01]?\d|2[0-3])(?:[:.]\d{2}|\s*h\b)|a (?:la|las) (?:\d{1,2}|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce)\b|a (?:mediodia|medianoche))/.test(texto);
-  const faltaHora = franja && !hora;
-  const faltaCalendario = calendarios.length > 1 && !calendarioMencionado(mensaje,calendarios);
-  if (faltaCalendario) {
-    return (faltaHora ? '¿A qué hora exacta y en qué calendario quieres que lo ponga?' : '¿En qué calendario quieres que lo ponga?') +
-      ' Calendarios editables: ' + calendarios.join(', ') + '.';
+const horasEscritas = ['una','dos','tres','cuatro','cinco','seis','siete','ocho','nueve','diez','once','doce'];
+const AM_PM = String.raw`[ap]\.?[ \t]*m\.?`;
+const complementoHora = String.raw`y[ \t]+(?:media|cuarto)|menos[ \t]+cuarto`;
+const sufijoHora = String.raw`(?:${AM_PM}|h(?:oras?)?|${complementoHora})`;
+const reloj = String.raw`(?:\d{1,2}(?:[:.]\d{2})?|${horasEscritas.join('|')}|mediodia|medianoche)(?:[ \t]*${sufijoHora})?`;
+const rangoHoras = new RegExp(String.raw`(?<![\w:.-])((?:desde|de)[ \t]+(?:las?[ \t]+)?)?(${reloj})[ \t]*(?:\ba\b|\bhasta\b|[-–—])[ \t]*(?:las?[ \t]+)?(${reloj})(?![\w:]|[.-]\d)`);
+const horaConPrefijo = new RegExp(String.raw`\b(?:a|sobre|desde)\s+(?:las?\s+)?(${reloj})(?![\w:]|[.-]\d)`, 'g');
+const horaConFormato = new RegExp(String.raw`(?<![\w:.-])(\d{1,2}(?:[:.]\d{2}(?:[ \t]*${AM_PM})?|[ \t]*(?:${AM_PM}|h(?:oras?)?)))(?![\w:]|[.-]\d)`, 'g');
+const partesHora = new RegExp(String.raw`^(\d{1,2}|${horasEscritas.join('|')})(?:[:.](\d{2}))?(?:[ \t]*(${sufijoHora}))?$`);
+const meridianoFinal = new RegExp(String.raw`(${AM_PM})$`);
+const respuestaConHora = new RegExp(String.raw`^(?:de\s+(?:las?\s+)?)?${reloj}(?=$|\s|[-–—,.;!?])`);
+const horaAislada = new RegExp(String.raw`^(${reloj})[.!?]?$`);
+const sinMuletilla = texto => texto.replace(/^(?:(?:pues|vale|ok|mejor)[,\s]+)+/, '');
+
+function minutosHora(valor, franja, otroMeridiano) {
+  if (valor === 'mediodia') return 720;
+  if (valor === 'medianoche') return 0;
+  const [,hora,minuto,sufijo] = partesHora.exec(valor) ?? [];
+  if (!hora) return null;
+  let hh = /^\d/.test(hora) ? Number(hora) : horasEscritas.indexOf(hora) + 1;
+  const mm = Number(minuto ?? 0);
+  const meridiano = /^[ap]/.test(sufijo ?? '') ? sufijo[0] : '';
+  if (hh > 23 || mm > 59 || (meridiano && (hh < 1 || hh > 12))) return null;
+  if (meridiano) hh = hh % 12 + (meridiano === 'p' ? 12 : 0);
+  else if (!sufijo?.startsWith('h') && !(minuto && hora.length === 2) && hh > 0 && hh < 12) {
+    if (otroMeridiano === 'p' || (!otroMeridiano && /^(?:tarde|noche)$/.test(franja))) hh += 12;
   }
-  return faltaHora ? '¿A qué hora exacta quieres que ponga el evento?' : '';
+  const ajuste = /^y\s+media$/.test(sufijo) ? 30 : /^y\s+cuarto$/.test(sufijo) ? 15 : /^menos\s+cuarto$/.test(sufijo) ? -15 : 0;
+  return (hh * 60 + mm + ajuste + 1440) % 1440;
+}
+
+const hhmm = minutos => String(Math.floor(minutos % 1440 / 60)).padStart(2,'0') + ':' + String(minutos % 60).padStart(2,'0');
+const meridianoDe = valor => meridianoFinal.exec(valor)?.[1][0];
+
+function horarioEvento(texto, franja) {
+  const duracion = /\b(?:durante|dura|durara)\s+(\d{1,2})\s*(h(?:oras?)?|min(?:utos?)?)\b/.exec(texto);
+  const minutosDuracion = duracion ? Number(duracion[1]) * (duracion[2].startsWith('h') ? 60 : 1) : 60;
+  for (const turno of texto.split(/\r?\n/).reverse()) {
+    const linea = sinMuletilla(turno.trim());
+    const rango = rangoHoras.exec(linea);
+    if (rango && (rango[1] || rango.index === 0 || !/^\d{1,2}$/.test(rango[2]))) {
+      const inicio = minutosHora(rango[2],franja,meridianoDe(rango[3]));
+      const fin = minutosHora(rango[3],franja,meridianoDe(rango[2]));
+      if (inicio == null || fin == null || inicio === fin) return null;
+      return {inicio:hhmm(inicio),fin:hhmm(fin),terminaAlDiaSiguiente:fin < inicio};
+    }
+    const horas = [...linea.matchAll(horaConPrefijo),...linea.matchAll(horaConFormato)]
+      .filter(match => !/\b(?:durante|dura|durara|unos|unas)\s*$/.test(linea.slice(0,match.index)))
+      .sort((a,b) => a.index - b.index);
+    const hora = horas[0]?.[1] ?? horaAislada.exec(linea)?.[1];
+    if (hora) {
+      const inicio = minutosHora(hora,franja);
+      if (inicio == null) return null;
+      const fin = inicio + (minutosDuracion > 0 && minutosDuracion < 1440 ? minutosDuracion : 60);
+      return {inicio:hhmm(inicio),fin:hhmm(fin),terminaAlDiaSiguiente:fin >= 1440};
+    }
+  }
+  return undefined;
+}
+
+export function esRespuestaEventoPendiente(mensaje) {
+  const texto = sinMuletilla(normalizar(mensaje));
+  return /^(?:en(?:\s|$)|(?:a|sobre) las?\s)/.test(texto) || respuestaConHora.test(texto);
+}
+
+export function borradorEventoNuevo(mensaje, calendarios = []) {
+  if (!mensaje) return {pregunta:''};
+  if (!calendarios.length) return {pregunta:'No encontré calendarios editables en tu cuenta de Google.'};
+  const texto = normalizar(mensaje);
+  const franja = [...texto.matchAll(/\b(?:(?:por la|esta|de(?: la)?) (manana|tarde|noche)|a (?:primera|ultima) hora)\b/g)].at(-1);
+  const horario = horarioEvento(texto,franja?.[1]);
+  const mencionado = calendarioMencionado(mensaje,calendarios);
+  const calendario = mencionado ? calendarios.find(nombre => normalizar(nombre) === normalizar(mencionado)) ?? mencionado :
+    calendarios.length === 1 ? calendarios[0] : '';
+  const faltaHora = horario === null || (Boolean(franja) && !horario);
+  const faltaCalendario = !calendario;
+  let pregunta = '';
+  if (faltaCalendario) {
+    pregunta = (faltaHora ? '¿A qué hora exacta y en qué calendario quieres que lo ponga?' : '¿En qué calendario quieres que lo ponga?') +
+      ' Calendarios editables: ' + calendarios.join(', ') + '.';
+  } else if (faltaHora) {
+    pregunta = '¿A qué hora exacta quieres que ponga el evento?';
+  }
+  return {pregunta,calendario,horario};
 }
 
 function limpiarTituloBusqueda(texto) {
@@ -552,24 +626,33 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
 
     // 2. EVENTOS DE CALENDARIO
     if (accion === 'crear_evento') {
-      const pregunta = aclaracionEventoNuevo(contexto.mensaje,nombresEditables);
-      if (pregunta) return {ok:false,requiere_confirmacion:true,error:pregunta};
-      const destino = destinoPedido(args.calendar_name) || (misCalendarios.length === 1 ? nombresEditables[0] : null);
+      const borrador = contexto.borradorEvento ?? borradorEventoNuevo(contexto.mensaje,nombresEditables);
+      if (borrador.pregunta) return {ok:false,requiere_confirmacion:true,error:borrador.pregunta};
+      const destino = borrador.calendario || args.calendar_name || (misCalendarios.length === 1 ? nombresEditables[0] : null);
       const calDestino = buscarCalendarioPorNombre(destino);
       if (!calDestino) return aclararCalendario(destino);
-      const esTodoElDia = args.start_time && !String(args.start_time).includes('T');
+      const fechaObj = String(args.start_time ?? '').slice(0,10);
+      const inicioDia = new Date(fechaObj + 'T00:00:00Z');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(fechaObj) || !Number.isFinite(inicioDia.getTime()) ||
+          inicioDia.toISOString().slice(0,10) !== fechaObj) {
+        return {ok:false,requiere_confirmacion:true,error:'¿Qué fecha quieres para el evento?'};
+      }
+      const horario = borrador.horario;
+      const diaSiguiente = () => new Date(inicioDia.getTime() + 86400000).toISOString().slice(0,10);
+      const inicio = horario ? `${fechaObj}T${horario.inicio}` : args.start_time;
+      const fin = horario ? `${horario.terminaAlDiaSiguiente ? diaSiguiente() : fechaObj}T${horario.fin}` : args.end_time;
+      const esTodoElDia = !String(inicio).includes('T');
 
-      const startObj = formatearFechaHoraEvento(args.start_time, false);
+      const startObj = formatearFechaHoraEvento(inicio, false);
       let endObj;
       if (esTodoElDia) {
-        endObj = formatearFechaHoraEvento(args.start_time, true);
-      } else if (args.end_time) {
-        endObj = formatearFechaHoraEvento(args.end_time, false);
+        endObj = formatearFechaHoraEvento(inicio, true);
+      } else if (fin) {
+        endObj = formatearFechaHoraEvento(fin, false);
       } else {
-        const [fechaP, horaP] = String(args.start_time).split('T');
-        const [hh, mm] = (horaP || '09:00').split(':').map(Number);
-        const hFin = String((hh + 1) % 24).padStart(2, '0');
-        endObj = formatearFechaHoraEvento(`${fechaP}T${hFin}:${String(mm || 0).padStart(2, '0')}`, false);
+        const [hh,mm] = String(inicio).slice(11,16).split(':').map(Number);
+        const minutos = hh * 60 + mm + 60;
+        endObj = formatearFechaHoraEvento(`${minutos >= 1440 ? diaSiguiente() : fechaObj}T${hhmm(minutos)}`, false);
       }
 
       const payload = {
@@ -605,9 +688,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       }
 
       // Anti-duplicado real: comprobamos si ya existe un evento equivalente ese día en cualquier calendario
-      const fechaObj = String(args.start_time || '').substring(0, 10);
-      if (/^\d{4}-\d{2}-\d{2}$/.test(fechaObj)) {
-        const inicioDia = new Date(`${fechaObj}T00:00:00Z`);
+      {
         const minCheck = new Date(inicioDia.getTime() - 12 * 3600 * 1000).toISOString();
         const maxCheck = new Date(inicioDia.getTime() + 36 * 3600 * 1000).toISOString();
         const limpiarTituloEv = (s) => normalizar(s).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -659,7 +740,12 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       return {
         ok: true,
         _newGoogleAccessToken: tokenRenovadoEnEstaLlamada,
-        mensaje: `Evento "${payload.summary}" creado en el calendario "${calDestino.summaryOverride || calDestino.summary}"`
+        titulo:payload.summary,
+        inicio:startObj.dateTime ?? startObj.date,
+        fin:endObj.dateTime ?? endObj.date,
+        mensaje: `Evento "${payload.summary}" creado en el calendario "${nombreCalendario(calDestino)}" el ${fechaObj}` +
+          (esTodoElDia ? ' (todo el día).' : ` de ${startObj.dateTime.slice(11,16)} a ${endObj.dateTime.slice(11,16)}` +
+            (endObj.dateTime.slice(0,10) === fechaObj ? '.' : ` del ${endObj.dateTime.slice(0,10)}.`))
       };
     }
 
