@@ -14,6 +14,31 @@ function normalizar(texto) {
     .trim();
 }
 
+function calendarioMencionado(mensaje, nombres) {
+  const texto = String(mensaje ?? '');
+  const destino = [...texto.matchAll(/\b(?:en|al|a)\s+(?:(?:el|mi)\s+)?calendario\s+(?!que\b|el\b|para\b|hoy\b|mañana\b)(?:«([^»]+)»|"([^"]+)"|([^,.!?\n]+?)(?=\s+(?:el|para|a las|hoy|mañana|al calendario)\b|[,.!?\n]|$))/giu)].at(-1);
+  const nombre = (destino?.[1] ?? destino?.[2] ?? destino?.[3])?.trim();
+  if (nombre) return nombre;
+  const frase = ' ' + normalizar(texto).replace(/[^\p{L}\p{N}]+/gu,' ').trim() + ' ';
+  const directos = nombres.filter(cal => frase.includes(' en ' + normalizar(cal) + ' ') || frase.includes(' a ' + normalizar(cal) + ' '));
+  return directos.length === 1 ? directos[0] : '';
+}
+
+export function aclaracionEventoNuevo(mensaje, calendarios = []) {
+  if (!mensaje) return '';
+  if (!calendarios.length) return 'No encontré calendarios editables en tu cuenta de Google.';
+  const texto = normalizar(mensaje);
+  const franja = /\b(?:(?:por la|esta|de) (?:manana|tarde|noche)|a (?:primera|ultima) hora)\b/.test(texto);
+  const hora = /\b(?:(?:[01]?\d|2[0-3])(?:[:.]\d{2}|\s*h\b)|a (?:la|las) (?:\d{1,2}|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce)\b|a (?:mediodia|medianoche))/.test(texto);
+  const faltaHora = franja && !hora;
+  const faltaCalendario = calendarios.length > 1 && !calendarioMencionado(mensaje,calendarios);
+  if (faltaCalendario) {
+    return (faltaHora ? '¿A qué hora exacta y en qué calendario quieres que lo ponga?' : '¿En qué calendario quieres que lo ponga?') +
+      ' Calendarios editables: ' + calendarios.join(', ') + '.';
+  }
+  return faltaHora ? '¿A qué hora exacta quieres que ponga el evento?' : '';
+}
+
 function limpiarTituloBusqueda(texto) {
   return normalizar(
     String(texto || '')
@@ -287,9 +312,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     }
 
     function destinoPedido(nombre) {
-      const texto = contexto.mensaje || '';
-      const destino = [...texto.matchAll(/\b(?:en|al|a)\s+(?:(?:el|mi)\s+)?calendario\s+(?:«([^»]+)»|"([^"]+)"|([^,.!?\n]+?)(?=\s+(?:el|para|a las|hoy|mañana|al calendario)\b|[,.!?\n]|$))/giu)].at(-1);
-      return (destino?.[1] ?? destino?.[2] ?? destino?.[3])?.trim() || nombre;
+      return calendarioMencionado(contexto.mensaje,nombresEditables) || nombre;
     }
 
     function buscarListaPorNombre(nombreCategoria) {
@@ -334,6 +357,17 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     async function buscarTareaPorNombre(nombreBuscado, categoriaPreferida = null) {
       const query = limpiarTituloBusqueda(nombreBuscado);
       if (!query) return null;
+
+      if (contexto.tareaExacta) {
+        const listas = categoriaPreferida ? todasLasListas.filter(lista => normalizar(lista.title) === normalizar(categoriaPreferida)) : todasLasListas;
+        if (categoriaPreferida && listas.length !== 1) return null;
+        const coincidencias = (await Promise.all(listas.map(async lista => {
+          const tareas = await tareasPaginas(rutaTareas(lista.id),{showCompleted:'true',showHidden:'true'});
+          return tareas.filter(tarea => !tarea.deleted && normalizar(tarea.title) === normalizar(nombreBuscado))
+            .map(tarea => ({tarea,listaId:lista.id,listaNombre:lista.title}));
+        }))).flat();
+        return coincidencias.length === 1 ? coincidencias[0] : null;
+      }
 
       const listaPref = categoriaPreferida ? buscarListaPorNombre(categoriaPreferida) : null;
       const listaPrefId = listaPref ? listaPref.id : null;
@@ -518,7 +552,9 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
 
     // 2. EVENTOS DE CALENDARIO
     if (accion === 'crear_evento') {
-      const destino = destinoPedido(args.calendar_name);
+      const pregunta = aclaracionEventoNuevo(contexto.mensaje,nombresEditables);
+      if (pregunta) return {ok:false,requiere_confirmacion:true,error:pregunta};
+      const destino = destinoPedido(args.calendar_name) || (misCalendarios.length === 1 ? nombresEditables[0] : null);
       const calDestino = buscarCalendarioPorNombre(destino);
       if (!calDestino) return aclararCalendario(destino);
       const esTodoElDia = args.start_time && !String(args.start_time).includes('T');
@@ -884,7 +920,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       if (!encontrada) {
         return {
           ok: false,
-          error: `No se encontró ninguna tarea que coincida con "${args.search_title}". Llama a consultar_estado_dia si necesitas ver los títulos exactos.`
+          error: `No pude identificar una tarea con el título «${args.search_title || ''}». ¿Puedes confirmar el título exacto y la lista?`
         };
       }
 

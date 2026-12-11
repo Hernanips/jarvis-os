@@ -144,6 +144,27 @@ test('Strava obtiene métricas y responde al usuario identificado con un resumen
     assert.doesNotMatch(list.reply,/En comparación/)
   })
 
+  await t.test('«último entrene de fuerza» elige la sesión de gimnasio aunque haya una carrera más nueva',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-11T09:00:00+01:00')})
+    const carrera = {...run,id:51,name:'Repes por la granja',start_date_local:'2026-12-10T09:00:00Z'}
+    const fuerza = {id:52,name:'Brazooo',sport_type:'Workout',distance:0,elapsed_time:2700,start_date_local:'2026-12-09T18:00:00Z'}
+    const paths = []
+    t.mock.method(globalThis,'fetch',async input => {
+      const {hostname,pathname,searchParams} = new URL(input)
+      assert.equal(hostname,'www.strava.com')
+      paths.push(pathname)
+      if (pathname === '/api/v3/athlete/activities') return Response.json(searchParams.get('page') === '1' ? [carrera,fuerza] : [])
+      return Response.json({description:''})
+    })
+    const {reply} = await send('Que hice en mi último entrene de fuerza?')
+    assert.match(reply,/Brazooo.*45 min/)
+    assert.doesNotMatch(reply,/Repes por la granja/)
+    assert.deepEqual(paths.filter(path => path.includes('/activities/')),['/api/v3/activities/52'])
+    for (const question of ['¿Qué hice mi último día de pecho?','¿Qué tal mi última sesión de pesas?', '¿Qué hice en el gym?']) {
+      assert.equal(detectarConsultaStrava(question).sport_filter,'WeightTraining')
+    }
+  })
+
   await t.test('consulta solo el detalle de la actividad seleccionada si se piden parciales',async () => {
     queries.length = 0
     const {reply} = await send('Muéstrame los parciales y la descripción de mi última salida en bici')

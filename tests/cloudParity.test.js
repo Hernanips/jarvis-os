@@ -123,11 +123,12 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
   })
 
   await t.test('Calendar incluye subcalendarios ocultos y de solo lectura y valida destinos antes de escribir', async t => {
-    const writes = [], mocks = []
-    let duplicate = false
+    const writes = [], mocks = [], history = []
+    let duplicate = false, secondary = false
     t.mock.method(supabase,'from',name => {
       assert.equal(name,'chat_messages')
-      return {insert:async () => ({error:null})}
+      return {insert:async rows => {history.push(...rows); return {error:null}},select(){return this},eq(){return this},
+        gte(){return this},order(){return this},async limit(n){return {data:history.slice(-n).reverse()}}}
     })
     t.mock.method(globalThis,'fetch',async (input,init) => {
       const {hostname,pathname,searchParams} = new URL(input)
@@ -136,6 +137,11 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
         mocks.push(body)
         const message = body.contents[0].parts[0].text
         if (message.includes('dentista')) return geminiCall('editar_evento',{search_title:'Cita del dentista',start_time:'2026-12-15T10:00'})
+        if (message.includes('he quedado')) {
+          assert.match(message,/A las 17:30 en Académico/)
+          assert.deepEqual(body.tools[0].functionDeclarations.map(tool => tool.name),['crear_evento'])
+          return geminiCall('crear_evento',{title:'Quedada con los de clase',start_time:'2026-12-15T17:30',calendar_name:'Académico'})
+        }
         return geminiCall('crear_evento',{title:'Reunión',start_time:'2026-12-15T11:00',calendar_name:'Personal'})
       }
       assert.equal(hostname,'www.googleapis.com')
@@ -145,11 +151,13 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
       }
       if (pathname.endsWith('/calendarList')) {
         assert.equal(searchParams.get('showHidden'),'true')
-        return Response.json(searchParams.has('pageToken') ? {items:[{id:'clases',summary:duplicate ? 'Personal' : 'Clases',accessRole:'reader',hidden:true}]} :
+        return Response.json(searchParams.has('pageToken') ? {items:[{id:'clases',summary:duplicate ? 'Personal' : 'Clases',accessRole:'reader',hidden:true},
+          ...(secondary ? [{id:'academic',summary:'Académico',accessRole:'owner'}] : [])]} :
           {nextPageToken:'two',items:[{id:'mine',summary:'Personal',primary:true,accessRole:'owner'}]})
       }
       if (pathname.includes('/clases/events')) return Response.json(searchParams.has('pageToken') ? {items:[{summary:'Dibujo',
         start:{dateTime:'2026-12-11T08:30:00+01:00'},end:{dateTime:'2026-12-11T11:30:00+01:00'}}]} : {nextPageToken:'events-2'})
+      if (pathname.endsWith('/academic/events')) return Response.json({items:[]})
       assert.ok(pathname.endsWith('/mine/events'))
       return Response.json({items:[{id:'event-real',summary:'Cita del dentista',start:{date:'2026-12-11'},end:{date:'2026-12-12'}}]})
     })
@@ -170,6 +178,20 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
     const ambiguous = await send({message:'Crea una reunión en el calendario «Personal» para mañana'})
     assert.match(ambiguous.reply,/calendario editable único/)
     assert.deepEqual(writes,['/calendar/v3/calendars/mine/events/event-real'])
+
+    duplicate = false
+    secondary = true
+    const previousCalls = mocks.length
+    const vague = await send({message:'Pon en el calendario que el martes he quedado por la tarde con los de clase'})
+    assert.equal(vague.status,200)
+    assert.equal(vague.mode,undefined)
+    assert.match(vague.reply,/hora exacta.*calendario.*Personal, Académico/)
+    assert.doesNotMatch(vague.reply,/no puedo modificar|tareas/i)
+    assert.equal(mocks.length,previousCalls)
+    assert.equal(writes.length,1)
+    const clarified = await send({message:'A las 17:30 en Académico'})
+    assert.match(clarified.reply,/Quedada con los de clase.*Académico/)
+    assert.equal(writes.at(-1),'/calendar/v3/calendars/academic/events')
   })
 
   await t.test('el chat de nutrición usa Groq si Gemini falla al escoger la consulta', async t => {
@@ -228,6 +250,63 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
     assert.deepEqual(writes,['POST','POST'])
   })
 
+  await t.test('el turno «Mueve esa tarea» solo usa el último recibo de una tarea real', async t => {
+    const history = [], writes = []
+    const db = database()
+    let tarea, listId
+    t.mock.method(supabase,'from',name => {
+      if (name === 'tasks_state') return db.from(name)
+      assert.equal(name,'chat_messages')
+      let role
+      return {insert:async rows => {history.push(...rows);return {error:null}},select(){return this},eq(key,value){
+        if (key === 'role') role = value
+        return this
+      },gte(){return this},order(){return this},async limit(n){
+        return {data:history.filter(row => row.role === role).slice(-n).reverse()}
+      }}
+    })
+    t.mock.method(globalThis,'fetch',async (input,init) => {
+      const {hostname,pathname,searchParams} = new URL(input)
+      if (hostname === 'generativelanguage.googleapis.com') {
+        const body = JSON.parse(init.body)
+        const text = body.contents[0].parts[0].text
+        if (text.startsWith('Crea')) return geminiCall('crear_tarea',{title:'Lavar la ropa',category:'Personal'})
+        assert.match(body.systemInstruction.parts[0].text,/Referencia del turno anterior.*Lavar la ropa/)
+        assert.doesNotMatch(init.body,/dato privado de un turno anterior/)
+        return geminiCall('editar_tarea',{search_title:'esa tarea',new_category:'Project OBSCURA'})
+      }
+      assert.equal(hostname,'www.googleapis.com')
+      if (pathname.endsWith('/users/@me/lists')) return Response.json({items:[
+        {id:'personal',title:'Personal'},{id:'obscura',title:'Project OBSCURA'},
+      ]})
+      if (pathname.endsWith('/personal/tasks') && init.method === 'POST') {
+        tarea = {id:'real-task',title:JSON.parse(init.body).title,status:'needsAction'}
+        listId = 'personal'
+        writes.push(pathname)
+        return Response.json(tarea)
+      }
+      if (pathname.endsWith('/move')) {
+        assert.equal(pathname,'/tasks/v1/lists/personal/tasks/real-task/move')
+        assert.equal(searchParams.get('destinationTasklist'),'obscura')
+        listId = 'obscura'
+        writes.push(pathname)
+        return Response.json(tarea)
+      }
+      return Response.json({items:tarea && pathname.endsWith('/' + listId + '/tasks') ? [tarea] : []})
+    })
+    const created = await send({message:'Crea la tarea Lavar la ropa en Personal'})
+    assert.match(created.reply,/Lavar la ropa.*creada/)
+    const moved = await send({message:'Mueve esa tarea a project obscura',history:[{content:'dato privado de un turno anterior'}]})
+    assert.match(moved.reply,/Lavar la ropa.*movida.*Project OBSCURA/)
+    assert.equal(listId,'obscura')
+    assert.equal(writes.length,2)
+    tarea = null
+    const missing = await send({message:'Mueve esa tarea a project obscura'})
+    assert.match(missing.reply,/Lavar la ropa.*confirmar el título exacto/)
+    assert.doesNotMatch(missing.reply,/Llama a consultar_estado_dia|consultar_estado_dia/)
+    assert.equal(writes.length,2)
+  })
+
   await t.test('Drive sintetiza únicamente la nota nombrada de forma explícita', async t => {
     t.mock.method(supabase,'from',name => {
       assert.equal(name,'chat_messages')
@@ -276,10 +355,19 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
   })
 
   await t.test('Drive abre la receta de salmón al pesto con cualquiera de las dos formulaciones', async t => {
-    const calls = []
+    const calls = [], history = []
     let unavailable = false
     let ambiguous = false
-    t.mock.method(supabase,'from',() => assert.fail('El contenido de la receta no se guarda en el historial'))
+    t.mock.method(supabase,'from',name => {
+      assert.equal(name,'chat_messages')
+      let role
+      return {insert:async rows => {
+        assert.doesNotMatch(JSON.stringify(rows),/Ingredientes|2 lomos|Hornea a 200/)
+        history.push(...rows)
+        return {error:null}
+      },select(){return this},eq(key,value){if (key === 'role') role = value; return this},gte(){return this},order(){return this},
+      async limit(n){return {data:history.filter(row => row.role === role).slice(-n).reverse()}}}
+    })
     t.mock.method(globalThis,'fetch',async (input,init) => {
       const {hostname,pathname,searchParams} = new URL(input)
       calls.push(hostname + pathname)
@@ -287,15 +375,15 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
         const body = JSON.parse(init.body)
         assert.equal(body.tools,undefined)
         assert.match(body.contents[0].parts[0].text,/2 lomos de salmón/)
-        assert.match(body.systemInstruction.parts[0].text,/ingredientes y cantidades anotados/)
         if (unavailable) return new Response(null,{status:503})
-        return Response.json({candidates:[{content:{parts:[{text:'Lleva 2 lomos de salmón, pesto y soja. Se prepara al horno.'}]}}]})
+        const answer = body.contents[0].parts[0].text.includes('¿lleva ajo?') ? 'Según la nota, no lleva ajo.' : 'Hornea a 200 °C.'
+        return Response.json({candidates:[{content:{parts:[{text:answer}]}}]})
       }
       if (hostname === 'api.groq.com' && unavailable) return new Response(null,{status:503})
       assert.equal(hostname,'www.googleapis.com')
       if (pathname.endsWith('/export')) {
         assert.equal(pathname,'/drive/v3/files/salmon-pesto/export')
-        return new Response('## Ingredientes\n- 2 lomos de salmón\n- Pesto\n- Soja\n\n## Preparación\n- Cocina al horno.')
+        return new Response('## Ingredientes\n- 2 lomos de salmón\n- Pesto\n- Soja\n\n## Preparación\n- Cocina en el horno a 200 °C.')
       }
       const q = searchParams.get('q')
       if (q.includes("'root' in parents")) return Response.json({files:[{id:'jarvis',name:'Jarvis'}]})
@@ -309,13 +397,21 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
       ]})
     })
 
-    for (const message of ['Dime la receta del salmón con pesto','Dime la receta del SALMÓN al pesto']) {
+    for (const message of ['Dime la receta del salmón con pesto','Dime la receta del salmon al pesto']) {
       const result = await send({message})
       assert.equal(result.status,200)
       assert.equal(result.docs[0].titulo,'Salmón al horno con pesto y soja')
       assert.equal(result.docs[0].carpeta,'Recetas')
-      assert.match(result.reply,/2 lomos de salmón, pesto y soja/)
+      assert.equal(result.reply,'Aquí tienes «Salmón al horno con pesto y soja» en Jarvis/Recetas.')
+      assert.match(result.docs[0].contenido,/2 lomos de salmón/)
     }
+    assert.ok(calls.every(call => !call.startsWith('generativelanguage.googleapis.com')))
+    const temperature = await send({message:'¿A cuántos grados se hornea el salmón al pesto?'})
+    assert.equal(temperature.reply,'Hornea a 200 °C.')
+    assert.equal(temperature.docs[0].id,'salmon-pesto')
+    const garlic = await send({message:'¿lleva ajo?'})
+    assert.equal(garlic.reply,'Según la nota, no lleva ajo.')
+    assert.equal(garlic.docs[0].id,'salmon-pesto')
     unavailable = true
     const ingredients = await send({message:'¿Qué lleva el salmón con pesto?'})
     assert.equal(ingredients.provider,'formateador')
@@ -325,6 +421,6 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
     const clarification = await send({message:'¿Cuál es la receta del salmón con pesto?'})
     assert.match(clarification.reply,/Encontré varias notas que coinciden/)
     assert.deepEqual(clarification.docs,[])
-    assert.equal(calls.filter(call => call.endsWith('/export')).length,3)
+    assert.equal(calls.filter(call => call.endsWith('/export')).length,5)
   })
 })

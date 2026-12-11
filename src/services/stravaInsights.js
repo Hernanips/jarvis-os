@@ -38,17 +38,18 @@ export function detectarConsultaStrava(message, now = new Date()) {
   if (typeof message !== 'string') return null;
   const text = fold(message).trim().replace(/^[¿¡]+/, '').replace(/^(?:jarvis[ ,]+)?(?:por favor[ ,]+)?/, '');
   if (/^(?:planifi\w*|programa\w*|agend\w*|crea\w*|organiza\w*|anota\w*|registra\w*|borra\w*|tacha\w*|mueve\w*)\b/.test(text) ||
-      /\b(?:entrenos?|entrenamientos?|salidas?) (?:programad\w*|previst\w*|de manana|del calendario)\b|\bque (?:tengo|voy a) entrenar\b/.test(text) ||
-      /\bproxim[oa]s? (?:entrenos?|entrenamientos?|salidas?|carreras?)\b/.test(text) ||
+      /\b(?:entren\w*|salidas?) (?:programad\w*|previst\w*|de manana|del calendario)\b|\bque (?:tengo|voy a) entrenar\b/.test(text) ||
+      /\bproxim[oa]s? (?:entren\w*|salidas?|carreras?)\b/.test(text) ||
       /\b(?:que|cual(?:es)?)\s+(?:entren\w*|salidas?)\s+(?:tengo|hay|voy a hacer)\s+(?:hoy|manana|esta semana|la proxima semana)\b/.test(text)) return null;
   const periodo = periodoStrava(text,now);
   const pregunta = /\b(?:que|cual(?:es)?|cuando|como|analiza\w*|compar\w*|revisa\w*|resume\w*|dime|ensena\w*|muestra\w*|lista\w*|enumera\w*|cuant[oa]s?|historial|rendimiento)\b/;
-  const contextoEntreno = /\b(?:entrenos?|entrenamientos?|sesion(?:es)?|rutinas?|dia de|ejercicios? que hice)\b/.test(text);
-  const gimnasio = /\b(?:gimnasio|gym|pesas|musculacion|crossfit|yoga|pilates|hiit)\b/.test(text) ||
-    ((contextoEntreno || Boolean(periodo)) && /\bfuerza\b/.test(text));
+  const contextoEntreno = /\b(?:entren\w*|sesion(?:es)?|rutinas?|dias?|ejercicios?)\b/.test(text);
+  const consultaPasada = contextoEntreno || Boolean(periodo) || /\b(?:hice|he hecho|ultim[oa]s?|historial)\b/.test(text);
+  const fuerza = /\b(?:gimnasio|gym|pesas|musculacion)\b/.test(text) || (consultaPasada && /\bfuerza\b/.test(text));
+  const gimnasio = fuerza || /\b(?:crossfit|yoga|pilates|hiit)\b/.test(text);
   const grupo = /\b(brazo|biceps|triceps|pecho|pierna|espalda|hombro|abdominal|core|empuje|tiron)(?:s|es)?\b/.exec(text)?.[1];
-  const grupoMuscular = contextoEntreno && Boolean(grupo);
-  const ultima = /\bultim[oa]\s+(?:salida|rodaje|entreno|entrenamiento|carrera|actividad)\b/.test(text) ||
+  const grupoMuscular = consultaPasada && Boolean(grupo);
+  const ultima = /\bultim[oa]\s+(?:salida|rodaje|entren\w*|carrera|actividad)\b/.test(text) ||
     ((gimnasio || grupoMuscular) && /\b(?:ultima (?:sesion|rutina)|ultimo dia)\b/.test(text));
   const otroDominio = /\b(?:comidas?|nutricion|peso|gastos?|trabajos?|tareas?|clases?|academico|proyecto|upv|facturas?|estudio)\b/.test(text);
   const dominio = gimnasio || grupoMuscular || /\b(?:strava|entren\w*|rodajes?|ciclismo|bicis?|bicicletas?|mtb|btt|running|correr|corr(?:i|iendo|ido)|carreras?|sesiones deportivas)\b/.test(text) ||
@@ -66,17 +67,17 @@ export function detectarConsultaStrava(message, now = new Date()) {
   const resumenPeriodo = periodo && !otroDominio && /^(?:resumen|balance|como voy|como me fue)\b/.test(text);
   if (!(ultima || resumenPeriodo || (dominio && (pregunta.test(text) || periodo || tendencia || record || pulso)))) return null;
   const valoracion = /\b(?:que tal|como (?:voy|fue|estuvo)|analiza\w*|compar\w*)\b/.test(text);
-  const sport_filter = /\b(?:bicis?|bicicletas?|ciclismo|mtb|btt)\b/.test(text) ? 'Ride' :
-    /\b(?:correr|corr(?:i|iendo)|carreras?|running|maraton|5k|10k)\b/.test(text) ? 'Run' :
-      /\bcrossfit\b/.test(text) ? 'Crossfit' : /\byoga\b/.test(text) ? 'Yoga' :
-        /\bpilates\b/.test(text) ? 'Pilates' : /\bhiit\b/.test(text) ? 'HighIntensityIntervalTraining' :
-          gimnasio || grupoMuscular ? 'WeightTraining' : null;
+  const sport_filter = /\bcrossfit\b/.test(text) ? 'Crossfit' : /\byoga\b/.test(text) ? 'Yoga' :
+    /\bpilates\b/.test(text) ? 'Pilates' : /\bhiit\b/.test(text) ? 'HighIntensityIntervalTraining' : fuerza ? 'WeightTraining' :
+      /\b(?:bicis?|bicicletas?|ciclismo|mtb|btt)\b/.test(text) ? 'Ride' :
+        /\b(?:correr|corr(?:i|iendo)|carreras?|running|maraton|5k|10k)\b/.test(text) ? 'Run' :
+          grupoMuscular ? 'WeightTraining' : null;
   const title = message.match(/«([^»]+)»|"([^"]+)"/);
   const titulo = title?.[1] ?? title?.[2] ?? message.match(/\b(?:llamad[oa]|titulad[oa])\s+([^?!]+)[?!]*$/iu)?.[1]?.trim();
   const detail = /\b(?:parciales|vueltas|laps|splits|descripcion|notas|ejercicios?)\b/.test(text);
-  const explicitCount = /\b(\d{1,2})\s+(?:ultim[oa]s?\s+)?(?:entrenos?|entrenamientos?|actividades|salidas|carreras|sesion(?:es)?|rutinas)\b/.exec(text);
+  const explicitCount = /\b(\d{1,2})\s+(?:ultim[oa]s?\s+)?(?:entren\w*|actividades|salidas|carreras|sesion(?:es)?|rutinas)\b/.exec(text);
   const listado = !valoracion && /\b(?:listame|listado|lista|enumera\w*)\b/.test(text);
-  const plural = /\bultim[oa]s (?:\d{1,2} )?(?:entrenos|entrenamientos|actividades|salidas|carreras|sesiones|rutinas)\b/.test(text);
+  const plural = /\bultim[oa]s (?:\d{1,2} )?(?:entren\w*|actividades|salidas|carreras|sesiones|rutinas)\b/.test(text);
   const modo = tendencia ? 'tendencia' : (listado || plural || Number(explicitCount?.[1]) > 1) && (!periodo || explicitCount) ? 'listado' :
     record && !ultima && !titulo ? 'record' : periodo && !ultima && !titulo ? 'periodo' : 'actividad';
   return {

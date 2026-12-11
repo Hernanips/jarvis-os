@@ -1,11 +1,12 @@
 import { supabase } from '../src/config/clients.js';
 import { assistantTools } from '../src/tools/declarations.js';
-import { ejecutarHerramienta } from '../src/services/executor.js';
+import { ejecutarHerramienta, mensajeErrorUsuario } from '../src/services/executor.js';
 import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/services/stravaApi.js';
 import { contextoChatStrava, detectarConsultaStrava } from '../src/services/stravaInsights.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
-import { pideAccionCalendario, pidePlanificacion } from '../src/services/planningIntent.js';
-import { contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
+import { pideAccionCalendario, pideCrearEvento, pidePlanificacion } from '../src/services/planningIntent.js';
+import { aclaracionEventoNuevo } from '../src/services/googleApi.js';
+import { confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
 import {
   llamarOllamaLocal,
   clasificarPeticionConContexto,
@@ -40,13 +41,55 @@ function pideSintesisNota(message) {
     /^(?:(?:jarvis|por favor|me|puedes|podrias|quiero|necesito|que)\s+)*(?:(?:resum\w*|analiz\w*|sintetiz\w*)\b|(?:(?:dame|haz|hazme|prepara|darme)\s+)?(?:un\s+)?(?:resumen|analisis)\s+(?:de|sobre)\b)/.test(text);
 }
 
-function tituloRecetaSolicitada(message) {
+function consultaReceta(message) {
   if (typeof message !== 'string') return null;
   const text = message.trim().replace(/^[¿¡]+\s*/, '')
     .replace(/^(?:jarvis[,\s]+)?(?:por favor[,\s]+)?(?:(?:me )?(?:puedes|podr[ií]as)\s+)?/iu,'');
-  const receta = /^(?:(?:dime|dame|decirme|mu[eé]strame|ens[eé]ñame|abre|busca|lee|resume|quiero|cu[aá]l\s+es)\s+)?(?:(?:la|mi|una)\s+)?receta(?:\s+(?:de|del))?\s+(.+)$/iu.exec(text);
-  const ingredientes = /^(?:dime\s+)?qu[eé]\s+(?:ingredientes\s+)?lleva\s+(.+)$/iu.exec(text);
-  return (receta ?? ingredientes)?.[1].replace(/[?!.,]+$/, '').trim() || null;
+  const receta = /^(?:(dime|dame|decirme|mu[eé]strame|ens[eé]ñame|abre|busca|lee|res[uú]me(?:me)?|quiero|cu[aá]l\s+es)\s+)?(?:(?:la|mi|una)\s+)?receta(?:\s+(?:de|del))?\s+(.+)$/iu.exec(text);
+  const detalle = /^(?:dime\s+)?(?:qu[eé]\s+(?:ingredientes\s+)?lleva|(?:a\s+cu[aá]ntos\s+grados|a\s+qu[eé]\s+temperatura)\s+(?:se\s+)?(?:hornea|cocina|cuece))\s+(.+)$/iu.exec(text);
+  const titulo = (receta?.[2] ?? detalle?.[1])?.replace(/[?!.,]+$/, '').trim();
+  return titulo ? {titulo,detalle:Boolean(detalle || /^res/i.test(receta?.[1] ?? ''))} : null;
+}
+
+function tipoReferenciaRapida(message) {
+  const text = claveMemoria(message);
+  if (/^(?:crea|anota|anade|guarda)\s+/.test(text)) return null;
+  const referencia = /\b(?:esa|esta|aquella|la ultima|la anterior)\s+(tarea|nota|receta)\b/.exec(text)?.[1];
+  if (referencia) return referencia === 'tarea' ? 'tarea' : 'nota';
+  if (/^(?:muev|cambi|tach|complet|edit|borr|elimin|abre|lee|muestra)\w*\s+(?:la ultima|la anterior)(?:$|\s+(?:a|al|en|para)\s+)/.test(text)) return 'cualquiera';
+  if (/^(?:lleva|tiene|a cuantos grados va el horno|cuanto tiempo (?:va|tarda)|adapta las cantidades)\b/.test(text)) return 'nota';
+  return null;
+}
+
+async function leerReferenciaRapida(userId, tipo) {
+  const {data,error} = await supabase.from('chat_messages').select('content').eq('user_id',userId).eq('role','model')
+    .gte('created_at',new Date(Date.now() - 3 * 3600000).toISOString()).order('created_at',{ascending:false}).limit(1);
+  if (error || !data?.length) return null;
+  const content = data[0].content ?? '';
+  const tarea = /^Tarea "(.+)" (?:creada en la lista |movida de "[^\n]+" a |actualizada en )"([^"\n]+)"(?: \([^\n]*\)|\.[^\n]*)?$/.exec(content);
+  if (tipo !== 'nota' && tarea) return {tipo:'tarea',titulo:tarea[1],lista:tarea[2]};
+  const nota = /^Aquí tienes «([^»\n]+)» en Jarvis\/([^\n]+)\.$/.exec(content);
+  if (tipo !== 'tarea' && nota) return {tipo:'nota',titulo:nota[1],carpeta:nota[2]};
+  return null;
+}
+
+async function continuarEventoPendiente(userId, respuesta) {
+  if (!/^\s*(?:a la(?:s)?\b|en\s+|\d{1,2}:\d{2}\b)/i.test(respuesta)) return null;
+  const {data,error} = await supabase.from('chat_messages').select('role,content').eq('user_id',userId)
+    .gte('created_at',new Date(Date.now() - 30 * 60000).toISOString()).order('created_at',{ascending:false}).limit(2);
+  if (error || data?.length !== 2) return null;
+  const [confirmacion,peticion] = data;
+  if (confirmacion.role !== 'model' || peticion.role !== 'user' || !pideCrearEvento(peticion.content)) return null;
+  const pregunta = /^(?:¿A qué hora exacta (?:y en qué calendario quieres que lo ponga|quieres que ponga el evento)\?|¿En qué calendario quieres que lo ponga\?)/;
+  return pregunta.test(confirmacion.content) ? peticion.content + '\n' + respuesta : null;
+}
+
+async function guardarTurnoRapido(userId, message, reply) {
+  const createdAt = new Date().toISOString();
+  await supabase.from('chat_messages').insert([
+    {user_id:userId,role:'user',content:message,created_at:createdAt},
+    {user_id:userId,role:'model',content:reply,created_at:new Date(Date.parse(createdAt)+1).toISOString()}]);
+  return createdAt;
 }
 
 function leerMemorias(userId) {
@@ -148,7 +191,7 @@ function filtrarHerramientas(mensaje = '', soloConsulta = false) {
     'olvidar_bloque_memoria'
   ]);
 
-  const esDrive = /receta|nota|drive|doc\b|docs|apunte|carpeta|archivo|documento|ens[eé]ñame|ingredientes|cocin|plato|notion|\b(?:apunt[eé]|anot[eé]|escrib[ií])\s+(?:de|sobre)\b/i.test(txt) || Boolean(tituloRecetaSolicitada(txt));
+  const esDrive = /receta|nota|drive|doc\b|docs|apunte|carpeta|archivo|documento|ens[eé]ñame|ingredientes|cocin|plato|notion|\b(?:apunt[eé]|anot[eé]|escrib[ií])\s+(?:de|sobre)\b/i.test(txt) || Boolean(consultaReceta(txt));
   const esNutricion = /comid|com[ií]|cen[aeoé]|desayun|meriend|almuerz|kcal|calor|prote|(?:carbo)?hidratos|macro|peso|kilo|\bkg\b|grasa|m[uú]scul|composici[oó]n corporal|dieta/i.test(txt) && !/peces|perro|gato|mascota|arenero/i.test(txt);
   const esStrava = /strava|entren|corr[eioí]|carrera|bici|mtb|gimnasio|gym|pesas|pulsacion|ritmo|\bkm\b|marat[oó]n|\b5k\b|\b10k\b|\b21k\b|ciclismo/i.test(txt);
   const esCalendario = /calendario|evento|examen|cita|clase|hora|reuni[oó]n|quedada|cumple|recordatorio|agend|hoy|mañana|semana/i.test(txt);
@@ -239,7 +282,7 @@ function formatearErrorAmigable(error) {
   if (/AbortError|aborted/i.test(msg)) {
     return 'El servicio superó el tiempo máximo de espera para esta petición.';
   }
-  return msg;
+  return mensajeErrorUsuario(msg);
 }
 
 function extraerRecibos(nombre, args, res) {
@@ -370,11 +413,13 @@ export default async function handler(req, res) {
 
       const memoriaChat = !body.mode && !body.syncTokenOnly && pideMemoria(body.message);
       const accionCalendario = !body.mode && pideAccionCalendario(body.message);
+      const crearEvento = accionCalendario && pideCrearEvento(body.message);
       const analizarNota = !body.mode && pideSintesisNota(body.message);
-      const receta = !body.mode && tituloRecetaSolicitada(body.message);
-      const mostrarContenido = analizarNota || Boolean(receta);
-      const consultaStrava = !body.mode && !body.syncTokenOnly && !memoriaChat && !accionCalendario && !mostrarContenido && detectarConsultaStrava(body.message);
-      const mode = !body.mode && !body.syncTokenOnly && !consultaStrava && !memoriaChat && !mostrarContenido && pidePlanificacion(body.message)
+      const receta = !body.mode && consultaReceta(body.message);
+      const tipoReferencia = !body.mode && !accionCalendario && !receta && tipoReferenciaRapida(body.message);
+      const lecturaDirigida = analizarNota || receta || tipoReferencia;
+      const consultaStrava = !body.mode && !body.syncTokenOnly && !memoriaChat && !accionCalendario && !lecturaDirigida && detectarConsultaStrava(body.message);
+      const mode = !body.mode && !body.syncTokenOnly && !consultaStrava && !memoriaChat && !lecturaDirigida && pidePlanificacion(body.message)
         ? 'plan_preview' : body.mode;
       if (mode === 'plan_preview' || mode === 'plan_apply') {
         const result = await ejecutarModoPlan({...body, mode}, {userId, supabaseClient:supabase,
@@ -447,21 +492,47 @@ export default async function handler(req, res) {
       const primaryProvider = normalizarProveedor(process.env.LLM_PRIMARY_PROVIDER);
       const localChat = primaryProvider === 'local' || (!process.env.VERCEL && !primaryProvider);
       if (!localChat) {
-        const message = body.message;
-        if (typeof message !== 'string' || !message.trim()) return res.status(400).json({error:'Falta el mensaje.'});
-        const declarations = filtrarHerramientas(message)[0].functionDeclarations.filter(f =>
-          accionCalendario ? /calendario|evento/.test(f.name) : mostrarContenido ? f.name === 'leer_nota_drive' :
-            !/memoria|_lote$|limpiar_completadas|borrar_lista/.test(f.name));
+        const mensajeActual = body.message;
+        if (typeof mensajeActual !== 'string' || !mensajeActual.trim()) return res.status(400).json({error:'Falta el mensaje.'});
+        const pendiente = !body.mode && !lecturaDirigida && !accionCalendario && await continuarEventoPendiente(userId,mensajeActual);
+        const peticionCalendario = accionCalendario || Boolean(pendiente);
+        const peticionEventoNuevo = crearEvento || Boolean(pendiente);
+        const message = pendiente || mensajeActual;
+        const referencia = tipoReferencia ? await leerReferenciaRapida(userId,tipoReferencia) : null;
+        if (tipoReferencia && !referencia) {
+          const objeto = tipoReferencia === 'tarea' ? 'de la tarea' : tipoReferencia === 'nota' ? 'de la nota o receta' : 'de la tarea o nota';
+          return res.status(200).json({reply:`¿Puedes confirmar el título ${objeto}?`,actions:[],docs:[]});
+        }
+        const consultarNotaAnterior = referencia?.tipo === 'nota' && (analizarNota ||
+          /^(?:abre|muestra|lee|busca|dime|lleva|tiene|cuanto tiempo|a cuantos grados|adapta las cantidades)\w*\b/.test(claveMemoria(message)));
+        const mostrarContenido = analizarNota || receta?.detalle || (consultarNotaAnterior &&
+          /^(?:lleva|tiene|cuanto tiempo|a cuantos grados|adapta las cantidades)\b/.test(claveMemoria(message)));
+        const notaSeleccionada = receta ? {titulo:receta.titulo,carpeta:'Recetas'} :
+          consultarNotaAnterior ? {titulo:referencia.titulo,carpeta:referencia.carpeta} : null;
+        let declaraciones = filtrarHerramientas(message)[0].functionDeclarations;
+        if (peticionCalendario) declaraciones = assistantTools[0].functionDeclarations.filter(f =>
+          peticionEventoNuevo ? f.name === 'crear_evento' : /calendario|evento/.test(f.name));
+        else if (analizarNota) declaraciones = declaraciones.filter(f => f.name === 'leer_nota_drive');
+        else if (referencia?.tipo === 'tarea') {
+          const accion = /^(?:borr|elimin|quit|suprim)\w*\b/.test(claveMemoria(message)) ? 'borrar_tarea' : 'editar_tarea';
+          declaraciones = assistantTools[0].functionDeclarations.filter(f => f.name === accion);
+        }
+        else declaraciones = declaraciones.filter(f => !/memoria|_lote$|limpiar_completadas|borrar_lista/.test(f.name));
         const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
-        const accionSobreTareas = declarations.some(f => f.name === 'borrar_tarea') &&
+        const accionSobreTareas = referencia?.tipo === 'tarea' || (declaraciones.some(f => f.name === 'borrar_tarea') &&
           /\b(?:borr|elimin|quit|suprim|tach|marc|complet|edit|cambi|muev|mov|cre|anad|añad|agreg)\p{L}*\b/iu.test(message) &&
-          /\b(?:tareas?|subtareas?|listas?|sketchbook|upv|tach\p{L}*|pendientes?|atrasad[ao]s?)\b/iu.test(message);
-        const catalogo = accionCalendario ? await ejecutarHerramienta('listar_calendarios_google',{},userId,googleToken,googleRefreshToken) :
-          accionSobreTareas ? await ejecutarHerramienta('listar_listas_tasks',{},userId,googleToken,googleRefreshToken) : null;
-        if (accionCalendario && !catalogo?.ok) return res.status(200).json({reply:catalogo?.error || 'No pude consultar los calendarios de Google.',actions:[],docs:[]});
-        const {call,text,provider} = receta ? {call:{name:'leer_nota_drive',args:{titulo:receta,carpeta:'Recetas'}}} :
-          await elegirAccionRapida(message,[{functionDeclarations:declarations}],today,
-          {listasGoogle:catalogo?.listas?.map(lista => lista.title),calendariosGoogle:catalogo?.nombresEditables,reserveGroq:reservarGroq})
+          /\b(?:tareas?|subtareas?|listas?|sketchbook|upv|tach\p{L}*|pendientes?|atrasad[ao]s?)\b/iu.test(message));
+        const catalogo = peticionCalendario ? await ejecutarHerramienta('listar_calendarios_google',{},userId,googleToken,googleRefreshToken) :
+          accionSobreTareas && !notaSeleccionada ? await ejecutarHerramienta('listar_listas_tasks',{},userId,googleToken,googleRefreshToken) : null;
+        if (peticionCalendario && !catalogo?.ok) return res.status(200).json({reply:catalogo?.error || 'No pude consultar los calendarios de Google.',actions:[],docs:[]});
+        const preguntaCalendario = peticionEventoNuevo && aclaracionEventoNuevo(message,catalogo.nombresEditables);
+        if (preguntaCalendario) {
+          const turnCreatedAt = await guardarTurnoRapido(userId,message,preguntaCalendario);
+          return res.status(200).json({reply:preguntaCalendario,actions:[],docs:[],provider:'formateador',turnCreatedAt});
+        }
+        const {call,text,provider} = notaSeleccionada ? {call:{name:'leer_nota_drive',args:notaSeleccionada}} :
+          await elegirAccionRapida(message,[{functionDeclarations:declaraciones}],today,
+          {listasGoogle:catalogo?.listas?.map(lista => lista.title),calendariosGoogle:catalogo?.nombresEditables,referencia,reserveGroq:reservarGroq})
           .catch(error => {
             // Recover only an unambiguous, read-only daily status request.
             if (/^\s*¿?\s*(?:qu[eé] (?:tareas? )?tengo(?: pendientes?)?|cu[aá]les son mis tareas pendientes)(?: para)? hoy\s*[?!.]*\s*$/i.test(message)) {
@@ -469,27 +540,41 @@ export default async function handler(req, res) {
             }
             throw error;
           });
-        if (analizarNota && !receta && call) {
+        if (peticionCalendario && !call) {
+          const pregunta = text?.match(/¿[^?\n]+\?/)?.[0];
+          const reply = pregunta && !/\b(?:acceso|permiso|puedo modificar)\b/i.test(pregunta) ? mensajeErrorUsuario(pregunta) :
+            peticionEventoNuevo ? '¿Puedes confirmar el título, la fecha y la hora del evento?' :
+              '¿Puedes confirmar qué evento quieres cambiar y cómo?';
+          return res.status(200).json({reply,actions:[],docs:[],provider:provider ?? 'formateador'});
+        }
+        if (analizarNota && !notaSeleccionada && call) {
           const tituloPedido = claveMemoria(call.args?.titulo);
           if (!tituloPedido || !(' ' + claveMemoria(message) + ' ').includes(' ' + tituloPedido + ' ')) {
             return res.status(200).json({reply:'Indica el título exacto de la nota que quieres analizar.',actions:[],docs:[]});
           }
         }
-        const result = call ? await ejecutarHerramienta(call.name,call.args ?? {},userId,
+        const args = {...call?.args};
+        if (referencia?.tipo === 'tarea' && call?.name === 'editar_tarea') {
+          args.search_title = referencia.titulo;
+          args.category = referencia.lista;
+        } else if (referencia?.tipo === 'tarea' && call?.name === 'borrar_tarea') {
+          args.query = referencia.titulo;
+          args.lista = referencia.lista;
+        }
+        const result = call ? await ejecutarHerramienta(call.name,args,userId,
           catalogo?._newGoogleAccessToken || googleToken,googleRefreshToken,
-          {mensaje:message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,notaExacta:analizarNota && !receta}) : null;
-        const actions = result ? extraerRecibos(call.name,call.args ?? {},result) : [];
+          {mensaje:message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,
+            notaExacta:!receta && (analizarNota || consultarNotaAnterior),tareaExacta:referencia?.tipo === 'tarea'}) : null;
+        const actions = result ? extraerRecibos(call.name,args,result) : [];
         const docs = result?._docPreview ? [result._docPreview] : [];
         const reading = mostrarContenido && result ?
           result.ok ? await sintetizarNotaSolicitada(message,result.contenido_markdown,{reserveGroq:reservarGroq,receta:Boolean(receta)}) :
-            {reply:result.error || 'No pude leer la nota solicitada.',provider:'formateador'} :
+            {reply:mensajeErrorUsuario(result.error) || 'No pude leer la nota solicitada.',provider:'formateador'} :
           HERRAMIENTAS_SOLO_LECTURA.has(call?.name) ? await redactarLecturaRapida(call.name,result,message,today,{reserveGroq:reservarGroq}) : null;
-        const reply = reading?.reply || (result ? (result.error || result.mensaje || actions.map(a => a.label).join('\n') ||
-          'Acción completada.') : (text || 'Indica la acción que quieres realizar.'));
-        const turnCreatedAt = mostrarContenido ? undefined : new Date().toISOString();
-        if (turnCreatedAt) await supabase.from('chat_messages').insert([
-          {user_id:userId,role:'user',content:message,created_at:turnCreatedAt},
-          {user_id:userId,role:'model',content:reply,created_at:new Date(Date.parse(turnCreatedAt)+1).toISOString()}]);
+        const reply = mensajeErrorUsuario(result?.error) || reading?.reply || (result ? (result.mensaje || actions.map(a => a.label).join('\n') ||
+          'Acción completada.') : (mensajeErrorUsuario(text) || 'Indica la acción que quieres realizar.'));
+        const respuestaGuardada = call?.name === 'leer_nota_drive' && result?.ok ? confirmarNotaDrive(result) : mostrarContenido ? null : reply;
+        const turnCreatedAt = respuestaGuardada ? await guardarTurnoRapido(userId,mensajeActual,respuestaGuardada) : undefined;
         return res.status(200).json({reply,actions,docs,turnCreatedAt,provider:reading?.provider ?? provider ?? 'formateador',
           newGoogleToken:result?._newGoogleAccessToken ?? catalogo?._newGoogleAccessToken ?? null});
       }

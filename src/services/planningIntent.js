@@ -7,11 +7,18 @@ function normalizarPeticion(message) {
 export function pideAccionCalendario(message) {
   if (typeof message !== 'string') return false
   const text = normalizarPeticion(message)
-  const action = /^(?:crea|anad|agreg|agenda|apunt|program|reprogram|muev|cambi|edit|traslad|modific|borr|elimin|cancel)\w*\s+/.exec(text)
+  const action = /^(?:pon|mete|crea|anad|agreg|agenda|anota|apunt|program|reprogram|muev|cambi|edit|traslad|modific|borr|elimin|cancel)\w*\s+/.exec(text)
   if (!action) return false
   const request = text.slice(action[0].length)
   return /^(?:(?:mi|mis|el|la|los|las|un|una|de|fecha|hora|esta|este)\s+)*(?:citas?|eventos?|reuniones?|reunion|calendarios?)\b/.test(request) ||
-    /\b(?:al|en (?:mi |el )?) calendario\b/.test(request.replace(/\s+/g,' '))
+    /\b(?:al|en(?: mi| el)?) calendario\b/.test(request.replace(/\s+/g,' '))
+}
+
+export function pideCrearEvento(message) {
+  if (!pideAccionCalendario(message)) return false
+  const text = normalizarPeticion(message)
+  return /^(?:pon|mete|crea|anad|agreg|agenda|anota|apunt|program)\w*\b/.test(text) &&
+    !/^(?:crea|anad|agreg)\w*\s+(?:(?:un|el|mi|nuevo)\s+)*calendario\b/.test(text)
 }
 
 // Decide only whether to prepare a read-only preview. Explicit API modes bypass this check.

@@ -2,6 +2,13 @@ import { supabase } from '../config/clients.js';
 import { ejecutarAccionGoogle } from './googleApi.js';
 import { ejecutarAccionDrive } from './driveApi.js';
 
+export function mensajeErrorUsuario(mensaje) {
+  const texto = String(mensaje ?? '');
+  if (!/\b(?:consultar|listar|leer|crear|editar|borrar|reorganizar|registrar|actualizar|olvidar|organizar|limpiar)_[a-z][a-z0-9_]*\b/i.test(texto)) return texto;
+  return /tarea|consultar_estado_dia/i.test(texto) ? 'No pude identificar la tarea. ¿Puedes confirmar el título exacto?' :
+    'No pude completar esa acción. ¿Puedes concretar qué quieres hacer?';
+}
+
 // Calcula el inicio y fin del día en hora exacta de España (Europe/Madrid)
 function obtenerRangoDiaMadrid(fechaStr) {
   const hoyMadrid = fechaStr || new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' });
