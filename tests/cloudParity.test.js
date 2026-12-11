@@ -320,7 +320,7 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
         if (names[0] === 'editar_evento') return geminiCall(names[0],{search_title:title,start_time:'2026-12-17'})
         assert.equal(names[0],'crear_evento')
         assert.equal(body.contents[0].parts[0].text,original + '\n' + respuesta)
-        return geminiCall(names[0],{title,start_time:'2026-12-15'})
+        return geminiCall(names[0],{title:'Quedado con los de clase',start_time:'2026-12-15'})
       }
       assert.equal(hostname,'www.googleapis.com')
       if (pathname.endsWith('/calendarList')) return Response.json({items:['Personal','Deporte','Académico','Extraacadémico']
@@ -367,6 +367,7 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
     assert.deepEqual(requests[1],{message:respuesta,history:[
       {role:'user',parts:[{text:original}]},{role:'model',parts:[{text:replies[0].reply}]}]})
     assert.match(replies[1].reply,/Quedada con los de clase.*Personal.*2026-12-15 de 17:00 a 21:00/)
+    assert.equal(event.summary,title)
     assert.deepEqual(event.start,{dateTime:'2026-12-15T17:00:00',timeZone:'Europe/Madrid'})
     assert.deepEqual(event.end,{dateTime:'2026-12-15T21:00:00',timeZone:'Europe/Madrid'})
     await enviarMensaje(mover)
@@ -418,7 +419,11 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
         return Response.json({...event,...patch})
       }
       assert.match(pathname,/\/calendars\/(personal|academic)\/events$/)
-      assert.ok(searchParams.has('q'),'La búsqueda del evento debe filtrar por título')
+      if (!searchParams.has('q')) {
+        assert.ok(searches.includes('inexistente'),'Solo amplía la lectura tras agotar las palabras del título')
+        assert.ok(searchParams.has('timeMin') && searchParams.has('timeMax'))
+        assert.equal(searchParams.get('fields'),'nextPageToken,items(id,summary,start,end,status,recurringEventId,etag)')
+      }
       searches.push(searchParams.get('q'))
       if (pathname.includes('/personal/')) {
         return Response.json(searchParams.has('pageToken') ? {items:[event]} : {items:[unrelated],nextPageToken:'next'})
@@ -455,6 +460,67 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
     assert.doesNotMatch(ambiguous.reply,/Examen de matemáticas/)
     assert.deepEqual(ambiguous.actions,[])
     assert.equal(writes.length,2)
+  })
+
+  await t.test('Calendar mueve y borra títulos antiguos por similitud y desempata con el recibo de creación', async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-11T12:00:00+01:00')})
+    const mensaje = 'Mueve la quedada con los de clase al jueves'
+    const original = {id:'antiguo',summary:'Quedado con los de clase',
+      start:{dateTime:'2026-12-15T17:00:00+01:00'},end:{dateTime:'2026-12-15T21:00:00+01:00'}}
+    const eventos = {personal:[original],academico:[{...original,id:'otro',summary:'Quedada con los del club'}]}
+    const writes = [], busquedas = []
+    const recibo = titulo => [{role:'model',parts:[{text:'Evento "' + titulo + '" creado en el calendario "Personal" el 2026-12-15 de 17:00 a 21:00.'}]}]
+    t.mock.method(supabase,'from',name => {
+      assert.equal(name,'chat_messages')
+      return {insert:async () => ({error:null})}
+    })
+    t.mock.method(globalThis,'fetch',async (input,init) => {
+      const {hostname,pathname,searchParams} = new URL(input)
+      if (hostname === 'generativelanguage.googleapis.com') {
+        const prompt = JSON.parse(init.body).contents[0].parts[0].text
+        assert.equal(prompt,mensaje)
+        return geminiCall('editar_evento',{search_title:'quedada con los de clase',start_time:'2026-12-17'})
+      }
+      assert.equal(hostname,'www.googleapis.com')
+      if (pathname.endsWith('/calendarList')) return Response.json({items:[
+        {id:'personal',summary:'Personal',accessRole:'owner'}, {id:'academico',summary:'Académico',accessRole:'writer'}]})
+      if (['PATCH','DELETE'].includes(init.method)) {
+        writes.push({path:pathname,method:init.method,body:init.body && JSON.parse(init.body)})
+        return init.method === 'DELETE' ? new Response(null,{status:204}) : Response.json({...original,...writes.at(-1).body})
+      }
+      const calendario = pathname.split('/').at(-2)
+      const q = searchParams.get('q')
+      busquedas.push(q)
+      // Google solo devuelve resultados que superan su filtro, aunque el título sea similar.
+      return Response.json({items:eventos[calendario].filter(e => !q || e.summary.toLowerCase().split(/\s+/).includes(q))})
+    })
+    const moved = await send({message:mensaje})
+    assert.match(moved.reply,/Quedado con los de clase.*2026-12-17 de 17:00 a 21:00.*Personal/)
+    assert.deepEqual(writes[0],{method:'PATCH',path:'/calendar/v3/calendars/personal/events/antiguo',body:{
+      start:{dateTime:'2026-12-17T17:00:00.000+01:00',timeZone:'Europe/Madrid'},
+      end:{dateTime:'2026-12-17T21:00:00.000+01:00',timeZone:'Europe/Madrid'}}})
+    assert.ok(busquedas.includes('clase'))
+    assert.ok(!busquedas.includes(null),'Una segunda palabra basta para esta búsqueda')
+
+    eventos.academico.push({...original,id:'otra-quedada'})
+    const ambiguous = await send({message:mensaje,history:[...recibo(original.summary),...recibo('Partido de pádel')]})
+    assert.match(ambiguous.reply,/¿Cuál quieres mover\?/)
+    const tied = await send({message:mensaje,history:recibo(original.summary)})
+    assert.match(tied.reply,/actualizado.*Personal/)
+    assert.equal(writes.length,2)
+    const borrar = title => ejecutarAccionGoogle('borrar_evento',{title},'test',userId)
+    assert.equal((await borrar('QUEDADA de CLASE')).requiere_confirmacion,true)
+    assert.equal(writes.length,2)
+    eventos.academico.pop()
+    // Ambas palabras son distintas: plural y errata de dos caracteres en «concierto».
+    eventos.personal.push({...original,id:'musica',summary:'Concierto de alumnos'})
+    const eliminado = await borrar('CONSIERTOO del alúmno')
+    assert.equal(eliminado.ok,true)
+    assert.equal(writes.at(-1).path,'/calendar/v3/calendars/personal/events/musica')
+    assert.equal(writes.at(-1).method,'DELETE')
+    eventos.personal.push({...original,id:'bici',summary:'Entrenamiento en bici'})
+    assert.equal((await borrar('el entreno en bici')).ok,true)
+    assert.equal(writes.at(-1).path,'/calendar/v3/calendars/personal/events/bici')
   })
 
   await t.test('el chat de nutrición usa Groq si Gemini falla al escoger la consulta', async t => {

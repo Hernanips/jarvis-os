@@ -77,6 +77,15 @@ function cancelaBorradorEvento(mensaje) {
   return /^(?:(?:pues|mejor|no) )?(?:cancela(?:lo)?|olvidalo|nada)(?: por favor| gracias)?$/.test(claveMemoria(mensaje));
 }
 
+function ultimoReciboEvento(history) {
+  if (!Array.isArray(history)) return null;
+  for (const turno of history.slice(-10).reverse()) {
+    const texto = turno?.parts?.[0]?.text;
+    if (turno?.role === 'model' && typeof texto === 'string' && /^Evento "[^\n]+" creado en el calendario "/.test(texto)) return texto.trim();
+  }
+  return null;
+}
+
 function cambiaDeConsulta(mensaje) {
   const texto = claveMemoria(mensaje);
   if (/^(?:que (?:tengo|hay)|(?:consulta|muestra\w*) (?:el |mi )?calendario)\b/.test(texto)) return true;
@@ -440,6 +449,7 @@ export default async function handler(req, res) {
       }
 
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+      const reciboEventoReciente = ultimoReciboEvento(body.history);
 
       const memoriaChat = !body.mode && !body.syncTokenOnly && pideMemoria(body.message);
       const accionCalendario = !body.mode && pideAccionCalendario(body.message);
@@ -600,7 +610,7 @@ export default async function handler(req, res) {
         }
         const result = call ? await ejecutarHerramienta(call.name,args,userId,
           catalogo?._newGoogleAccessToken || googleToken,googleRefreshToken,
-          {mensaje:message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,borradorEvento,editarEvento,
+          {mensaje:message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,borradorEvento,editarEvento,reciboEventoReciente,
             notaExacta:!receta && (analizarNota || consultarNotaAnterior),tareaExacta:referencia?.tipo === 'tarea'}) : null;
         const actions = result ? extraerRecibos(call.name,args,result) : [];
         const docs = result?._docPreview ? [result._docPreview] : [];
@@ -881,7 +891,7 @@ export default async function handler(req, res) {
           userId,
           refreshedGoogleToken || googleToken,
           googleRefreshToken,
-          {mensaje:message}
+          {mensaje:message,reciboEventoReciente}
         );
 
         if (resultadoBD && resultadoBD._newGoogleAccessToken) {

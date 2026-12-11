@@ -208,6 +208,65 @@ const palabrasTituloEvento = new Set(['a','al','con','de','del','el','en','la','
 const claveEvento = titulo => normalizar(titulo).replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 const palabrasEvento = titulo => [...new Set(claveEvento(titulo).split(/\s+/).filter(p => p && !palabrasTituloEvento.has(p)))];
 
+// Inserción, borrado o sustitución. Solo se exploran ramas de hasta dos ediciones.
+function distanciaAcotada(a,b,limite) {
+  if (Math.abs(a.length - b.length) > limite) return Infinity;
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  if (i === a.length || i === b.length) return Math.abs(a.length - b.length);
+  if (!limite) return Infinity;
+  return 1 + Math.min(
+    distanciaAcotada(a.slice(i+1),b.slice(i+1),limite-1),
+    distanciaAcotada(a.slice(i+1),b.slice(i),limite-1),
+    distanciaAcotada(a.slice(i),b.slice(i+1),limite-1));
+}
+
+function costePalabra(a,b) {
+  if (a === b) return 0;
+  if (/\d/.test(a+b)) return Infinity;
+  const [corta,larga] = a.length <= b.length ? [a,b] : [b,a];
+  if (corta.length >= 3 && (larga === corta+'s' || larga === corta+'es' ||
+      (corta.endsWith('z') && larga === corta.slice(0,-1)+'ces'))) return 1;
+  const limite = corta.length >= 6 ? 2 : corta.length >= 4 ? 1 : 0;
+  const distancia = distanciaAcotada(a,b,limite);
+  if (Number.isFinite(distancia)) return distancia;
+  // «Entreno» / «entrenamiento», «programar» / «programación».
+  const sufijo = /(?:amientos?|imientos?|aciones|acion|ar|er|ir|[oa]s?)$/;
+  const raiz = a.replace(sufijo,'');
+  return raiz.length >= 5 && raiz === b.replace(sufijo,'') ? 2 : Infinity;
+}
+
+function costeTituloEvento(titulo, palabras, candidato) {
+  if (claveEvento(candidato) === titulo) return 0;
+  const disponibles = new Set(palabrasEvento(candidato));
+  if (disponibles.size < palabras.length) return Infinity;
+  // Reserva las coincidencias exactas antes de asignar una palabra a cada variante.
+  const restantes = palabras.filter(palabra => !disponibles.delete(palabra));
+  let coste = 0;
+  for (const palabra of restantes) {
+    let mejor, minimo = Infinity;
+    for (const opcion of disponibles) {
+      const distancia = costePalabra(palabra,opcion);
+      if (distancia < minimo) { mejor = opcion; minimo = distancia; }
+    }
+    if (!mejor) return Infinity;
+    disponibles.delete(mejor);
+    coste += minimo;
+  }
+  // A igual distancia, prioriza el mismo conjunto de palabras sobre un título más amplio.
+  return coste + (disponibles.size ? 0.5 : 0.25);
+}
+
+function reciboCreacionEvento(evento, calendario) {
+  return `Evento "${evento.summary}" creado en el calendario "${calendario}" el ${franjaEvento(evento,'Europe/Madrid')}.`;
+}
+
+function aclararEvento(coincidencias, verbo) {
+  const opciones = coincidencias.map(({evento,calendario,zona}) =>
+    `• ${evento.summary} · ${franjaEvento(evento,zona)} · ${calendario.summaryOverride || calendario.summary}`);
+  return {ok:false,requiere_confirmacion:true,error:`Encontré varios eventos que coinciden. ¿Cuál quieres ${verbo}? Indica su fecha y calendario.\n\n` + opciones.join('\n')};
+}
+
 function limpiarTituloBusqueda(texto) {
   return normalizar(
     String(texto || '')
@@ -580,33 +639,50 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     async function buscarEventosEnTodos(nombreBuscado, {fecha, calendario} = {}) {
       const titulo = claveEvento(nombreBuscado);
       const palabras = palabrasEvento(nombreBuscado);
-      const termino = [...palabras].sort((a,b) => b.length - a.length)[0];
-      if (!termino) return [];
+      if (!palabras.length) return [];
       const timeMin = new Date(Date.now() - 180 * 86400000).toISOString();
       const timeMax = new Date(Date.now() + 550 * 86400000).toISOString();
       const origenes = calendario ? misCalendarios.filter(cal => [cal.summary,cal.summaryOverride].some(label =>
         label && claveEvento(label) === claveEvento(calendario))) : misCalendarios;
 
-      const resultados = await Promise.all(
-        origenes.map(async (cal) => {
+      const candidatos = new Map();
+      let mejorCoste = Infinity;
+      async function consultar(q) {
+        await Promise.all(origenes.map(async cal => {
           const eventos = await calendarioPaginas(`/calendars/${encodeURIComponent(cal.id)}/events`,
-            {q:termino,timeMin,timeMax,singleEvents:'true',fields:'nextPageToken,items(id,summary,start,end,status,recurringEventId,etag)'});
-          return eventos.flatMap(ev => {
-            if (!ev.id || ev.status === 'cancelled') return [];
-            const exacto = claveEvento(ev.summary) === titulo;
-            const palabrasTitulo = palabrasEvento(ev.summary);
-            if (!exacto && !palabras.every(palabra => palabrasTitulo.includes(palabra))) return [];
+            {timeMin,timeMax,singleEvents:'true',maxResults:'2500',...(q && {q}),
+              fields:'nextPageToken,items(id,summary,start,end,status,recurringEventId,etag)'});
+          for (const ev of eventos) {
+            if (!ev.id || ev.status === 'cancelled') continue;
+            const coste = costeTituloEvento(titulo,palabras,ev.summary);
+            if (!Number.isFinite(coste) || coste > mejorCoste) continue;
             const zona = ev.start?.timeZone || cal.timeZone || 'Europe/Madrid';
             const fechaEvento = ev.start?.date || (ev.start?.dateTime && isoEnZona(instant(ev.start.dateTime,zona),zona).slice(0,10));
-            if (fecha && fecha !== fechaEvento) return [];
-            return [{evento:ev,calendario:cal,zona,exacto}];
-          });
-        })
-      );
+            if (fecha && fecha !== fechaEvento) continue;
+            if (coste < mejorCoste) candidatos.clear();
+            mejorCoste = coste;
+            candidatos.set(JSON.stringify([cal.id,ev.id]),{evento:ev,calendario:cal,zona});
+          }
+        }));
+      }
 
-      const coincidencias = resultados.flat();
-      const exactas = coincidencias.filter(item => item.exacto);
-      return exactas.length ? exactas : coincidencias;
+      // Google filtra antes que Node. Un título que falla dos palabras necesita al menos dos ediciones.
+      const terminos = [...palabras].sort((a,b) => b.length - a.length).slice(0,2);
+      let consultados = 0;
+      for (const termino of terminos) {
+        await consultar(termino);
+        consultados++;
+        if (mejorCoste < consultados) break;
+      }
+      if (mejorCoste >= consultados) await consultar();
+      const mejores = [...candidatos.values()];
+      if (mejores.length > 1 && contexto.reciboEventoReciente) {
+        const recientes = mejores.filter(({evento,calendario}) =>
+          (palabras.length > 1 || palabrasEvento(evento.summary).length === 1) &&
+          reciboCreacionEvento(evento,nombreCalendario(calendario)) === contexto.reciboEventoReciente);
+        if (recientes.length === 1) return recientes;
+      }
+      return mejores;
     }
 
     function construirRRULE(tipo, intervalo, diasSemanaStr) {
@@ -762,8 +838,12 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         endObj = formatearFechaHoraEvento(`${minutos >= 1440 ? diaSiguiente() : fechaObj}T${hhmm(minutos)}`, false);
       }
 
+      const titulo = args.title?.trim() || 'Nuevo evento';
+      const mensaje = contexto.mensaje ?? '';
+      const esTituloCitado = [`«${titulo}»`,`"${titulo}"`,`'${titulo}'`].some(literal => mensaje.includes(literal));
+      const desdeConversacion = !esTituloCitado && /\b(?:he|hemos) quedado\b/i.test(mensaje);
       const payload = {
-        summary: args.title || 'Nuevo evento',
+        summary: desdeConversacion ? titulo.replace(/^(?:(?:he|hemos)\s+)?quedado(?=\s+con\b)/i,'Quedada') : titulo,
         description: args.description || '',
         location: args.location || '',
         start: startObj,
@@ -839,6 +919,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         }
       }
 
+      const recibo = reciboCreacionEvento(payload,nombreCalendario(calDestino));
       await gFetch(`${CAL_BASE}/calendars/${encodeURIComponent(calDestino.id)}/events`, {
         method: 'POST',
         body: JSON.stringify(payload)
@@ -850,9 +931,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         titulo:payload.summary,
         inicio:startObj.dateTime ?? startObj.date,
         fin:endObj.dateTime ?? endObj.date,
-        mensaje: `Evento "${payload.summary}" creado en el calendario "${nombreCalendario(calDestino)}" el ${fechaObj}` +
-          (esTodoElDia ? ' (todo el día).' : ` de ${startObj.dateTime.slice(11,16)} a ${endObj.dateTime.slice(11,16)}` +
-            (endObj.dateTime.slice(0,10) === fechaObj ? '.' : ` del ${endObj.dateTime.slice(0,10)}.`))
+        mensaje: recibo
       };
     }
 
@@ -862,11 +941,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       if (destino && !nuevoCal) return aclararCalendario(destino);
       const coincidencias = await buscarEventosEnTodos(args.search_title,{fecha:args.search_date,calendario:args.search_calendar});
       if (!coincidencias.length) return {ok:false,error:`No encontré un evento que coincida con «${args.search_title || ''}».`};
-      if (coincidencias.length > 1) {
-        const opciones = coincidencias.map(({evento,calendario,zona}) =>
-          `• ${evento.summary} · ${franjaEvento(evento,zona)} · ${nombreCalendario(calendario)}`);
-        return {ok:false,requiere_confirmacion:true,error:'Encontré varios eventos que coinciden. ¿Cuál quieres mover? Indica su fecha y calendario.\n\n' + opciones.join('\n')};
-      }
+      if (coincidencias.length > 1) return aclararEvento(coincidencias,'mover');
 
       let [{evento:ev,calendario:calActual,zona}] = coincidencias;
       const patch = {};
@@ -928,9 +1003,13 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     }
 
     if (accion === 'borrar_evento') {
-      const [encontrado] = await buscarEventosEnTodos(args.title);
+      const coincidencias = await buscarEventosEnTodos(args.title,{fecha:args.search_date,calendario:args.search_calendar});
+      const [encontrado] = coincidencias;
       if (!encontrado) return { ok: false, error: 'Evento no encontrado' };
       const { evento: ev, calendario: cal } = encontrado;
+      const mismaSerie = args.delete_series && ev.recurringEventId && coincidencias.every(item =>
+        item.calendario.id === cal.id && item.evento.recurringEventId === ev.recurringEventId);
+      if (coincidencias.length > 1 && !mismaSerie) return aclararEvento(coincidencias,'borrar');
       const targetId = args.delete_series && ev.recurringEventId ? ev.recurringEventId : ev.id;
 
       await gFetch(

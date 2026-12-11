@@ -48,7 +48,7 @@ export const assistantTools = [
         parameters: {
           type: Type.OBJECT,
           properties: {
-            title: { type: Type.STRING, description: 'Título del evento' },
+            title: { type: Type.STRING, description: 'Título natural y breve. Para «he quedado con X», usa «Quedada con X». Respeta los títulos explícitos.' },
             calendar_name: { type: Type.STRING, description: 'Nombre exacto del calendario de destino según la temática del evento.' },
             start_time: { type: Type.STRING, description: 'Inicio en formato YYYY-MM-DDTHH:mm (o YYYY-MM-DD si es todo el día)' },
             end_time: { type: Type.STRING, description: 'Fin en formato YYYY-MM-DDTHH:mm' },
@@ -89,6 +89,8 @@ export const assistantTools = [
           type: Type.OBJECT,
           properties: {
             title: { type: Type.STRING, description: 'Nombre del evento a eliminar' },
+            search_date: { type: Type.STRING, description: 'Fecha del evento YYYY-MM-DD si el usuario la indica' },
+            search_calendar: { type: Type.STRING, description: 'Calendario del evento si el usuario lo indica' },
             delete_series: { type: Type.BOOLEAN, description: 'Pon true si es un evento recurrente y quiere borrar todas las repeticiones' }
           },
           required: ['title']
