@@ -16,7 +16,18 @@ function normalizar(texto) {
 }
 
 function calendarioMencionado(mensaje, nombres, soloDestino = false) {
-  for (const turno of String(mensaje ?? '').split(/\r?\n/).reverse()) {
+  const turnos = String(mensaje ?? '').split(/\r?\n/);
+  for (let i = turnos.length - 1; i >= 0; i--) {
+    const turno = turnos[i];
+    if (i > 0 && !soloDestino) {
+      // Una aclaración puede empezar directamente por «Personal, a las 5pm».
+      const linea = sinMuletilla(normalizar(turno));
+      const posibles = nombres.filter(nombre => {
+        const clave = normalizar(nombre);
+        return linea.startsWith(clave) && /^(?:$|[,.;!?]|\s+(?:y\s+)?(?:a|de|desde|sobre)\b)/.test(linea.slice(clave.length));
+      });
+      if (posibles.length) return posibles.sort((a,b) => b.length - a.length)[0];
+    }
     const destino = [...turno.matchAll(/\b(?:en|al|a)\s+(?:(?:el|mi|otro)\s+)?calendario\s+(?!que\b|el\b|para\b|hoy\b|mañana\b)(?:«([^»]+)»|"([^"]+)"|([^,.!?]+?)(?=\s+(?:que|el|para|a las|hoy|mañana|al calendario)\b|[,.!?]|$))/giu)]
       .filter(coincidencia => !soloDestino || !/^en\s/i.test(coincidencia[0])).at(-1);
     const nombre = (destino?.[1] ?? destino?.[2] ?? destino?.[3])?.trim();
@@ -92,7 +103,16 @@ function horarioEvento(texto, franja) {
 
 export function esRespuestaEventoPendiente(mensaje) {
   const texto = sinMuletilla(normalizar(mensaje));
-  return /^(?:en(?:\s|$)|(?:a|sobre) las?\s)/.test(texto) || respuestaConHora.test(texto);
+  return /^(?:(?:en|al)(?:\s|$)|(?:a|sobre) las?\s)/.test(texto) || respuestaConHora.test(texto);
+}
+
+const preguntaHora = '¿A qué hora exacta quieres que ponga el evento?';
+const preguntaCalendario = '¿En qué calendario quieres que lo ponga?';
+const preguntaHoraYCalendario = '¿A qué hora exacta y en qué calendario quieres que lo ponga?';
+
+export function esAclaracionCrearEvento(texto) {
+  const pregunta = texto?.split(' Calendarios editables: ',1)[0];
+  return [preguntaHora,preguntaCalendario,preguntaHoraYCalendario].includes(pregunta);
 }
 
 export function borradorEventoNuevo(mensaje, calendarios = []) {
@@ -108,10 +128,10 @@ export function borradorEventoNuevo(mensaje, calendarios = []) {
   const faltaCalendario = !calendario;
   let pregunta = '';
   if (faltaCalendario) {
-    pregunta = (faltaHora ? '¿A qué hora exacta y en qué calendario quieres que lo ponga?' : '¿En qué calendario quieres que lo ponga?') +
+    pregunta = (faltaHora ? preguntaHoraYCalendario : preguntaCalendario) +
       ' Calendarios editables: ' + calendarios.join(', ') + '.';
   } else if (faltaHora) {
-    pregunta = '¿A qué hora exacta quieres que ponga el evento?';
+    pregunta = preguntaHora;
   }
   return {pregunta,calendario,horario};
 }

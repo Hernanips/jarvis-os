@@ -5,7 +5,7 @@ import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/servic
 import { contextoChatStrava, detectarConsultaStrava } from '../src/services/stravaInsights.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
 import { pideAccionCalendario, pideCrearEvento, pideEditarEvento, pidePlanificacion } from '../src/services/planningIntent.js';
-import { borradorEventoNuevo, esRespuestaEventoPendiente } from '../src/services/googleApi.js';
+import { borradorEventoNuevo, esAclaracionCrearEvento, esRespuestaEventoPendiente } from '../src/services/googleApi.js';
 import { confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
 import {
   llamarOllamaLocal,
@@ -73,15 +73,45 @@ async function leerReferenciaRapida(userId, tipo) {
   return null;
 }
 
-async function continuarEventoPendiente(userId, respuesta) {
-  if (!esRespuestaEventoPendiente(respuesta)) return null;
+function cancelaBorradorEvento(mensaje) {
+  return /^(?:(?:pues|mejor|no) )?(?:cancela(?:lo)?|olvidalo|nada)(?: por favor| gracias)?$/.test(claveMemoria(mensaje));
+}
+
+function cambiaDeConsulta(mensaje) {
+  const texto = claveMemoria(mensaje);
+  if (/^(?:que (?:tengo|hay)|(?:consulta|muestra\w*) (?:el |mi )?calendario)\b/.test(texto)) return true;
+  const otroTema = /\b(?:tasks|strava|drive|tareas?|pendientes?|notas?|archivos?|apuntes?|comidas?|nutricion|calorias|kcal|macros|carbohidratos|proteinas|peso)\b/;
+  const nuevaPeticion = /\b(?:que|cual\w*|cuant\w*|como|consulta\w*|dime|lista\w*|muestra\w*|abre|lee|busca|crea|mueve|cambia|anade|agrega|apunta|registra|anota|guarda|edita|marca|tacha|borra|elimina|completa)\b/;
+  return /^(?:drive|tasks|strava|nutricion)$/.test(texto) || (otroTema.test(texto) && nuevaPeticion.test(texto)) ||
+    /\b(?:he (?:comido|cenado|desayunado|almorzado|pesado)|hoy peso|comi|desayune|cene)\b/.test(texto);
+}
+
+function peticionEventoEnHistorial(turnos) {
+  const mensajes = [];
+  for (let i = turnos.length - 1; i >= 1; i -= 2) {
+    const pregunta = turnos[i], usuario = turnos[i-1];
+    if (pregunta?.role !== 'model' || !esAclaracionCrearEvento(pregunta.content) ||
+        usuario?.role !== 'user' || typeof usuario.content !== 'string' || !usuario.content.trim()) break;
+    mensajes.unshift(usuario.content);
+    if (pideCrearEvento(usuario.content)) return mensajes.join('\n');
+  }
+  return null;
+}
+
+async function leerPeticionEventoPendiente(userId, respuesta, history) {
+  if (cambiaDeConsulta(respuesta)) return null;
+  if (Array.isArray(history) && history.length) {
+    // chat.js transmite los turnos cronológicos como {role, parts:[{text}]}.
+    const turnos = history.slice(-10).map(turno => ({
+      role:turno?.role,content:typeof turno?.parts?.[0]?.text === 'string' ? turno.parts[0].text : '',
+    }));
+    return peticionEventoEnHistorial(turnos);
+  }
+  // Los clientes sin historial pueden recuperar el último borrador guardado de este usuario.
+  if (!esRespuestaEventoPendiente(respuesta) && !cancelaBorradorEvento(respuesta)) return null;
   const {data,error} = await supabase.from('chat_messages').select('role,content').eq('user_id',userId)
     .gte('created_at',new Date(Date.now() - 30 * 60000).toISOString()).order('created_at',{ascending:false}).limit(2);
-  if (error || data?.length !== 2) return null;
-  const [confirmacion,peticion] = data;
-  if (confirmacion.role !== 'model' || peticion.role !== 'user' || !pideCrearEvento(peticion.content)) return null;
-  const pregunta = /^(?:¿A qué hora exacta (?:y en qué calendario quieres que lo ponga|quieres que ponga el evento)\?|¿En qué calendario quieres que lo ponga\?)/;
-  return pregunta.test(confirmacion.content) ? peticion.content + '\n' + respuesta : null;
+  return error || data?.length !== 2 ? null : peticionEventoEnHistorial([...data].reverse());
 }
 
 async function guardarTurnoRapido(userId, message, reply) {
@@ -495,10 +525,16 @@ export default async function handler(req, res) {
       if (!localChat) {
         const mensajeActual = body.message;
         if (typeof mensajeActual !== 'string' || !mensajeActual.trim()) return res.status(400).json({error:'Falta el mensaje.'});
-        const pendiente = !body.mode && !lecturaDirigida && !accionCalendario && await continuarEventoPendiente(userId,mensajeActual);
+        const pendiente = !body.mode && !lecturaDirigida && !accionCalendario &&
+          await leerPeticionEventoPendiente(userId,mensajeActual,body.history);
+        if (pendiente && cancelaBorradorEvento(mensajeActual)) {
+          const reply = 'He descartado la creación del evento.';
+          const turnCreatedAt = await guardarTurnoRapido(userId,mensajeActual,reply);
+          return res.status(200).json({reply,actions:[],docs:[],provider:'formateador',turnCreatedAt});
+        }
         const peticionCalendario = accionCalendario || Boolean(pendiente);
         const peticionEventoNuevo = crearEvento || Boolean(pendiente);
-        const message = pendiente || mensajeActual;
+        const message = pendiente ? pendiente + '\n' + mensajeActual : mensajeActual;
         const referencia = tipoReferencia ? await leerReferenciaRapida(userId,tipoReferencia) : null;
         if (tipoReferencia && !referencia) {
           const objeto = tipoReferencia === 'tarea' ? 'de la tarea' : tipoReferencia === 'nota' ? 'de la nota o receta' : 'de la tarea o nota';

@@ -273,6 +273,109 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
     const complete = await send({message:'en Personal a las 17:00'})
     assert.match(complete.reply,/Personal.*2026-12-15 de 17:00 a 18:00/)
     assert.equal(writes.length,3)
+
+    const turno = (role,text) => ({role,parts:[{text}]})
+    const pendiente = [turno('user','Otro tema privado'),turno('model','Respuesta de otro tema'),
+      turno('user',original),turno('model',first.reply)]
+    for (const [message,hours] of [['en el personal de 17 a 21','17:00 a 21:00'],['Personal, a las 5pm','17:00 a 18:00']]) {
+      const creado = await send({message,history:pendiente})
+      assert.ok(creado.reply.includes('Personal') && creado.reply.includes(hours),creado.reply)
+      assert.equal(modelos.at(-1).contents[0].parts[0].text,original + '\n' + message)
+    }
+    const parcial = await send({message:'Deporte',history:pendiente})
+    assert.equal(parcial.reply,'¿A qué hora exacta quieres que ponga el evento?')
+    const completado = await send({message:'A las 5pm',history:[...pendiente,turno('user','Deporte'),turno('model',parcial.reply)]})
+    assert.match(completado.reply,/Deporte.*17:00 a 18:00/)
+    for (const message of ['cancela','olvídalo','nada']) {
+      const cancelado = await send({message,history:pendiente})
+      assert.match(cancelado.reply,/descartado/)
+      assert.deepEqual(cancelado.actions,[])
+    }
+    assert.equal(writes.length,6)
+  })
+
+  await t.test('la PWA envía la aclaración a otra instancia y después mueve el evento creado', async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-11T12:00:00+01:00')})
+    const original = 'Pon en el calendario que el martes he quedado por la tarde con los de clase'
+    const respuesta = 'Al personal y de 5pm a 9pm'
+    const mover = 'Mueve la quedada con los de clase al jueves'
+    const title = 'Quedada con los de clase'
+    const requests = [], replies = [], writes = [], toolsUsed = []
+    let event
+    t.mock.method(supabase,'from',name => {
+      assert.equal(name,'chat_messages')
+      return {insert:async () => ({error:null})} // Sin historial compartido entre invocaciones.
+    })
+    t.mock.method(globalThis,'fetch',async (url,init) => {
+      const {hostname,pathname,searchParams} = new URL(url)
+      if (hostname === 'generativelanguage.googleapis.com') {
+        const body = JSON.parse(init.body)
+        const names = body.tools[0].functionDeclarations.map(tool => tool.name)
+        if (names.includes('consultar_calendario')) {
+          toolsUsed.push('consultar_calendario')
+          return geminiCall('consultar_calendario',{})
+        }
+        assert.equal(names.length,1)
+        toolsUsed.push(names[0])
+        if (names[0] === 'editar_evento') return geminiCall(names[0],{search_title:title,start_time:'2026-12-17'})
+        assert.equal(names[0],'crear_evento')
+        assert.equal(body.contents[0].parts[0].text,original + '\n' + respuesta)
+        return geminiCall(names[0],{title,start_time:'2026-12-15'})
+      }
+      assert.equal(hostname,'www.googleapis.com')
+      if (pathname.endsWith('/calendarList')) return Response.json({items:['Personal','Deporte','Académico','Extraacadémico']
+        .map((summary,i) => ({id:'cal-'+i,summary,accessRole:'owner'}))})
+      if (init.method === 'POST' || init.method === 'PATCH') {
+        const patch = JSON.parse(init.body)
+        writes.push({method:init.method,pathname})
+        event = {...event,...patch,id:'quedada'}
+        return Response.json(event)
+      }
+      if (!searchParams.has('q')) { // La creación únicamente puede consultar su ventana antiduplicados.
+        const span = Date.parse(searchParams.get('timeMax')) - Date.parse(searchParams.get('timeMin'))
+        assert.ok(span > 0 && span <= 48 * 3600000)
+      }
+      return Response.json({items:event && pathname.endsWith('/cal-0/events') ? [event] : []})
+    })
+
+    // Ejecuta enviarMensaje para comprobar el JSON que realmente sale por window.fetch.
+    const location = new URL('https://jarvis-git-v2-fixture.vercel.app')
+    const window = {location,async fetch(url,init) {
+      assert.equal(String(url),location.origin + '/api')
+      requests.push(JSON.parse(init.body))
+      const {default:freshHandler} = await import('../api/index.js?calendar-turn=' + requests.length)
+      const res = {status(code){this.code=code;return this},json(body){replies.push(body);return Response.json(body,{status:this.code})}}
+      return freshHandler({method:'POST',headers:Object.fromEntries(new Headers(init.headers)),body:init.body},res)
+    }}
+    const element = () => ({children:[],dataset:{},style:{},classList:{remove(){}},addEventListener(){},
+      appendChild(child){this.children.push(child)},getAttribute(){return 'false'}})
+    const elements = {'chat-box':element(),userInput:element(),planMode:element()}
+    const document = {getElementById:id => elements[id],createElement:element,querySelectorAll:() => []}
+    for (const [key,value] of Object.entries({window,location,document,localStorage:{getItem:() => null}})) {
+      const previous = Object.getOwnPropertyDescriptor(globalThis,key)
+      Object.defineProperty(globalThis,key,{value,configurable:true})
+      t.after(() => previous ? Object.defineProperty(globalThis,key,previous) : delete globalThis[key])
+    }
+    const {state} = await import('../public/js/state.js')
+    const {enviarMensaje} = await import('../public/js/chat.js')
+    t.after(() => { state.supabaseClient = null; state.historial = [] })
+    state.supabaseClient = {auth:{getSession:async () => ({data:{session:{access_token:'test',provider_token:'google-fixture'}}})}}
+    await enviarMensaje(original)
+    assert.match(replies[0].reply,/hora exacta y en qué calendario/)
+    assert.deepEqual(writes,[])
+    await enviarMensaje(respuesta)
+    assert.deepEqual(requests[1],{message:respuesta,history:[
+      {role:'user',parts:[{text:original}]},{role:'model',parts:[{text:replies[0].reply}]}]})
+    assert.match(replies[1].reply,/Quedada con los de clase.*Personal.*2026-12-15 de 17:00 a 21:00/)
+    assert.deepEqual(event.start,{dateTime:'2026-12-15T17:00:00',timeZone:'Europe/Madrid'})
+    assert.deepEqual(event.end,{dateTime:'2026-12-15T21:00:00',timeZone:'Europe/Madrid'})
+    await enviarMensaje(mover)
+    assert.match(replies[2].reply,/Quedada con los de clase.*2026-12-17 de 17:00 a 21:00.*Personal/)
+    assert.deepEqual(event.start,{dateTime:'2026-12-17T17:00:00.000+01:00',timeZone:'Europe/Madrid'})
+    assert.deepEqual(event.end,{dateTime:'2026-12-17T21:00:00.000+01:00',timeZone:'Europe/Madrid'})
+    assert.deepEqual(toolsUsed,['crear_evento','editar_evento'])
+    assert.deepEqual(writes,[{method:'POST',pathname:'/calendar/v3/calendars/cal-0/events'},
+      {method:'PATCH',pathname:'/calendar/v3/calendars/cal-0/events/quedada'}])
   })
 
   await t.test('reprogramar la quedada busca por título y conserva el horario o la fecha originales', async t => {
@@ -370,7 +473,10 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
       assert.doesNotMatch(body,/Comida simulada/)
       return groqCall('consultar_comidas',{date:'2026-12-11'})
     })
-    const result = await send({message:'¿Cuántos carbohidratos llevo hoy?'})
+    const result = await send({message:'¿Cuántos carbohidratos llevo hoy?',history:[
+      {role:'user',parts:[{text:'Pon en el calendario Personal que mañana he quedado por la tarde'}]},
+      {role:'model',parts:[{text:'¿A qué hora exacta quieres que ponga el evento?'}]},
+    ]})
     assert.equal(result.status,200)
     assert.match(result.reply,/70 g de carbohidratos/)
     assert.deepEqual(calls,['generativelanguage.googleapis.com','api.groq.com'])
