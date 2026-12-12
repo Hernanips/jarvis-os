@@ -12,7 +12,6 @@ function avisoMemoria(message) {
   const alert = document.createElement('p');
   alert.dataset.memoryAlert = '';
   alert.setAttribute('role','alert');
-  alert.style.color = 'var(--nothing-red)';
   alert.textContent = message;
   body.prepend(alert);
 }

@@ -64,7 +64,7 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
   const questions = data.questions ?? diff.questions ?? [];
   const conflicts = data.conflicts ?? diff.conflicts ?? [];
   append(card, 'h3', 'Propuesta de planificación');
-  append(card, 'p', diff.toCreate.length + ' por crear · ' + diff.toMove.length + ' por mover');
+  append(card, 'p', diff.toCreate.length + ' por crear · ' + diff.toMove.length + ' por mover').className = 'plan-summary';
   const names = new Map([...diff.unchanged, ...diff.toCreate, ...diff.toMove].map(t => [t.id, title(t)]));
   const rows = [...diff.toCreate.map(task => ({ task, action: 'Crear' })), ...diff.toMove.map(task => ({ task, action: 'Mover' }))];
   rows.sort((a,b) => Date.parse(a.task.start) - Date.parse(b.task.start));
@@ -72,27 +72,32 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
   for (const { task, action } of rows) {
     const start = new Date(task.start), day = dayKey.format(start);
     if (day !== currentDay) {
-      append(card, 'h4', dayText(day));
+      append(card, 'h4', dayText(day)).className = 'plan-day';
       list = append(card, 'ul', '');
+      list.className = 'plan-tasks';
       currentDay = day;
     }
     const end = new Date(task.end);
     const estimate = task.estimated === true ? ' (~' + Math.round((end - start) / 60000) + ' min est.)' : '';
-    const item = append(list, 'li', action + ' · ' + hour.format(start) + '–' + hour.format(end) + estimate + ' · ' + title(task));
+    const item = append(list, 'li', action + ' · ' + hour.format(start) + '–' + hour.format(end) + estimate + '\n' + title(task));
+    item.className = action === 'Crear' ? 'plan-create' : 'plan-move';
     if (task.due_date) append(item, 'small', '\nEntrega el ' + dayText(task.due_date));
-    if (task.lista_nombre || action === 'Crear') append(item, 'small', ' · Lista: ' + (task.lista_nombre || 'Predeterminada'));
+    if (task.lista_nombre || action === 'Crear') {
+      append(item, 'small', ' · Lista: ' + (task.lista_nombre || 'Predeterminada')).className = 'plan-list';
+    }
   }
-  function section(label, lines) {
+  function section(label, lines, className = 'plan-changes') {
     if (!lines.length) return;
-    append(card, 'h4', label);
+    append(card, 'h4', label).className = className;
     const ul = append(card, 'ul', '');
+    ul.className = className;
     for (const line of lines) append(ul, 'li', line);
   }
   section('Cambios en Google Tasks', (data.cambiosExternos?.cambios ?? []).map(e =>
     (e.title?.trim() || e.cambios?.titulo || names.get(e.id) || e.id) + ' · ' + changeText(e)));
-  section('Por aclarar', questions);
+  section('Por aclarar', questions, 'plan-questions');
   for (const c of conflicts) if (c.title) names.set(c.id,c.title);
-  section('Conflictos', conflicts.map(c => (names.get(c.id) || c.id) + ' · ' + conflictText(c,names)));
+  section('Conflictos', conflicts.map(c => (names.get(c.id) || c.id) + ' · ' + conflictText(c,names)), 'plan-conflicts');
 
   const status = append(card, 'p', '');
   status.setAttribute('role','status');

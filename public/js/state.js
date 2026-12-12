@@ -31,7 +31,7 @@ export function setEstadoGenerando(activo) {
   if (userInput) userInput.disabled = activo;
   if (sendBtn) sendBtn.disabled = activo;
   if (micBtn) micBtn.disabled = activo;
-  document.querySelectorAll('.chip').forEach((btn) => {
+  document.querySelectorAll('.chip, #planMode').forEach((btn) => {
     btn.disabled = activo;
   });
 }
@@ -39,17 +39,13 @@ export function setEstadoGenerando(activo) {
 export function actualizarEstadoConexion(estado) {
   const dot = document.querySelector('.status-dot');
   if (!dot) return;
-  dot.style.backgroundColor = '#D71921';
-  dot.style.boxShadow = estado === 'online'
-    ? '0 0 8px rgba(215, 25, 33, 0.85)'
-    : 'none';
+  dot.classList.toggle('online', estado === 'online');
 }
 
 export function marcarStravaConectadoUI(conectado) {
   const btn = document.getElementById('stravaBtn');
   if (!btn || !conectado) return;
-  btn.style.borderColor = '#D71921';
-  btn.style.color = 'var(--text-strong)';
+  btn.classList.add('connected');
   btn.title = 'Strava conectado';
 }
 
@@ -58,7 +54,7 @@ export function agregarMensajeChat(html, { tipo = 'assistant', esError = false }
   if (!chatBox) return;
   const div = document.createElement('div');
   div.className = 'message ' + tipo;
-  if (esError) div.style.color = 'var(--nothing-red)';
+  if (esError) div.setAttribute('role', 'alert');
   div.innerHTML = html;
   chatBox.appendChild(div);
   chatBox.scrollTop = chatBox.scrollHeight;

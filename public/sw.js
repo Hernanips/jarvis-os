@@ -1,7 +1,14 @@
-const CACHE_NAME = 'jarvis-shell-v16';
+const CACHE_NAME = 'jarvis-shell-v17';
+const SHELL = [
+  '/', '/css/styles.css', '/manifest.json', '/favicon.svg', '/favicon.ico',
+  '/favicon-16x16.png', '/favicon-32x32.png', '/apple-touch-icon.png',
+  '/icon-192.png', '/icon-512.png', '/icon-maskable-192.png', '/icon-maskable-512.png'
+];
 
-self.addEventListener('install', () => {
-  self.skipWaiting();
+self.addEventListener('install', (event) => {
+  event.waitUntil(caches.open(CACHE_NAME)
+    .then(cache => cache.addAll(SHELL.map(path => new Request(path, {cache:'reload'}))))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {

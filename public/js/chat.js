@@ -47,43 +47,59 @@ export function ajustarAlturaInput() {
   userInput.style.overflowY = sh > 132 ? 'auto' : 'hidden';
 }
 
-function formatearTexto(texto) {
-  const lineas = String(texto || '').split('\n');
-  const procesadas = lineas.map(linea => {
-    const trimmed = linea.trim();
-
-    if (/^-{3,}$/.test(trimmed)) {
-      return `<hr class="msg-divider">`;
-    }
-    if (/^#{1,6}\s+/.test(trimmed)) {
-      const titulo = trimmed.replace(/^#{1,6}\s+/, '').replace(/\*\*(.*?)\*\*/g, '$1');
-      return `<div class="msg-heading">${titulo}</div>`;
-    }
-
-    const esLista = /^\s*[-•*]\s+/.test(linea);
-    let l = esLista ? linea.replace(/^\s*[-•*]\s+/, '') : linea;
-
-    l = l
-      .replace(/`([^`\n]+)`/g, '<span class="nothing-badge">$1</span>')
-      .replace(/~~(.*?)~~/g, '<del style="opacity:0.55;">$1</del>')
+function formatearLinea(linea) {
+  // El código se muestra literalmente, sin interpretar etiquetas ni énfasis dentro de él.
+  return escapeHtml(linea).split(/(`[^`]+`)/g).map((parte, i) => {
+    if (i % 2) return '<code class="nothing-badge">' + parte.slice(1, -1) + '</code>';
+    return parte
+      .replace(/~~(.*?)~~/g, '<del>$1</del>')
       .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
       .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '<em>$1</em>')
       .replace(/\[PENDIENTE\]/gi, '<span class="nothing-badge pending">PENDIENTE</span>')
       .replace(/\[HECHA\]/gi, '<span class="nothing-badge done">HECHA</span>')
       .replace(/(\b\d+(?:[.,]\d+)?\s*(?:kcal|g\b|kg\b))/gi, '<span class="nothing-badge">$1</span>');
+  }).join('');
+}
 
-    if (esLista) {
-      return `<div class="msg-list-item"><span class="msg-bullet">▪</span><span>${l}</span></div>`;
+function formatearTexto(texto) {
+  const bloques = [];
+  const parrafo = [];
+  let codigo = null;
+  function cerrarParrafo() {
+    if (parrafo.length) bloques.push('<p>' + parrafo.join('<br>') + '</p>');
+    parrafo.length = 0;
+  }
+  function cerrarCodigo() {
+    bloques.push('<pre><code>' + escapeHtml(codigo.join('\n')) + '</code></pre>');
+    codigo = null;
+  }
+  for (const linea of String(texto || '').split(/\r?\n/)) {
+    const t = linea.trim();
+    if (t.startsWith('```')) {
+      cerrarParrafo();
+      if (codigo) cerrarCodigo();
+      else codigo = [];
+    } else if (codigo) {
+      codigo.push(linea);
+    } else if (!t) {
+      cerrarParrafo();
+    } else if (/^-{3,}$/.test(t)) {
+      cerrarParrafo();
+      bloques.push('<hr class="msg-divider">');
+    } else if (/^#{1,6}\s+/.test(t)) {
+      cerrarParrafo();
+      bloques.push('<div class="msg-heading">' + formatearLinea(t.replace(/^#{1,6}\s+/, '')) + '</div>');
+    } else if (/^[-•*]\s+/.test(t)) {
+      cerrarParrafo();
+      bloques.push('<div class="msg-list-item"><span class="msg-bullet">▪</span><span>' +
+        formatearLinea(t.slice(1).trim()) + '</span></div>');
+    } else {
+      parrafo.push(formatearLinea(linea));
     }
-    return l;
-  });
-
-  return procesadas
-    .join('<br>')
-    .replace(/<\/div><br><div class="msg-list-item">/g, '</div><div class="msg-list-item">')
-    .replace(/(?:<br>)*<hr class="msg-divider">(?:<br>)*/g, '<hr class="msg-divider">')
-    .replace(/(?:<br>)*<div class="msg-heading">/g, '<div class="msg-heading">')
-    .replace(/<\/div><br>/g, '</div>');
+  }
+  cerrarParrafo();
+  if (codigo) cerrarCodigo();
+  return bloques.join('');
 }
 
 function renderizarRecibosHtml(acciones) {
@@ -92,8 +108,10 @@ function renderizarRecibosHtml(acciones) {
   const chipsHtml = acciones.map(a => {
     const tipoLower = (a.type || '').toLowerCase();
     const esMem = tipoLower === 'memoria';
-    const dataAttr = esMem ? 'data-open-memory="true"' : '';
-    return `<div class="receipt-chip ${esMem ? 'clickable' : ''}" ${dataAttr}><span class="receipt-dot ${tipoLower}"></span><span class="receipt-type">${escapeHtml(a.type)}</span><span>${escapeHtml(a.label)}</span></div>`;
+    const chip = `<span class="receipt-dot ${escapeHtml(tipoLower)}"></span><span class="receipt-type">${escapeHtml(a.type)}</span><span>${escapeHtml(a.label)}</span>`;
+    return esMem
+      ? `<button type="button" class="receipt-chip clickable" data-open-memory="true">${chip}</button>`
+      : `<div class="receipt-chip">${chip}</div>`;
   }).join('');
 
   if (acciones.length <= 4) {
@@ -132,7 +150,7 @@ function renderizarRecibosHtml(acciones) {
   if (otras) partes.push(`${otras} ${otras === 1 ? 'registro' : 'registros'}`);
 
   const dotsHtml = [...tiposPresentes]
-    .map(t => `<span class="receipt-dot ${t}"></span>`)
+    .map(t => `<span class="receipt-dot ${escapeHtml(t)}"></span>`)
     .join('');
 
   return `
