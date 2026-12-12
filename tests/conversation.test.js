@@ -157,6 +157,18 @@ test('las preguntas abiertas se redactan sin selector de acciones ni historial e
     assert.equal(models[0].body.contents[0].parts[0].text,general)
   })
 
+  await t.test('el consejo pide prosa natural y permite terminar sin pregunta en ambos proveedores',async () => {
+    rejectFirst = true
+    const data = await send('¿Qué opinas de combinar bici y carrera?')
+    assert.equal(data.reply,answer)
+    const system = models[0].body.systemInstruction.parts[0].text
+    assert.equal(models[1].body.messages[0].content,system)
+    assert.match(system,/prosa natural/i)
+    assert.match(system,/Nunca uses .*Para valorar las alternativas.*Valoración de alternativas y límites.*Ajuste concreto para probar/i)
+    assert.match(system,/Pregunta al final solo si falta un dato que cambiaría/i)
+    assert.match(system,/termina sin preguntar/i)
+  })
+
   await t.test('la consulta directa de hoy conserva el resumen de la sesión sin LLM',async () => {
     const data = await send('¿qué tal mi entreno de bici de hoy?')
     assert.match(data.reply,/Vueltote de los que molan/)

@@ -105,7 +105,8 @@ function ordenBreve(text,entity) {
   if (!op.pronoun && !ref && !pronoun) return rest ? null : {pregunta:'¿Puedes confirmar el título y qué quieres modificar?'}
   const tail = op.rest.slice(ref?.[0].length ?? pronoun?.[0].length ?? 0).trim()
   if (ref && /^de /.test(fold(tail)) && !op.pronoun) return null
-  if (tail && !destination.test(fold(tail))) return op.pronoun ? {pregunta:'¿Puedes confirmar el título y el cambio que quieres hacer?'} : null
+  const fechaEvento = entity?.tipo === 'evento' && /^(?:hoy|manana|pasado manana|este|proximo|el)\b/.test(fold(tail))
+  if (tail && !fechaEvento && !destination.test(fold(tail))) return op.pronoun ? {pregunta:'¿Puedes confirmar el título y el cambio que quieres hacer?'} : null
   const noun = ref?.[1]
   const tipo = !noun ? null : noun === 'tarea' ? 'tarea' : ['evento','cita','reunion'].includes(noun) ? 'evento' : 'nota'
   if (!entity || (tipo && tipo !== entity.tipo)) return {pregunta:'¿Puedes confirmar el título ' +

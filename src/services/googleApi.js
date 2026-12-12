@@ -138,32 +138,58 @@ export function borradorEventoNuevo(mensaje, calendarios = []) {
 
 const diasSemana = ['domingo','lunes','martes','miercoles','jueves','viernes','sabado'];
 const fechaIso = /^\d{4}-\d{2}-\d{2}$/;
-const destinoFecha = /\b(?:al|para(?: el)?|a(?: el)?|el)\s+(?:(?:dia|este|proximo)\s+)?(\d{4}-\d{2}-\d{2}|lunes|martes|miercoles|jueves|viernes|sabado|domingo|pasado manana|manana|hoy|\d{1,2})(?=[\s,.!?]|$)/g;
+const prefijoDestino = /(?:(?:al|para(?: el)?|a(?: el)?|el)\s+(?:(?:dia|este|proximo)\s+)?|(?:este|proximo)\s+)/;
+// «Mañana» indica fecha, salvo en franjas como «por la mañana».
+const destinoFecha = new RegExp('\\b(?:' + prefijoDestino.source +
+  '(\\d{4}-\\d{2}-\\d{2}|' + diasSemana.join('|') + '|\\d{1,2})(?:\\s+que viene)?' +
+  '|(?<!\\bla )(pasado manana|manana|hoy))(?=[\\s,.!?]|$)', 'g');
 const milisegundosDia = 86400000;
 
 function moverFechaCivil(fecha, dias) {
   return new Date(Date.parse(fecha + 'T00:00:00Z') + dias * milisegundosDia).toISOString().slice(0,10);
 }
 
-export function pistasEdicionEvento(mensaje) {
+// El calendario civil de la cita determina la semana, incluso al cruzar el domingo.
+function fechaEnSemanaDelEvento(evento, zona, hora, dia, ahora) {
+  const inicio = evento.start.date ?? isoEnZona(instant(evento.start.dateTime,zona),zona);
+  const origen = inicio.slice(0,10);
+  const desdeLunes = fecha => (new Date(fecha).getUTCDay() + 6) % 7;
+  const objetivo = (dia + 6) % 7;
+  const candidato = moverFechaCivil(origen,objetivo - desdeLunes(origen));
+  const hoy = isoEnZona(ahora,zona).slice(0,10);
+  const reloj = hora ?? inicio.slice(11,23);
+  const quedaTiempoHoy = candidato === hoy && reloj && instant(candidato + 'T' + reloj,zona) > ahora;
+  if (candidato !== origen && (candidato > hoy || quedaTiempoHoy)) return candidato;
+
+  const siguiente = moverFechaCivil(hoy,(objetivo - desdeLunes(hoy) + 7) % 7 || 7);
+  return siguiente === origen ? moverFechaCivil(siguiente,7) : siguiente;
+}
+
+export function pistasEdicionEvento(mensaje, evento, zona = 'Europe/Madrid') {
   const texto = normalizar(mensaje);
   const mencionado = [...texto.matchAll(destinoFecha)].at(-1);
-  const palabra = mencionado?.[1] ?? '';
+  const palabra = mencionado?.[1] ?? mencionado?.[2] ?? '';
   const despues = mencionado ? texto.slice(mencionado.index + mencionado[0].length) : '';
-  const hoy = isoEnZona(Date.now()).slice(0,10);
+  const ahora = Date.now();
+  const hoy = isoEnZona(ahora).slice(0,10);
   const indiceDia = diasSemana.indexOf(palabra);
   const calificador = indiceDia >= 0 ? /^\s+\d{1,2}(?![\d:])(?:\s+de\s+[a-z]+(?:\s+de\s+\d{4})?)?/.exec(despues)?.[0] : null;
-  let fecha;
-  if (fechaIso.test(palabra)) fecha = palabra;
-  else if (indiceDia >= 0 && !calificador) {
-    const diferencia = (indiceDia - new Date(hoy + 'T00:00:00Z').getUTCDay() + 7) % 7;
-    fecha = moverFechaCivil(hoy,diferencia || (/\bproximo\b/.test(mencionado[0]) ? 7 : 0));
-  } else if (['hoy','manana','pasado manana'].includes(palabra)) {
-    fecha = moverFechaCivil(hoy,['hoy','manana','pasado manana'].indexOf(palabra));
-  }
   const tramo = mencionado ? despues.slice(calificador?.length ?? 0) : texto;
   const franja = /\b(?:por la|de la) (manana|tarde|noche)\b/.exec(tramo)?.[1];
   const horario = horarioEvento(tramo,franja);
+  let fecha;
+  if (fechaIso.test(palabra)) fecha = palabra;
+  else if (indiceDia >= 0 && !calificador) {
+    const proximo = /\b(?:proximo|que viene)\b/.test(mencionado[0]);
+    if (evento && !proximo && !/\beste\b/.test(mencionado[0])) {
+      fecha = fechaEnSemanaDelEvento(evento,zona,horario?.inicio,indiceDia,ahora);
+    } else {
+      const diferencia = (indiceDia - new Date(hoy).getUTCDay() + 7) % 7;
+      fecha = moverFechaCivil(hoy,diferencia || (proximo ? 7 : 0));
+    }
+  } else if (['hoy','manana','pasado manana'].includes(palabra)) {
+    fecha = moverFechaCivil(hoy,['hoy','manana','pasado manana'].indexOf(palabra));
+  }
   const rangoConfirmado = rangoHoras.test(tramo);
   return {fecha,mencionaFecha:Boolean(mencionado),hora:horario?.inicio,
     fin:rangoConfirmado ? horario?.fin : null,diaSiguiente:rangoConfirmado && horario?.terminaAlDiaSiguiente};
@@ -970,7 +996,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       if (args.location !== undefined) patch.location = args.location;
 
       try {
-        Object.assign(patch,nuevosHorariosEvento(ev,args,zona,contexto.editarEvento ? pistasEdicionEvento(contexto.mensaje) : {}));
+        Object.assign(patch,nuevosHorariosEvento(ev,args,zona,contexto.editarEvento ? pistasEdicionEvento(contexto.mensaje,ev,zona) : {}));
       } catch (error) {
         if (!(error instanceof RangeError || error instanceof TypeError)) throw error;
         return {ok:false,requiere_confirmacion:true,error:ev.start?.date ?

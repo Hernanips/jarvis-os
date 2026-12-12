@@ -135,6 +135,51 @@ test('continuidad y filtros de la PWA entre invocaciones independientes',async t
     assert.deepEqual(s.prompts,[])
   })
 
+  await t.test('un día suelto se resuelve en la semana de la cita, salvo que haya pasado',async t => {
+    const s = fixture(t)
+    t.mock.timers.setTime(Date.parse('2026-12-12T18:25:00+01:00'))
+    for (const [dia,mensaje,destino] of [
+      [18,'Pásalo al sábado',19],
+      [18,'Pásalo para el jueves',17],
+      [18,'Pásalo al lunes',14],
+      [13,'Pásalo al martes',15],
+      [13,'Pásalo al sábado',19], // Hoy a las 18:00 ya ha pasado.
+      [18,'Pásalo a hoy',12],
+      [18,'Pásalo este sábado',12],
+      [18,'Pásalo el próximo sábado',19],
+      [18,'Pásalo el sábado que viene',19],
+      [18,'Pásalo mañana',13],
+      [18,'Pásalo a pasado mañana',14],
+    ]) {
+      s.events.mine = [{id:'cita',summary:'Cine',start:{dateTime:'2026-12-'+dia+'T18:00:00+01:00'},
+        end:{dateTime:'2026-12-'+dia+'T19:00:00+01:00'}}]
+      const history = exchange('Pon cine','Evento "Cine" creado en el calendario "Personal" el 2026-12-'+dia+' de 18:00 a 19:00.')
+      const result = await send(mensaje,history)
+      assert.equal(s.writes.length,1,mensaje + ' → ' + result.reply)
+      const patch = s.writes.pop()
+      assert.equal(patch.method,'PATCH')
+      assert.equal(patch.path,'/calendar/v3/calendars/mine/events/cita')
+      assert.equal(patch.body.start.dateTime,'2026-12-'+destino+'T18:00:00.000+01:00',mensaje)
+      assert.equal(patch.body.end.dateTime,'2026-12-'+destino+'T19:00:00.000+01:00',mensaje)
+    }
+    assert.deepEqual(s.prompts,[])
+    assert.deepEqual(s.reads,[])
+  })
+
+  await t.test('el parser distingue la hora de hoy, el mismo día original y la fecha explícita',async t => {
+    const {pistasEdicionEvento} = await import('../src/services/googleApi.js')
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-12T18:25:00+01:00')})
+    const cita = event('cita','Cine',13)
+    assert.equal(pistasEdicionEvento('Pásalo al sábado a las 19:00',cita).fecha,'2026-12-12')
+    assert.equal(pistasEdicionEvento('Pásalo al sábado a las 18:00',cita).fecha,'2026-12-19')
+    assert.equal(pistasEdicionEvento('Pásalo al sábado por la mañana',cita).fecha,'2026-12-19')
+    assert.equal(pistasEdicionEvento('Pásala mañana por la mañana',cita).fecha,'2026-12-13')
+    assert.equal(pistasEdicionEvento('Pásalo al domingo',cita).fecha,'2026-12-20')
+    assert.equal(pistasEdicionEvento('Pásalo al viernes',event('cita','Cine',25)).fecha,'2026-12-18')
+    assert.equal(pistasEdicionEvento('Pásalo al día 2026-12-22',cita).fecha,'2026-12-22')
+    assert.equal(pistasEdicionEvento('al sábado').fecha,'2026-12-12') // Tasks no tiene una cita de origen.
+  })
+
   await t.test('una referencia ambigua o caducada pide el dato que falta',async t => {
     const s = fixture(t)
     s.events.mine = [event('distinto','Quedada con los de clase',17)]
