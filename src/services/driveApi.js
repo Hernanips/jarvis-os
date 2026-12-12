@@ -384,6 +384,10 @@ export async function ejecutarAccionDrive(accion, args, googleTokenInicial, user
   function buscarNotaEnIndice(notas, tituloBuscado, carpetaFiltro = '') {
     const q = normalizar(tituloBuscado);
     const cFiltro = normalizar(carpetaFiltro);
+    if (notaExacta) {
+      const exactas = notas.filter(n => normalizar(n.titulo) === q && (!cFiltro || normalizar(n.carpeta) === cFiltro));
+      return exactas.length === 1 ? exactas[0] : null;
+    }
     const candidatas = cFiltro
       ? notas.filter(n => normalizar(n.carpeta).includes(cFiltro))
       : notas;
@@ -398,7 +402,7 @@ export async function ejecutarAccionDrive(accion, args, googleTokenInicial, user
   }
 
   try {
-    const root = await obtenerOCrearCarpetaRaiz(accion !== 'leer_nota_drive');
+    const root = await obtenerOCrearCarpetaRaiz(!notaExacta && accion !== 'leer_nota_drive');
     if (!root) return {ok:false,error:'No encontré la carpeta Jarvis en Drive.'};
 
     if (accion === 'listar_notas_drive') {
@@ -554,13 +558,15 @@ export async function ejecutarAccionDrive(accion, args, googleTokenInicial, user
     }
 
     if (accion === 'organizar_nota_drive') {
-      const indice = await listarIndiceNotas(root.id);
-      const match = buscarNotaEnIndice(indice.notas, args.titulo || args.search_title);
+      const indice = await listarIndiceNotas(root.id,notaExacta ? args.carpeta : '');
+      const match = buscarNotaEnIndice(indice.notas, args.titulo || args.search_title,notaExacta ? args.carpeta : '');
       if (!match) {
         return { ok: false, error: 'No encontré la nota "' + (args.titulo || args.search_title || '') + '" para mover.' };
       }
 
-      const carpetaDestino = await obtenerOCrearSubcarpeta(root.id, args.nueva_carpeta);
+      const carpetaDestino = notaExacta && normalizar(args.nueva_carpeta) === normalizar(match.carpeta)
+        ? {id:match.carpetaId,name:match.carpeta}
+        : await obtenerOCrearSubcarpeta(root.id, args.nueva_carpeta);
       const nuevoTitulo = String(args.nuevo_titulo || '').trim() || match.titulo;
       const removeParents = (match.parents || [match.carpetaId]).join(',');
 
@@ -587,7 +593,7 @@ export async function ejecutarAccionDrive(accion, args, googleTokenInicial, user
     }
 
     if (accion === 'borrar_nota_drive') {
-      const indice = await listarIndiceNotas(root.id);
+      const indice = await listarIndiceNotas(root.id,notaExacta ? args.carpeta : '');
       const match = buscarNotaEnIndice(indice.notas, args.titulo || args.search_title, args.carpeta || '');
       if (!match) {
         return { ok: false, error: 'No encontré la nota "' + (args.titulo || args.search_title || '') + '".' };

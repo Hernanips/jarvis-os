@@ -1,3 +1,5 @@
+import { esPreguntaAbierta } from './conversation.js';
+
 const madrid = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Madrid' });
 const decimal = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 2 });
 const fold = text => text.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
@@ -35,7 +37,7 @@ export function coincideNombreStrava(name, {titulo, grupo_muscular}) {
 }
 
 export function detectarConsultaStrava(message, now = new Date()) {
-  if (typeof message !== 'string') return null;
+  if (typeof message !== 'string' || esPreguntaAbierta(message)) return null;
   const text = fold(message).trim().replace(/^[¿¡]+/, '').replace(/^(?:jarvis[ ,]+)?(?:por favor[ ,]+)?/, '');
   if (/^(?:planifi\w*|programa\w*|agend\w*|crea\w*|organiza\w*|anota\w*|registra\w*|borra\w*|tacha\w*|mueve\w*)\b/.test(text) ||
       /\b(?:entren\w*|salidas?) (?:programad\w*|previst\w*|de manana|del calendario)\b|\bque (?:tengo|voy a) entrenar\b/.test(text) ||
@@ -76,7 +78,8 @@ export function detectarConsultaStrava(message, now = new Date()) {
   const titulo = title?.[1] ?? title?.[2] ?? message.match(/\b(?:llamad[oa]|titulad[oa])\s+([^?!]+)[?!]*$/iu)?.[1]?.trim();
   const detail = /\b(?:parciales|vueltas|laps|splits|descripcion|notas|ejercicios?)\b/.test(text);
   const explicitCount = /\b(\d{1,2})\s+(?:ultim[oa]s?\s+)?(?:entren\w*|actividades|salidas|carreras|sesion(?:es)?|rutinas)\b/.exec(text);
-  const listado = !valoracion && /\b(?:listame|listado|lista|enumera\w*)\b/.test(text);
+  const listado = !valoracion && (/\b(?:listame|listado|lista|enumera\w*)\b/.test(text) ||
+    /\b(?:ensena\w*|muestra\w*)\b.*\b(?:sesiones|entrenos|entrenamientos|actividades|salidas)\b/.test(text));
   const plural = /\bultim[oa]s (?:\d{1,2} )?(?:entren\w*|actividades|salidas|carreras|sesiones|rutinas)\b/.test(text);
   const modo = tendencia ? 'tendencia' : (listado || plural || Number(explicitCount?.[1]) > 1) && (!periodo || explicitCount) ? 'listado' :
     record && !ultima && !titulo ? 'record' : periodo && !ultima && !titulo ? 'periodo' : 'actividad';
@@ -84,9 +87,24 @@ export function detectarConsultaStrava(message, now = new Date()) {
     modo, sport_filter, titulo:titulo ?? null,
     grupo_muscular:sport_filter === 'WeightTraining' && grupoMuscular && !titulo ? grupo : null,
     include_latest_details:modo === 'actividad' && Boolean(detail || titulo),
-    periodo, record, pulso, ahora:now.getTime(),
+    periodo:periodo ?? (/\bhoy\b/.test(text) ? {desde:madrid.format(now),
+      hasta:diaIso(new Date(Date.parse(madrid.format(now)) + unDia)),etiqueta:'el día de hoy'} : null),
+    record, pulso, ahora:now.getTime(),
     limit: modo === 'listado' ? Math.min(20,Math.max(1,Number(explicitCount?.[1]) || 5)) : tendencia ? 6 : 5,
   };
+}
+
+// Solo se muestra al usuario. No forma parte del prompt ni del historial persistido.
+export function referenciaDeportiva(result) {
+  if (!result?.conectado || !result.entrenos?.length) return ''
+  const grupos = new Map()
+  for (const actividad of result.entrenos) {
+    const tipo = deporteDe(actividad)
+    const nombre = nombresDeporte[tipo]?.toLowerCase() || 'otros deportes'
+    grupos.set(nombre,(grupos.get(nombre) || 0) + 1)
+  }
+  const recuentos = [...grupos].map(([tipo,n]) => n + (n === 1 ? ' sesión de ' : ' sesiones de ') + tipo)
+  return 'En los últimos 14 días registraste en Strava ' + new Intl.ListFormat('es').format(recuentos) + '.'
 }
 
 function periodoStrava(text, now) {

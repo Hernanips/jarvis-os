@@ -526,8 +526,15 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
     const btnVoz = adjuntarPieMensaje(msgEl, reply, data.provider);
     leerSiActivo(reply, btnVoz);
 
-    state.historial.push({ role: 'user', parts: [{ text }] });
-    state.historial.push({ role: 'model', parts: [{ text: reply }] });
+    const turno = { role: 'model', parts: [{ text: reply }] };
+    // Una respuesta sobre una nota puede omitir su título. Nunca copiamos el cuerpo de la tarjeta.
+    if (data.docs?.length === 1) {
+      const { titulo, carpeta } = data.docs[0];
+      turno.referencia = { tipo: 'nota', titulo, carpeta };
+    } else if (data.referencia) {
+      turno.referencia = data.referencia;
+    }
+    state.historial.push({ role: 'user', parts: [{ text }] }, turno);
     if (state.historial.length > 10) state.historial = state.historial.slice(-10);
   } catch (err) {
     document.getElementById(loadingId)?.remove();

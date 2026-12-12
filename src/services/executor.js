@@ -185,9 +185,9 @@ export async function ejecutarHerramienta(nombre, args, userId, googleToken, goo
     const { inicioDia, finDia } = obtenerRangoDiaMadrid();
 
     const [comidas, peso, dataG] = await Promise.all([
-      supabase.from('meals').select('*').eq('user_id', userId).gte('created_at', inicioDia).lte('created_at', finDia),
-      supabase.from('weight_logs').select('*').eq('user_id', userId).order('created_at', { ascending: false }).limit(1),
-      ejecutarAccionGoogle('leer_tareas', {}, googleToken, userId, googleRefreshToken)
+      contexto.ambito ? {} : supabase.from('meals').select('*').eq('user_id', userId).gte('created_at', inicioDia).lte('created_at', finDia),
+      contexto.ambito ? {} : supabase.from('weight_logs').select('*').eq('user_id', userId).order('created_at', { ascending: false }).limit(1),
+      ejecutarAccionGoogle('leer_tareas', {}, googleToken, userId, googleRefreshToken, {ambito:contexto.ambito})
     ]);
 
     const totalCalorias = comidas.data?.reduce((acc, c) => acc + (Number(c.calories) || 0), 0) || 0;

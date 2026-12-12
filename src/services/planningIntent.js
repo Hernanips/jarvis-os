@@ -4,12 +4,12 @@ function normalizarPeticion(message) {
     .replace(/^(?:(?:me )?(?:puedes|podrias)|(?:quiero|necesito) que (?:me )?)\s+/, '')
 }
 
-const asuntoCalendario = /^(?:(?:mi|mis|el|la|los|las|un|una|de|fecha|hora|esta|este|esa|ese)\s+)*(?:citas?|eventos?|reuniones?|reunion|quedadas?|clases?|examen(?:es)?|cumpleanos|entrevistas?|recordatorios?|calendarios?)\b/
+const asuntoCalendario = /^(?:(?:mi|mis|el|la|los|las|un|una|de|fecha|hora|esta|este|esa|ese)\s+)*(?:citas?|eventos?|reuniones?|reunion|quedad[ao]s?|clases?|examen(?:es)?|cumpleanos|entrevistas?|recordatorios?|calendarios?)\b/
 const edicion = /^(?:reprogram|muev|mov|cambi|pas|pospon|edit|traslad|modific)\w*\s+/
 
 export function pideAccionCalendario(message) {
   if (typeof message !== 'string') return false
-  const text = normalizarPeticion(message)
+  const text = normalizarPeticion(message).replace(/^y\s+/,'')
   const action = /^(?:pon|mete|crea|anad|agreg|agenda|anota|apunt|program|reprogram|muev|mov|cambi|pas|pospon|edit|traslad|modific|borr|elimin|cancel)\w*\s+/.exec(text)
   if (!action) return false
   const request = text.slice(action[0].length)
@@ -22,7 +22,7 @@ export function pideAccionCalendario(message) {
 
 export function pideEditarEvento(message) {
   if (!pideAccionCalendario(message)) return false
-  const text = normalizarPeticion(message)
+  const text = normalizarPeticion(message).replace(/^y\s+/,'')
   return edicion.test(text) &&
     !/^\w+\s+(?:(?:el|mi|este|un)\s+)?calendario\b/.test(text)
 }

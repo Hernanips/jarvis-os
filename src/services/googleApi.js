@@ -145,7 +145,7 @@ function moverFechaCivil(fecha, dias) {
   return new Date(Date.parse(fecha + 'T00:00:00Z') + dias * milisegundosDia).toISOString().slice(0,10);
 }
 
-function pistasEdicionEvento(mensaje) {
+export function pistasEdicionEvento(mensaje) {
   const texto = normalizar(mensaje);
   const mencionado = [...texto.matchAll(destinoFecha)].at(-1);
   const palabra = mencionado?.[1] ?? '';
@@ -290,9 +290,10 @@ const verboBorrar = '\\b(?:borr(?:a|ar|ame|es)|elimin(?:a|ar|ame|es)|quit(?:a|ar
 const peticionBorrado = new RegExp(verboBorrar);
 const cantidadTrasVerbo = new RegExp(verboBorrar + '\\s+(?:(?:las?|los?)\\s+)?' + numero + '\\b');
 
-async function borrarTareasFiltradas(args, mensaje, listas, leerTareas, borrar, ejecutarEnLotes, userId) {
+async function borrarTareasFiltradas(args, mensaje, listas, leerTareas, borrar, ejecutarEnLotes, userId, exacta) {
   const texto = normalizar(mensaje);
-  if (!peticionBorrado.test(texto) || /\bno\s+(?:me\s+)?(?:borr|elimin|quit|suprim)\p{L}*\b/u.test(texto)) {
+  const ordenBreve = exacta && /^(?:borra|elimina|quita|suprime)(?:la|lo)$/.test(texto);
+  if ((!ordenBreve && !peticionBorrado.test(texto)) || /\bno\s+(?:me\s+)?(?:borr|elimin|quit|suprim)\p{L}*\b/u.test(texto)) {
     return {ok:false, error:'Indica explícitamente qué tareas quieres borrar.'};
   }
   const explicitCount = (cantidadTareas.exec(texto) ?? cantidadTrasVerbo.exec(texto))?.[1];
@@ -301,6 +302,7 @@ async function borrarTareasFiltradas(args, mensaje, listas, leerTareas, borrar, 
   const cantidad = explicitCount != null ? cantidades.get(explicitCount) ?? Number(explicitCount) : todas ? null : 1;
   const listaPedida = normalizar(args.lista || args.category);
   const listasExactas = listas.filter(lista => listaPedida && normalizar(lista.title) === listaPedida);
+  if (exacta && listaPedida && listasExactas.length !== 1) return {ok:false,error:'¿Puedes confirmar la lista de la tarea?'};
   const titulo = limpiarTituloBusqueda(args.query || args.title || args.titulo);
   const filtros = [titulo, listasExactas.length ? '' : listaPedida].filter(value => /[\p{L}\p{N}]/u.test(value));
   if (!filtros.length) return {ok:false, error:'Indica el título o las palabras del título de las tareas que quieres borrar.'};
@@ -316,9 +318,13 @@ async function borrarTareasFiltradas(args, mensaje, listas, leerTareas, borrar, 
   })).flat();
   const coincidencias = catalogo.filter(({t}) => {
     const dia = t.due?.slice(0, 10);
-    return t.status === estado && (!fecha || dia === fecha) && (!atrasadas || (dia && dia < hoy)) &&
-      filtros.every(f => limpiarTituloBusqueda(t.title).includes(f));
+    if (t.status !== estado || (fecha && dia !== fecha) || (atrasadas && (!dia || dia >= hoy))) return false;
+    return exacta ? normalizar(t.title) === normalizar(args.query) : filtros.every(f => limpiarTituloBusqueda(t.title).includes(f));
   });
+  if (exacta && coincidencias.length !== 1) {
+    const problema = coincidencias.length ? 'Hay varias tareas' : 'No encontré una tarea';
+    return {ok:false,error:problema + ' con el título «' + args.query + '». ¿Puedes confirmar el título y la lista?'};
+  }
   if (!coincidencias.length) return {ok:false, error:'No encontré tareas que coincidan con el título y los filtros indicados.'};
 
   const describir = ({t, lista}) => '[' + lista.title + '] ' + t.title;
@@ -440,6 +446,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
 
   async function gFetch(url, {noRetry, ...options} = {}, intento = 0) {
     let res = await fetch(url, {
+      signal:contexto.signal,
       ...options,
       headers: {
         'Authorization': `Bearer ${activeToken}`,
@@ -454,6 +461,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         activeToken = nuevo;
         tokenRenovadoEnEstaLlamada = nuevo;
         res = await fetch(url, {
+          signal:contexto.signal,
           ...options,
           headers: {
             'Authorization': `Bearer ${activeToken}`,
@@ -509,15 +517,18 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
       const resultado = await borrarTareasFiltradas(args,contexto.mensaje,listas,
         lista => tareasPaginas(rutaTareas(lista),{showCompleted:'true',showHidden:'true'}),
         (lista,id) => gFetch(TASKS_BASE + rutaTareas(lista) + '/' + encodeURIComponent(id),{method:'DELETE'}),
-        ejecutarEnLotes,userId);
+        ejecutarEnLotes,userId,contexto.tareaExacta);
       return {...resultado,_newGoogleAccessToken:tokenRenovadoEnEstaLlamada};
     }
 
     const usaCalendario = /calendario|evento/.test(accion);
-    const [todasLasListas, calendarios] = await Promise.all([
+    const [listasGoogle, calendariosGoogle] = await Promise.all([
       usaCalendario ? [] : contexto.listas ?? tareasPaginas('/users/@me/lists'),
       usaCalendario || accion === 'leer_tareas' ? contexto.calendarios ?? listarCalendarios() : []
     ]);
+    const ambito = accion === 'leer_tareas' || accion === 'consultar_calendario' ? contexto.ambito : null;
+    const todasLasListas = ambito ? listasGoogle.filter(lista => ambito.listas.includes(normalizar(lista.title))) : listasGoogle;
+    const calendarios = ambito ? calendariosGoogle.filter(cal => ambito.calendarios.includes(normalizar(nombreCalendario(cal)))) : calendariosGoogle;
 
     const misCalendarios = calendarios.filter(esEditable);
     const nombresEditables = misCalendarios.map(nombreCalendario);
@@ -639,7 +650,8 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     async function buscarEventosEnTodos(nombreBuscado, {fecha, calendario} = {}) {
       const titulo = claveEvento(nombreBuscado);
       const palabras = palabrasEvento(nombreBuscado);
-      if (!palabras.length) return [];
+      const exacto = contexto.eventoExacto;
+      if (!titulo || (!exacto && !palabras.length)) return [];
       const timeMin = new Date(Date.now() - 180 * 86400000).toISOString();
       const timeMax = new Date(Date.now() + 550 * 86400000).toISOString();
       const origenes = calendario ? misCalendarios.filter(cal => [cal.summary,cal.summaryOverride].some(label =>
@@ -654,11 +666,13 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
               fields:'nextPageToken,items(id,summary,start,end,status,recurringEventId,etag)'});
           for (const ev of eventos) {
             if (!ev.id || ev.status === 'cancelled') continue;
+            if (exacto && normalizar(ev.summary) !== normalizar(nombreBuscado)) continue;
             const coste = costeTituloEvento(titulo,palabras,ev.summary);
             if (!Number.isFinite(coste) || coste > mejorCoste) continue;
             const zona = ev.start?.timeZone || cal.timeZone || 'Europe/Madrid';
             const fechaEvento = ev.start?.date || (ev.start?.dateTime && isoEnZona(instant(ev.start.dateTime,zona),zona).slice(0,10));
             if (fecha && fecha !== fechaEvento) continue;
+            if (exacto?.hora && (!ev.start?.dateTime || isoEnZona(instant(ev.start.dateTime,zona),zona).slice(11,16) !== exacto.hora)) continue;
             if (coste < mejorCoste) candidatos.clear();
             mejorCoste = coste;
             candidatos.set(JSON.stringify([cal.id,ev.id]),{evento:ev,calendario:cal,zona});
@@ -666,6 +680,10 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         }));
       }
 
+      if (exacto) {
+        await consultar(nombreBuscado);
+        return [...candidatos.values()];
+      }
       // Google filtra antes que Node. Un título que falla dos palabras necesita al menos dos ediciones.
       const terminos = [...palabras].sort((a,b) => b.length - a.length).slice(0,2);
       let consultados = 0;
@@ -744,7 +762,8 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
             if (busy?.errors?.length || !Array.isArray(busy?.busy)) throw new Error('No se pudo leer la disponibilidad del calendario ' + etiquetaCal);
             eventos = busy.busy.map(({start,end}) => ({summary:'Ocupado',start:{dateTime:start},end:{dateTime:end}}));
           } else {
-            eventos = await calendarioPaginas(path,{...range,singleEvents:'true',orderBy:'startTime'});
+            eventos = await calendarioPaginas(path,{...range,singleEvents:'true',orderBy:'startTime',
+              ...(contexto.soloContexto && {fields:'nextPageToken,items(summary,start,end,status,recurringEventId)'})});
           }
 
           const lineas = eventos.filter(ev => ev.status !== 'cancelled' && ev.start && ev.end).map(ev => {
@@ -1005,7 +1024,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     if (accion === 'borrar_evento') {
       const coincidencias = await buscarEventosEnTodos(args.title,{fecha:args.search_date,calendario:args.search_calendar});
       const [encontrado] = coincidencias;
-      if (!encontrado) return { ok: false, error: 'Evento no encontrado' };
+      if (!encontrado) return {ok:false,error:'No encontré un evento que coincida con «' + (args.title || '') + '». ¿Puedes confirmar el título y la fecha?'};
       const { evento: ev, calendario: cal } = encontrado;
       const mismaSerie = args.delete_series && ev.recurringEventId && coincidencias.every(item =>
         item.calendario.id === cal.id && item.evento.recurringEventId === ev.recurringEventId);
@@ -1496,9 +1515,11 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     if (accion === 'leer_tareas') {
       const hace48h = Date.now() - 48 * 3600 * 1000;
       const resumenPorCajon = {};
+      const opciones = contexto.soloContexto ? {showCompleted:'false',showHidden:'false',fields:'nextPageToken,items(title,status,due)'} :
+        {showCompleted:'true',showHidden:'true'};
       await Promise.all(
         todasLasListas.map(async (lista) => {
-          const tareas = await tareasPaginas(rutaTareas(lista.id),{showCompleted:'true',showHidden:'true'});
+          const tareas = await tareasPaginas(rutaTareas(lista.id),opciones);
           const tareasLista = tareas.filter(t => {
             if (!t.title || !t.title.trim()) return false;
             if (t.status !== 'completed') return true;
@@ -1517,7 +1538,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
         })
       );
 
-      const eventosCalendario = await obtenerEventosTodosLosCalendarios();
+      const eventosCalendario = await obtenerEventosTodosLosCalendarios(args.start_date,args.end_date);
 
       return {
         ok: true,

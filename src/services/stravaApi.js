@@ -158,7 +158,7 @@ export async function consultarEntrenosStrava(userId, args = {}) {
   try {
     const auth = await obtenerDatosStravaValidos(userId);
     if (!auth?.token) return {conectado:false,mensaje:'Strava aún no está conectado. Puedes vincularlo desde el icono de Strava.'};
-    const signal = AbortSignal.timeout(15000);
+    const signal = AbortSignal.timeout(args.soloRecuento ? 6000 : 15000);
     const query = {...args,modo:args.modo ?? 'listado',ahora:args.ahora ?? Date.now(),
       limit:Math.min(200,Math.max(1,Number(args.limit) || 60))};
     const fetchStrava = path => fetch(STRAVA_API + path,{
@@ -189,9 +189,13 @@ export async function consultarEntrenosStrava(userId, args = {}) {
         activities.set(key,row);
       }
       if (activities.size === before) throw new Error('Strava repitió la página');
+      if (query.soloRecuento && received.length < Number(params.get('per_page'))) break;
       if (!completo) rows = seleccionarActividades(ordered(),query);
     }
     if (completo) rows = seleccionarActividades(ordered(),query);
+    if (query.soloRecuento) {
+      return {conectado:true,entrenos:rows.map(row => ({sport_type:row.sport_type || row.type}))};
+    }
     let detail, detailUnavailable = false;
     const target = rows[0];
     const targetId = target?.id;

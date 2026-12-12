@@ -1,0 +1,203 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {fileURLToPath} from 'node:url'
+import {detectarConsultaStrava} from '../src/services/stravaInsights.js'
+import {esPreguntaAbierta,fuentesConversacion} from '../src/services/conversation.js'
+
+const question = 'Lo de combinar bici una vez a la semana con salir a correr de 2 a 3 me va bien para las preparaciones de las carreras que tengo?'
+const general = '¿Qué diferencia hay entre entrenar en zona 2 y tempo?'
+const answer = 'Sí, puedes combinar las dos disciplinas. Para tu 10K, mantén la salida de bici suave y prioriza los rodajes.'
+const userId = 'usuario-prueba'
+
+test('distingue decisiones y dudas generales de las lecturas deportivas', () => {
+  for (const text of [question,general,'¿Qué opinas de mi carga de entrenos?',
+    '¿Cómo ves mi calendario de entregas?', '¿Debería correr mañana?', '¿Me recomiendas entrenar fuerza?']) {
+    assert.equal(esPreguntaAbierta(text),true,text)
+    assert.equal(detectarConsultaStrava(text),null,text)
+  }
+  for (const text of ['qué tal mi entreno de hoy','último entreno de fuerza','enséñame mis sesiones de bici']) {
+    assert.ok(detectarConsultaStrava(text),text)
+  }
+  for (const text of ['qué tengo en el calendario','qué he comido hoy','¿qué tengo pendiente hoy?']) {
+    assert.equal(esPreguntaAbierta(text),false,text)
+  }
+  assert.equal(detectarConsultaStrava('enséñame mis sesiones de bici').modo,'listado')
+  assert.equal(fuentesConversacion(general).deporte,false)
+})
+
+test('las preguntas abiertas se redactan sin selector de acciones ni historial en el prompt',async t => {
+  t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-12T12:00:00+01:00')})
+  const env = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+    VERCEL:'1',SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
+    LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'groq',GEMINI_LITE_MODEL:'lite',GEMINI_API_KEY:'fake-gemini',
+    GROQ_MODEL:'openai/gpt-oss-120b',GROQ_API_KEY:'fake-groq'}
+  for (const [k,v] of Object.entries(env)) {
+    const previous = process.env[k]
+    process.env[k] = v
+    t.after(() => previous === undefined ? delete process.env[k] : process.env[k] = previous)
+  }
+  const {supabase} = await import('../src/config/clients.js')
+  const {default:handler} = await import('../api/index.js')
+  t.mock.method(supabase.auth,'getUser',async () => ({data:{user:{id:userId}}}))
+  let reads,stored,models,reserved,rejectFirst,unavailable
+  t.beforeEach(() => {
+    reads = []
+    stored = []
+    models = []
+    reserved = []
+    rejectFirst = false
+    unavailable = false
+  })
+  t.mock.method(supabase,'rpc',async (name,{amount}) => {
+    assert.equal(name,'reserve_groq_tokens')
+    reserved.push(amount)
+    return {data:true}
+  })
+  t.mock.method(supabase,'from',name => {
+    if (name === 'chat_messages') return {insert:async rows => stored.push(...rows)}
+    reads.push(name)
+    return {
+      select(){return this},eq(field,id){assert.deepEqual([field,id],['user_id',userId]);return this},
+      lte(){return this},gte(){return this},
+      single:async () => ({data:unavailable ? null : {access_token:'token-atleta',expires_at:Math.floor(Date.now()/1000)+3600}}),
+      order:async () => ({data:name === 'meals' ?
+        [{id:'id-privado',description:'Arroz',calories:450,carbs_g:70,fat_g:4,protein_g:8}] :
+        [{title:'Deporte',details:['Objetivo: terminar el 10K sin parar','Mi diagnóstico al correr es privado',
+          'Entrenamiento con usuario@example.com','Entreno de Strava: dato importado']},
+        {title:'Académico',summary:'Examen de Dibujo'}, {title:'Nutrición',summary:'Dieta vegetariana'}]})
+    }
+  })
+  t.mock.method(globalThis,'fetch',async (url,options) => {
+    const {hostname,pathname,searchParams} = new URL(url)
+    if (hostname === 'generativelanguage.googleapis.com' || hostname === 'api.groq.com') {
+      const body = JSON.parse(options.body)
+      models.push({hostname,body})
+      if (rejectFirst && models.length === 1) return new Response(null,{status:503})
+      if (hostname === 'api.groq.com') return Response.json({choices:[{message:{content:answer}}]})
+      return Response.json({candidates:[{content:{parts:[{text:'Respuesta conversacional.'}]}}]})
+    }
+    reads.push(pathname)
+    assert.equal(options.method ?? 'GET','GET')
+    if (hostname === 'www.strava.com') {
+      assert.equal(pathname,'/api/v3/athlete/activities')
+      return Response.json(searchParams.get('page') === '1' ? [
+        {id:1,name:'Vueltote de los que molan',sport_type:'Ride',distance:27000,moving_time:3600,
+          average_heartrate:173,start_date_local:'2026-12-12T09:00:00Z'},
+        {id:2,name:'Rodaje privado',sport_type:'Run',distance:7800,start_date_local:'2026-12-08T10:00:00Z'},
+        {id:3,name:'Bici del mes pasado',sport_type:'Ride',start_date_local:'2026-11-08T10:00:00Z'}
+      ] : [])
+    }
+    assert.equal(hostname,'www.googleapis.com')
+    if (pathname.endsWith('/calendarList') && unavailable) return Response.json({items:[]})
+    if (pathname.endsWith('/calendarList')) return Response.json({items:[
+      {id:'sport',summary:'Deporte',accessRole:'reader'},{id:'other',summary:'Personal',accessRole:'owner'},
+      {id:'school',summary:'Académico',accessRole:'owner'}]})
+    if (pathname.endsWith('/users/@me/lists')) return Response.json({items:[{id:'uni',title:'UPV'},{id:'home',title:'Mis tareas'}]})
+    if (pathname.endsWith('/tasks')) return Response.json({items:[
+      {title:'Trabajo de Color',status:'needsAction',notes:'Comentarios privados'},{title:'Ya hecha',status:'completed'}]})
+    const event = (summary,date) => ({summary,description:'Notas confidenciales'.repeat(1000),start:{date},end:{date}})
+    if (pathname.includes('/sport/')) {
+      assert.doesNotMatch(searchParams.get('fields'),/description|attendees|location/)
+      return Response.json({items:[
+        event('Carrera 10K del Río','2027-01-17'),event('Series en pista','2026-12-18'),event('Carrera pasada','2026-12-01'),
+        ...Array.from({length:50},(_,i) => event('Entreno repetido ' + i,'2026-12-20'))
+      ]})
+    }
+    return Response.json({items:[event('Entrega de Color','2026-12-15')]})
+  })
+  async function send(message) {
+    const res = {status(code){this.code=code;return this},json(body){return body}}
+    const data = await handler({method:'POST',headers:{authorization:'Bearer test','x-google-token':'google'},
+      body:{message,history:[{role:'model',parts:[{text:'Historial privado'}]}]}},res)
+    assert.equal(res.code,200)
+    return data
+  }
+
+  await t.test('combinar bici y carrera usa Deporte y memoria, con Strava separado incluso al pasar a Groq',async () => {
+    rejectFirst = true
+    const data = await send(question)
+    assert.equal(data.provider,'groq')
+    assert.ok(data.reply.startsWith(answer))
+    assert.doesNotMatch(data.reply,/Sesiones previas del mismo deporte|Vueltote/)
+    assert.match(data.reply,/Strava.*1 sesión de bici.*1 sesión de carrera/)
+    assert.ok(reads.includes('/api/v3/athlete/activities'))
+    assert.ok(reads.includes('/calendar/v3/calendars/sport/events'))
+    assert.ok(reads.includes('user_memories'))
+    assert.ok(!reads.some(r => /other|school|tasks|meals/.test(r)))
+    assert.deepEqual(models.map(m => m.hostname),['generativelanguage.googleapis.com','api.groq.com'])
+    assert.ok(reserved[0] < 8000)
+    for (const {body} of models) {
+      assert.equal(body.tools,undefined)
+      const raw = JSON.stringify(body)
+      assert.ok(raw.includes(question))
+      assert.match(raw,/Carrera 10K del Río.*2027-01-17/)
+      assert.match(raw,/terminar el 10K sin parar/)
+      assert.doesNotMatch(raw,/Strava|token-atleta|Vueltote|Rodaje privado|173|Carrera pasada|confidenciales|Historial privado|diagnóstico|example\.com|Dibujo|vegetariana/i)
+    }
+    assert.equal(stored.at(-1).content,answer)
+  })
+
+  await t.test('sin Strava vinculado ni calendario de deporte sigue respondiendo con la memoria disponible',async () => {
+    unavailable = true
+    const data = await send(question)
+    assert.equal(data.reply,'Respuesta conversacional.')
+    assert.equal(data.provider,'gemini')
+    assert.equal(models.length,1)
+    assert.match(JSON.stringify(models[0]),/terminar el 10K sin parar/)
+    assert.doesNotMatch(JSON.stringify(models[0]),/carrera 10K del Río|Strava/i)
+    assert.ok(!reads.includes('/api/v3/athlete/activities'))
+  })
+
+  await t.test('duda general de entrenamiento sin recuperar datos personales ni llamar herramientas',async () => {
+    const data = await send(general)
+    assert.equal(data.reply,'Respuesta conversacional.')
+    assert.deepEqual(reads,[])
+    assert.equal(models.length,1)
+    assert.equal(models[0].body.tools,undefined)
+    assert.equal(models[0].body.contents[0].parts[0].text,general)
+  })
+
+  await t.test('la consulta directa de hoy conserva el resumen de la sesión sin LLM',async () => {
+    const data = await send('¿qué tal mi entreno de bici de hoy?')
+    assert.match(data.reply,/Vueltote de los que molan/)
+    assert.equal(data.provider,'formateador')
+    assert.ok(reads.every(r => r === 'user_strava_tokens' || r === '/api/v3/athlete/activities'))
+    assert.deepEqual(models,[])
+    assert.deepEqual(stored,[])
+  })
+
+  await t.test('el consejo sobre comidas de hoy recoge únicamente el contexto de nutrición',async () => {
+    const data = await send('¿Qué me recomiendas cenar viendo mis comidas de hoy?')
+    assert.equal(data.reply,'Respuesta conversacional.')
+    assert.deepEqual(reads.sort(),['meals','user_memories'])
+    assert.match(JSON.stringify(models[0]),/Arroz/)
+    assert.match(JSON.stringify(models[0]),/vegetariana/)
+    assert.doesNotMatch(JSON.stringify(models[0]),/id-privado|10K|Dibujo/)
+  })
+
+  await t.test('pedir prioridades para clase combina tareas y agenda académica sin listar la plantilla',async () => {
+    const data = await send('¿Cómo ves mis tareas y entregas de clase?')
+    assert.equal(data.reply,'Respuesta conversacional.')
+    assert.match(JSON.stringify(models[0]),/Trabajo de Color/)
+    assert.match(JSON.stringify(models[0]),/Entrega de Color/)
+    assert.doesNotMatch(JSON.stringify(models[0]),/Comentarios privados|Ya hecha|Notas confidenciales/)
+    assert.ok(!reads.some(r => /sport|other|home|strava|meals/.test(r)))
+  })
+})
+
+test('si los proveedores devuelven JSON o texto vacío, no se muestra una plantilla ni el JSON',async () => {
+  const {responderConversacion} = await import('../src/services/llmProvider.js')
+  const env = {LLM_PRIMARY_PROVIDER:'groq',LLM_FALLBACK_PROVIDER:'gemini',GROQ_MODEL:'test',
+    GROQ_API_KEY:'fake-groq',GEMINI_LITE_MODEL:'lite',GEMINI_API_KEY:'fake-gemini'}
+  const attempts = []
+  const data = await responderConversacion(general,{fuentes:fuentesConversacion(general)},{
+    env,reserveGroq:async () => true,fetch:async url => {
+      attempts.push(new URL(url).hostname)
+      return url.includes('groq.com') ? Response.json({choices:[{message:{content:'{"error":"interno"}'}}]}) :
+        Response.json({candidates:[{content:{parts:[{text:'  '}]}}]})
+    },
+  })
+  assert.deepEqual(attempts,['api.groq.com','generativelanguage.googleapis.com'])
+  assert.match(data.reply,/No he podido preparar una respuesta/)
+  assert.doesNotMatch(data.reply,/interno|[{}]|Sesiones previas/)
+})

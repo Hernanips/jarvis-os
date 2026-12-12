@@ -2,11 +2,13 @@ import { supabase } from '../src/config/clients.js';
 import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta, mensajeErrorUsuario } from '../src/services/executor.js';
 import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/services/stravaApi.js';
-import { contextoChatStrava, detectarConsultaStrava } from '../src/services/stravaInsights.js';
+import { contextoChatStrava, detectarConsultaStrava, referenciaDeportiva } from '../src/services/stravaInsights.js';
+import { esPreguntaAbierta, fuentesConversacion } from '../src/services/conversation.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
 import { pideAccionCalendario, pideCrearEvento, pideEditarEvento, pidePlanificacion } from '../src/services/planningIntent.js';
-import { borradorEventoNuevo, esAclaracionCrearEvento, esRespuestaEventoPendiente } from '../src/services/googleApi.js';
-import { confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
+import { borradorEventoNuevo, ejecutarAccionGoogle, esAclaracionCrearEvento, esRespuestaEventoPendiente, pistasEdicionEvento } from '../src/services/googleApi.js';
+import { ambitoAgenda, entidadReciente, pideModificarEntidad, resolverContinuacion, ultimoTurno } from '../src/services/quickContext.js';
+import { confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, responderConversacion, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
 import {
   llamarOllamaLocal,
   clasificarPeticionConContexto,
@@ -61,29 +63,15 @@ function tipoReferenciaRapida(message) {
   return null;
 }
 
-async function leerReferenciaRapida(userId, tipo) {
+async function leerReferenciaRapida(userId) {
   const {data,error} = await supabase.from('chat_messages').select('content').eq('user_id',userId).eq('role','model')
     .gte('created_at',new Date(Date.now() - 3 * 3600000).toISOString()).order('created_at',{ascending:false}).limit(1);
   if (error || !data?.length) return null;
-  const content = data[0].content ?? '';
-  const tarea = /^Tarea "(.+)" (?:creada en la lista |movida de "[^\n]+" a |actualizada en )"([^"\n]+)"(?: \([^\n]*\)|\.[^\n]*)?$/.exec(content);
-  if (tipo !== 'nota' && tarea) return {tipo:'tarea',titulo:tarea[1],lista:tarea[2]};
-  const nota = /^Aquí tienes «([^»\n]+)» en Jarvis\/([^\n]+)\.$/.exec(content);
-  if (tipo !== 'tarea' && nota) return {tipo:'nota',titulo:nota[1],carpeta:nota[2]};
-  return null;
+  return entidadReciente({respuesta:data[0].content ?? ''});
 }
 
 function cancelaBorradorEvento(mensaje) {
   return /^(?:(?:pues|mejor|no) )?(?:cancela(?:lo)?|olvidalo|nada)(?: por favor| gracias)?$/.test(claveMemoria(mensaje));
-}
-
-function ultimoReciboEvento(history) {
-  if (!Array.isArray(history)) return null;
-  for (const turno of history.slice(-10).reverse()) {
-    const texto = turno?.parts?.[0]?.text;
-    if (turno?.role === 'model' && typeof texto === 'string' && /^Evento "[^\n]+" creado en el calendario "/.test(texto)) return texto.trim();
-  }
-  return null;
 }
 
 function cambiaDeConsulta(mensaje) {
@@ -138,6 +126,34 @@ function leerMemorias(userId) {
 async function reservarGroq(amount) {
   const {data,error} = await supabase.rpc('reserve_groq_tokens',{amount});
   return !error && data === true;
+}
+
+async function contestarPregunta(message,userId,googleToken,googleRefreshToken,local) {
+  const fuentes = fuentesConversacion(message);
+  const hoy = new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'});
+  const fecha = dias => new Date(Date.parse(hoy) + dias * 86400000).toISOString().slice(0,10);
+  const personal = fuentes.deporte || fuentes.calendario || fuentes.comidas || fuentes.pendientes;
+  const opcional = async leer => {
+    try { return await leer(); } catch { return null; }
+  };
+  // Consulta independiente, exclusivamente para mostrar al usuario tras la redacción.
+  const actividad = fuentes.deporte && consultarEntrenosStrava(userId,{
+    modo:'periodo',periodo:{desde:fecha(-13),hasta:fecha(1)},soloRecuento:true
+  });
+  const [memoria,google,comidas] = await Promise.all([
+    personal && opcional(() => leerMemorias(userId)),
+    (fuentes.calendario || fuentes.pendientes) && opcional(() => ejecutarAccionGoogle(
+      fuentes.pendientes ? 'leer_tareas' : 'consultar_calendario',
+      {start_date:hoy,end_date:fecha(fuentes.deporte ? 90 : 14)},googleToken,userId,googleRefreshToken,
+      {ambito:fuentes.ambito,soloContexto:true,signal:AbortSignal.timeout(7000)})),
+    fuentes.comidas && opcional(() => ejecutarHerramienta('consultar_comidas',{date:hoy},userId)),
+  ]);
+  const respuesta = await responderConversacion(message,{hoy,fuentes,memorias:memoria?.data,google,comidas},
+    {local,reserveGroq:reservarGroq});
+  const turnCreatedAt = await opcional(() => guardarTurnoRapido(userId,message,respuesta.reply));
+  const referencia = referenciaDeportiva(await actividad);
+  return {...respuesta,reply:referencia ? respuesta.reply + '\n\n' + referencia : respuesta.reply,
+    turnCreatedAt,actions:[],docs:[],newGoogleToken:google?._newGoogleAccessToken ?? null};
 }
 
 function detallesMemoria(row) {
@@ -449,16 +465,23 @@ export default async function handler(req, res) {
       }
 
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
-      const reciboEventoReciente = ultimoReciboEvento(body.history);
-
       const memoriaChat = !body.mode && !body.syncTokenOnly && pideMemoria(body.message);
-      const accionCalendario = !body.mode && pideAccionCalendario(body.message);
+      const chat = !body.mode && !body.syncTokenOnly && typeof body.message === 'string';
+      const turno = chat ? ultimoTurno(body.history) : null;
+      const receta = chat && consultaReceta(body.message);
+      const abierta = chat && esPreguntaAbierta(body.message);
+      const tipoReferencia = chat && !receta && !abierta && tipoReferenciaRapida(body.message);
+      const entidad = turno ? entidadReciente(turno) : tipoReferencia ? await leerReferenciaRapida(userId) : null;
+      const continuacion = chat && (!cancelaBorradorEvento(body.message) || entidad?.tipo === 'evento')
+        ? resolverContinuacion(body.message,turno,entidad,pistasEdicionEvento) : null;
+      if (continuacion?.pregunta) return res.status(200).json({reply:continuacion.pregunta,actions:[],docs:[]});
+      const accionCalendario = continuacion ? continuacion.referencia.tipo === 'evento' : !body.mode && pideAccionCalendario(body.message);
       const crearEvento = accionCalendario && pideCrearEvento(body.message);
-      const editarEvento = accionCalendario && pideEditarEvento(body.message);
+      const editarEvento = continuacion ? continuacion.call.name === 'editar_evento' : accionCalendario && pideEditarEvento(body.message);
       const analizarNota = !body.mode && pideSintesisNota(body.message);
-      const receta = !body.mode && consultaReceta(body.message);
-      const tipoReferencia = !body.mode && !accionCalendario && !receta && tipoReferenciaRapida(body.message);
-      const lecturaDirigida = analizarNota || receta || tipoReferencia;
+      const conversacion = abierta && !continuacion && !memoriaChat && !accionCalendario && !analizarNota && !receta;
+      const ambito = chat && !continuacion && !conversacion && ambitoAgenda(body.message);
+      const lecturaDirigida = continuacion || conversacion || ambito || analizarNota || receta || tipoReferencia;
       const consultaStrava = !body.mode && !body.syncTokenOnly && !memoriaChat && !accionCalendario && !lecturaDirigida && detectarConsultaStrava(body.message);
       const mode = !body.mode && !body.syncTokenOnly && !consultaStrava && !memoriaChat && !lecturaDirigida && pidePlanificacion(body.message)
         ? 'plan_preview' : body.mode;
@@ -532,7 +555,10 @@ export default async function handler(req, res) {
 
       const primaryProvider = normalizarProveedor(process.env.LLM_PRIMARY_PROVIDER);
       const localChat = primaryProvider === 'local' || (!process.env.VERCEL && !primaryProvider);
-      if (!localChat) {
+      if (conversacion) {
+        return res.status(200).json(await contestarPregunta(body.message,userId,googleToken,googleRefreshToken,localChat));
+      }
+      if (!localChat || continuacion || ambito) {
         const mensajeActual = body.message;
         if (typeof mensajeActual !== 'string' || !mensajeActual.trim()) return res.status(400).json({error:'Falta el mensaje.'});
         const pendiente = !body.mode && !lecturaDirigida && !accionCalendario &&
@@ -545,7 +571,7 @@ export default async function handler(req, res) {
         const peticionCalendario = accionCalendario || Boolean(pendiente);
         const peticionEventoNuevo = crearEvento || Boolean(pendiente);
         const message = pendiente ? pendiente + '\n' + mensajeActual : mensajeActual;
-        const referencia = tipoReferencia ? await leerReferenciaRapida(userId,tipoReferencia) : null;
+        const referencia = continuacion?.referencia ?? (tipoReferencia && (tipoReferencia === 'cualquiera' || entidad?.tipo === tipoReferencia) ? entidad : null);
         if (tipoReferencia && !referencia) {
           const objeto = tipoReferencia === 'tarea' ? 'de la tarea' : tipoReferencia === 'nota' ? 'de la nota o receta' : 'de la tarea o nota';
           return res.status(200).json({reply:`¿Puedes confirmar el título ${objeto}?`,actions:[],docs:[]});
@@ -557,8 +583,13 @@ export default async function handler(req, res) {
         const notaSeleccionada = receta ? {titulo:receta.titulo,carpeta:'Recetas'} :
           consultarNotaAnterior ? {titulo:referencia.titulo,carpeta:referencia.carpeta} : null;
         let declaraciones = filtrarHerramientas(message)[0].functionDeclarations;
-        if (peticionCalendario) declaraciones = assistantTools[0].functionDeclarations.filter(f =>
-          peticionEventoNuevo ? f.name === 'crear_evento' : editarEvento ? f.name === 'editar_evento' : /calendario|evento/.test(f.name));
+        if (peticionCalendario) {
+          const borrarEvento = /^(?:y )?(?:borr|elimin|cancel)\w*\b/.test(claveMemoria(message)) &&
+            !/^(?:y )?\w+ (?:el |mi )?calendario\b/.test(claveMemoria(message));
+          const herramienta = peticionEventoNuevo ? 'crear_evento' : editarEvento ? 'editar_evento' : borrarEvento ? 'borrar_evento' : null;
+          declaraciones = assistantTools[0].functionDeclarations.filter(f => herramienta ? f.name === herramienta :
+            /calendario|evento/.test(f.name) && f.name !== 'consultar_calendario');
+        }
         else if (analizarNota) declaraciones = declaraciones.filter(f => f.name === 'leer_nota_drive');
         else if (referencia?.tipo === 'tarea') {
           const accion = /^(?:borr|elimin|quit|suprim)\w*\b/.test(claveMemoria(message)) ? 'borrar_tarea' : 'editar_tarea';
@@ -577,7 +608,8 @@ export default async function handler(req, res) {
           const turnCreatedAt = await guardarTurnoRapido(userId,message,borradorEvento.pregunta);
           return res.status(200).json({reply:borradorEvento.pregunta,actions:[],docs:[],provider:'formateador',turnCreatedAt});
         }
-        const {call,text,provider} = notaSeleccionada ? {call:{name:'leer_nota_drive',args:notaSeleccionada}} :
+        const directa = continuacion?.call ?? (ambito ? {name:'consultar_estado_dia',args:{}} : null);
+        const {call,text,provider} = directa ? {call:directa} : notaSeleccionada ? {call:{name:'leer_nota_drive',args:notaSeleccionada}} :
           await elegirAccionRapida(message,[{functionDeclarations:declaraciones}],today,
           {listasGoogle:catalogo?.listas?.map(lista => lista.title),calendariosGoogle:catalogo?.nombresEditables,borradorEvento,referencia,reserveGroq:reservarGroq})
           .catch(error => {
@@ -587,6 +619,9 @@ export default async function handler(req, res) {
             }
             throw error;
           });
+        if (['consultar_calendario','consultar_estado_dia'].includes(call?.name) && pideModificarEntidad(message)) {
+          return res.status(200).json({reply:'¿Puedes confirmar el título exacto y el cambio que quieres hacer?',actions:[],docs:[]});
+        }
         if (peticionCalendario && !call) {
           const pregunta = text?.match(/¿[^?\n]+\?/)?.[0];
           const reply = pregunta && !/\b(?:acceso|permiso|puedo modificar)\b/i.test(pregunta) ? mensajeErrorUsuario(pregunta) :
@@ -610,19 +645,21 @@ export default async function handler(req, res) {
         }
         const result = call ? await ejecutarHerramienta(call.name,args,userId,
           catalogo?._newGoogleAccessToken || googleToken,googleRefreshToken,
-          {mensaje:message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,borradorEvento,editarEvento,reciboEventoReciente,
-            notaExacta:!receta && (analizarNota || consultarNotaAnterior),tareaExacta:referencia?.tipo === 'tarea'}) : null;
+          {mensaje:continuacion?.mensaje ?? message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,borradorEvento,editarEvento,
+            reciboEventoReciente:turno?.respuesta,eventoExacto:continuacion?.referencia.tipo === 'evento' ? referencia : null,ambito,
+            notaExacta:!receta && (analizarNota || consultarNotaAnterior || referencia?.tipo === 'nota'),tareaExacta:referencia?.tipo === 'tarea'}) : null;
         const actions = result ? extraerRecibos(call.name,args,result) : [];
         const docs = result?._docPreview ? [result._docPreview] : [];
         const reading = mostrarContenido && result ?
           result.ok ? await sintetizarNotaSolicitada(message,result.contenido_markdown,{reserveGroq:reservarGroq,receta:Boolean(receta)}) :
             {reply:mensajeErrorUsuario(result.error) || 'No pude leer la nota solicitada.',provider:'formateador'} :
-          HERRAMIENTAS_SOLO_LECTURA.has(call?.name) ? await redactarLecturaRapida(call.name,result,message,today,{reserveGroq:reservarGroq}) : null;
+          HERRAMIENTAS_SOLO_LECTURA.has(call?.name) ? await redactarLecturaRapida(call.name,result,message,today,{reserveGroq:reservarGroq,ambito}) : null;
         const reply = mensajeErrorUsuario(result?.error) || reading?.reply || (result ? (result.mensaje || actions.map(a => a.label).join('\n') ||
           'Acción completada.') : (mensajeErrorUsuario(text) || 'Indica la acción que quieres realizar.'));
         const respuestaGuardada = call?.name === 'leer_nota_drive' && result?.ok ? confirmarNotaDrive(result) : mostrarContenido ? null : reply;
         const turnCreatedAt = respuestaGuardada ? await guardarTurnoRapido(userId,mensajeActual,respuestaGuardada) : undefined;
         return res.status(200).json({reply,actions,docs,turnCreatedAt,provider:reading?.provider ?? provider ?? 'formateador',
+          ...(reading?.referencia && {referencia:reading.referencia}),
           newGoogleToken:result?._newGoogleAccessToken ?? catalogo?._newGoogleAccessToken ?? null});
       }
       const hace3Horas = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
