@@ -3,6 +3,7 @@ import { extraerPlanificacion } from './llmProvider.js'
 import { planificarCambios } from './replanning.js'
 import { reconciliarDesdeGoogle, sincronizarHaciaGoogle } from './tasksSync.js'
 import { resolverProgreso, progresoDirecto } from './taskProgress.js'
+import { readTurnMemory } from './persistentMemory.js'
 
 function nombreCanonico(title) {
   return typeof title === 'string' ? title.trim().normalize('NFC').toLocaleLowerCase('es') : ''
@@ -165,10 +166,8 @@ export async function prepararPropuestaPlan({mensaje, userId, contexto, deps}) {
   const {tareasGoogleActuales, entregas = [], ...calendarContext} = contexto
   const [snapshot, memorias] = await Promise.all([
     reconciliarDesdeGoogle(deps.supabaseClient, userId, tareasGoogleActuales),
-    deps.supabaseClient.from('user_memories').select('category,title,summary,details,fact')
-      .eq('user_id',userId).order('updated_at',{ascending:false}).limit(25),
+    deps.memoria ?? readTurnMemory(deps.supabaseClient,userId),
   ])
-  if (memorias.error) throw new Error('No se pudo leer la memoria de planificación.')
   const {estado, resumen} = snapshot
   const catalog = tareasGoogleActuales.lists ?? []
   const names = new Map(catalog.map(list => [list.id,list.title]))
@@ -179,7 +178,7 @@ export async function prepararPropuestaPlan({mensaje, userId, contexto, deps}) {
   const input = progresoDirecto(mensaje) ? {...calendarContext,existingTasks,providerUsed:'formateador',
     newItems:[],replanTaskIds:[],replanDates:{},dudas_criticas:[]} :
     await extraerPlanificacion(mensaje, {...calendarContext, existingTasks,
-    memorias:memorias.data ?? [], listasGoogle:catalog.map(list => list.title)}, deps.llm)
+    memorias:memorias ?? [], listasGoogle:catalog.map(list => list.title)}, deps.llm)
   if (input.error) return {diff: null, cambiosExternos: resumen, questions: [], conflicts: [], providerUsed: null, error: input.error}
 
   const diff = {...planificarCambios(applyCalendarConstraints(input,mensaje,entregas),mensaje), plan_id: randomUUID(), user_id: userId}

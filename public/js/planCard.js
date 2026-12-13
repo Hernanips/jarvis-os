@@ -116,7 +116,9 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
   let timer, applying = false;
   function discard() {
     clearTimeout(timer);
+    const saved = card.querySelector?.('.action-receipts');
     card.replaceChildren();
+    if (saved) card.appendChild(saved);
     append(card, 'p', 'Propuesta descartada.');
   }
   function reviseButton() {

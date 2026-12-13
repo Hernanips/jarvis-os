@@ -10,7 +10,7 @@ function signature(payload, key) {
 
 // planId carries only approved operations, authenticated user and expiry. It is
 // signed, not encrypted. Return it to the same authenticated client over HTTPS.
-export async function ejecutarModoPlan(body, {userId, supabaseClient, accessToken, refreshToken,
+export async function ejecutarModoPlan(body, {userId, supabaseClient, accessToken, refreshToken, memoria,
   fetch: fetchFn = fetch, env = process.env, now = new Date()}) {
   const key = env.GOOGLE_CLIENT_SECRET || env.SUPABASE_SERVICE_ROLE_KEY
   if (!key) throw new Error('Falta una clave de servidor para firmar propuestas')
@@ -43,7 +43,7 @@ export async function ejecutarModoPlan(body, {userId, supabaseClient, accessToke
   const timeMax = new Date(Date.parse(endDate) + dayMs).toISOString().slice(0,10)
   const [calendar,tareasGoogleActuales] = await Promise.all([
     crearGoogleCalendarAdapter(options).leerCalendarioPlan({timeMin:now.toISOString(),timeMax}),deps.leerTareasGoogle()])
-  const proposal = await prepararPropuestaPlan({userId,mensaje,deps,contexto:{now:now.toISOString(),
+  const proposal = await prepararPropuestaPlan({userId,mensaje,deps:{...deps,memoria},contexto:{now:now.toISOString(),
     ...calendar,tareasGoogleActuales,config:{...body.config,endDate}}})
   if (proposal.error) return {status:502,body:proposal}
   let planId = null

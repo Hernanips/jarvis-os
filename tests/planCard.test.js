@@ -97,6 +97,18 @@ test('una propuesta de solo progreso muestra qué cambia y qué se va a tachar a
   assert.ok(card.nodes().some(n => n.textContent.includes('Trabajo de Color · Hecha')));
 });
 
+test('descartar una propuesta conserva el recibo de una memoria ya guardada', t => {
+  const card = render(t);
+  const receipt = new Element('div');
+  receipt.className = 'action-receipts';
+  card.appendChild(receipt);
+  card.querySelector = selector => card.children.find(node => '.' + node.className === selector);
+  card.button('Descartar').click();
+  assert.equal(card.children[0], receipt);
+  assert.equal(card.children[1].textContent,'Propuesta descartada.');
+  assert.equal(card.button('Aplicar plan'),undefined);
+});
+
 test('el chat renderiza una propuesta con preguntas incluso sin diff ni firma', t => {
   globalThis.document = {createElement:tag => new Element(tag)};
   t.after(() => { delete globalThis.document; });

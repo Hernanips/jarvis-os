@@ -527,12 +527,12 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
       userMsgEl.dataset.serverCreatedAt = data.turnCreatedAt;
     }
 
-    if (mostrarSiEsPropuesta(data, () => agregarMensajeChat(''), {apply:aplicarPlan, revise}, preview)) {
+    const recibosHtml = renderizarRecibosHtml(data.actions);
+    if (mostrarSiEsPropuesta(data, () => agregarMensajeChat(recibosHtml), {apply:aplicarPlan, revise}, preview)) {
       planMode.setAttribute('aria-pressed', 'false');
       return;
     }
     const reply = data.reply || data.error || 'Sin respuesta del servidor.';
-    const recibosHtml = renderizarRecibosHtml(data.actions);
 
     vibrar(10);
     const msgEl = agregarMensajeChat(formatearTexto(reply) + recibosHtml);

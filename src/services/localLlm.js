@@ -110,7 +110,7 @@ function obtenerHeadersLocal() {
   return headers;
 }
 
-export async function clasificarPeticionConContexto(mensaje, historial = [], { timeoutMs = 15000 } = {}) {
+export async function clasificarPeticionConContexto(mensaje, historial = [], { timeoutMs = 15000, memoria = '' } = {}) {
   const baseUrl = (process.env.LOCAL_LLM_URL || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
   const model = (process.env.LOCAL_LLM_MODEL || 'qwen3.5:9b').trim();
 
@@ -144,7 +144,7 @@ export async function clasificarPeticionConContexto(mensaje, historial = [], { t
         body: JSON.stringify({
           model,
           messages: [
-            { role: 'system', content: promptRouter },
+            { role: 'system', content: promptRouter + memoria },
             { role: 'user', content: userPrompt }
           ],
           stream: false,
@@ -237,9 +237,6 @@ export async function extraerInventarioPeticion(
     'LISTAS DE GOOGLE TASKS DISPONIBLES: ' + JSON.stringify(listasTasks),
     'EVENTOS YA EN CALENDAR: ' + JSON.stringify(eventosCalendar),
     '',
-    'MEMORIA DEL USUARIO (solo horarios fijos, entregas fijas y preferencias; las cantidades del MENSAJE ACTUAL mandan siempre):',
-    String(memoria || '').slice(0, 3500),
-    '',
     'MENSAJE ACTUAL DEL USUARIO:',
     String(mensaje || '')
   ].join('\n');
@@ -254,7 +251,7 @@ export async function extraerInventarioPeticion(
         body: JSON.stringify({
           model,
           messages: [
-            { role: 'system', content: promptExtractor },
+            { role: 'system', content: promptExtractor + memoria },
             { role: 'user', content: userContent }
           ],
           stream: false,

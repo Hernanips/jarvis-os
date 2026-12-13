@@ -148,10 +148,10 @@ test('las preguntas abiertas se redactan sin selector de acciones ni historial e
     assert.ok(!reads.includes('/api/v3/athlete/activities'))
   })
 
-  await t.test('duda general de entrenamiento sin recuperar datos personales ni llamar herramientas',async () => {
+  await t.test('duda general con una lectura de memoria, sin consultar herramientas externas',async () => {
     const data = await send(general)
     assert.equal(data.reply,'Respuesta conversacional.')
-    assert.deepEqual(reads,[])
+    assert.deepEqual(reads,['user_memories'])
     assert.equal(models.length,1)
     assert.equal(models[0].body.tools,undefined)
     assert.equal(models[0].body.contents[0].parts[0].text,general)
