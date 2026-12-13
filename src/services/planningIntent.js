@@ -34,10 +34,21 @@ export function pideCrearEvento(message) {
     !/^(?:crea|anad|agreg)\w*\s+(?:(?:un|el|mi|nuevo)\s+)*calendario\b/.test(text)
 }
 
+// A correction with several existing items requires approval even when it also reports progress.
+export function pideRedistribucion(message) {
+  if (typeof message !== 'string') return false
+  const text = normalizarPeticion(message)
+  if (/^(?:no|que|como|dime|muestra\w*|consulta|lista\w*|resume\w*)\b/.test(text)) return false
+  return /^(?:actuali[zc]|reajust|reorganiz|replanific|repart|distribu)\w*\s+(?:(?:todo )?lo de|tod[ao]s?(?: mis| las| los)?|las|mis)\s+(?:clase|la uni|upv|entregas|tareas|pendientes|trabajos|proyectos|estudios)\b/.test(text) ||
+    (/\b(?:redistribu\w*|distribuirlo|repartirlo|reorganizarl[ao]s?)\b/.test(text) &&
+      /\b(?:tareas|entregas|clase|sketchbook|pendientes|trabajos|dias)\b/.test(text))
+}
+
 // Decide only whether to prepare a read-only preview. Explicit API modes bypass this check.
 export function pidePlanificacion(message) {
   if (typeof message !== 'string' || pideAccionCalendario(message)) return false
   const request = normalizarPeticion(message)
+  if (pideRedistribucion(message)) return true
   if (/^(?:que (?:hay|tengo|tareas|eventos|entregas)|cuando|cuanto|cuales|como|dime|muestra(?:me)?|consulta|lista(?:me)?|resume(?:me)?|no\b)/.test(request)) return false
   if (/^(?:tacha|marca|completa|borr(?:a|ar|ame)|elimin(?:a|ar|ame)|quit(?:a|ar|ame)|registra|anota|guarda|abre|busca|lee|mide|pesa)\b/.test(request)) return false
   if (/^(?:organiza(?:me|r)?|ordena(?:me|r)?|reparte(?:me)?)\s+(?:(?:mi[s]?|la[s]?|el|los|una?)\s+)?(?:notas?|archivos?|carpetas?|documentos?|recetas?)\b/.test(request)) return false

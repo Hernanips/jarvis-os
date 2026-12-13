@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { extraerPlanificacion } from './llmProvider.js'
-import { planTasks } from './planner.js'
+import { planificarCambios } from './replanning.js'
 import { reconciliarDesdeGoogle, sincronizarHaciaGoogle } from './tasksSync.js'
+import { resolverProgreso, progresoDirecto } from './taskProgress.js'
 
 function nombreCanonico(title) {
   return typeof title === 'string' ? title.trim().normalize('NFC').toLocaleLowerCase('es') : ''
@@ -117,7 +118,7 @@ async function prepararOperacionesGoogle(diff, catalog, deps) {
     const suffix = task.unit && !task.unit.endsWith('/1') ? ' (' + task.unit + ')' : ''
     if (suffix && !task.title.endsWith(suffix)) task.title += suffix
   }
-  for (const task of diff.toMove) task.lista_nombre = byId.get(task.lista) ?? null
+  for (const task of [...diff.toMove,...diff.toUpdate,...diff.toComplete]) task.lista_nombre = byId.get(task.lista) ?? null
 }
 
 function tareaParaPlanificar(row) {
@@ -136,6 +137,23 @@ function tareaParaPlanificar(row) {
     task.end = new Date(Date.parse(task.start) + row.minutos_estimados * 60000).toISOString()
   }
   return task
+}
+
+// For direct reports read only open tasks. An omitted Google task is not a deletion.
+export async function registrarProgreso(userId,reports,deps) {
+  const snapshot = await deps.leerTareasGoogle({soloPendientes:true})
+  const open = new Set(snapshot.tasks.filter(t => t.estado === 'pending').map(t => t.id))
+  const {estado} = await reconciliarDesdeGoogle(deps.supabaseClient,userId,snapshot)
+  const tasks = estado.filter(r => open.has(r.google_task_id)).map(tareaParaPlanificar)
+  const changes = resolverProgreso(reports,tasks)
+  if (changes.questions.length) return {reply:changes.questions.join('\n'),actions:[]}
+  const saved = await sincronizarHaciaGoogle(deps.supabaseClient,userId,
+    {...changes,toCreate:[],toMove:[]},deps.ejecutarAccionGoogleFn)
+  const names = new Map(snapshot.lists.map(list => [list.id,list.title]))
+  const before = new Map(tasks.map(t => [t.google_task_id,t.title]))
+  const actions = saved.map(r => ({type:'TASKS',label:'[' + names.get(r.lista) + '] ' +
+    (r.estado === 'completed' ? r.titulo + ' (Hecha)' : before.get(r.google_task_id) + ' → ' + r.titulo)}))
+  return {reply:actions.map(a => a.label).join('\n'),actions}
 }
 
 /**
@@ -158,11 +176,13 @@ export async function prepararPropuestaPlan({mensaje, userId, contexto, deps}) {
     ...tareaParaPlanificar(row), lista_nombre:names.get(row.lista) ?? null,
   }))
   // The extractor projects task labels and resolves references back to these rows locally.
-  const input = await extraerPlanificacion(mensaje, {...calendarContext, existingTasks,
+  const input = progresoDirecto(mensaje) ? {...calendarContext,existingTasks,providerUsed:'formateador',
+    newItems:[],replanTaskIds:[],replanDates:{},dudas_criticas:[]} :
+    await extraerPlanificacion(mensaje, {...calendarContext, existingTasks,
     memorias:memorias.data ?? [], listasGoogle:catalog.map(list => list.title)}, deps.llm)
   if (input.error) return {diff: null, cambiosExternos: resumen, questions: [], conflicts: [], providerUsed: null, error: input.error}
 
-  const diff = {...planTasks(applyCalendarConstraints(input,mensaje,entregas)), plan_id: randomUUID(), user_id: userId}
+  const diff = {...planificarCambios(applyCalendarConstraints(input,mensaje,entregas),mensaje), plan_id: randomUUID(), user_id: userId}
   await prepararOperacionesGoogle(diff, catalog, deps)
   return {diff, cambiosExternos: resumen, questions: diff.questions, conflicts: diff.conflicts, providerUsed: input.providerUsed}
 }

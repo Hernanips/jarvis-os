@@ -158,23 +158,34 @@ function plannedFields(task, row, planId) {
  */
 export async function sincronizarHaciaGoogle(db, userId, diff, fn) {
   if (diff.questions?.length) throw new Error('El plan contiene dudas pendientes')
-  const work = [...diff.toCreate.map(task => ({task, move: false})), ...diff.toMove.map(task => ({task, move: true}))]
+  const work = [
+    ...diff.toCreate.map(task => ({task})), ...diff.toMove.map(task => ({task, move:true})),
+    ...(diff.toUpdate ?? []).map(task => ({task, edit:true})),
+    ...(diff.toComplete ?? []).map(task => ({task, edit:true, complete:true})),
+  ]
   const ids = new Set(), remoteIds = new Set()
   for (const entry of work) {
     entry.planId = entry.task.plan_id ?? diff.plan_id ?? null
     entry.id = internalId(userId, entry.planId, entry.task.id)
     const gid = entry.task.google_task_id
+    if (entry.edit && !gid) throw new Error('Falta el ID de Google de la tarea que se quiere actualizar')
     if (ids.has(entry.id) || (gid && remoteIds.has(gid))) throw new Error('Tarea duplicada en el diff')
     ids.add(entry.id)
     if (gid) remoteIds.add(gid)
   }
   const approvedIds = new Map(work.map(({task,id}) => [task.id,id]))
-  async function apply({task, move, planId, id}) {
+  async function apply({task, move, edit, complete, planId, id}) {
     let row = await data(rows(db, userId).eq('id', id).maybeSingle())
     if (task.google_task_id && row?.google_task_id && task.google_task_id !== row.google_task_id)
       throw new Error('Identidad de Google incompatible')
     if (!row && task.google_task_id) row = await data(rows(db, userId).eq('google_task_id', task.google_task_id).maybeSingle())
     if (!row && move && !task.google_task_id) throw new Error('No existe la tarea que se quiere mover')
+    if (edit && (!row || row.google_task_id !== task.google_task_id)) throw new Error('La tarea ya no está vinculada')
+    if (complete) {
+      if (row.estado !== 'pending') return row
+      await google(fn,'actualizar_tarea_por_id',{lista:row.lista,google_task_id:row.google_task_id,completed:true})
+      return update(db,row,{estado:'completed',plan_id:planId ?? row.plan_id})
+    }
     const fields = plannedFields(task, row, planId)
     if (task.dependencies?.length) fields.dependencias = task.dependencies.map(ref => approvedIds.get(ref) ?? ref)
     const args = {title: fields.titulo, lista: fields.lista, due_date: fields.fecha_planificada}
@@ -196,6 +207,7 @@ export async function sincronizarHaciaGoogle(db, userId, diff, fn) {
         if (row.lista && fields.lista !== row.lista) throw new Error('Cambio de lista no admitido por PATCH')
         const patch = changes(row, {...fields, google_task_id: gid})
         if (!Object.keys(patch).length) return row
+        if (edit && !('fecha_planificada' in patch)) delete args.due_date
         if (!row.google_task_id || ['titulo','fecha_planificada'].some(key => key in patch))
           await google(fn, 'actualizar_tarea_por_id', {...args, google_task_id: gid})
         return update(db, row, patch)

@@ -222,7 +222,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
       register(id)
       units.push(id)
       const row = {...item, id, source_id: sourceId, quantity: 1, unit: unit + '/' + quantity, status: 'pending'}
-      job(row, id, minutes, false, minutes * quantity >= large, unit, flexible)
+      job(row, id, minutes, false, !item.packUnits && minutes * quantity >= large, unit, flexible)
     }
     groups.set(sourceId, units)
     scheduledUnits.set(sourceId, [])
@@ -328,7 +328,7 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     const ready = pending.filter(j => j.deps.every(id => done.has(id))).map(j => {
       const available = options(j)
       const choices = available.filter(({d}) => d.used + j.duration <= dailyLimit)
-        .flatMap(({d, slots}) => slots.filter(([a, b]) => b - a >= j.duration).map(([a]) => ({d, a})))
+        .flatMap(({d, slots}) => slots.filter(([a, b]) => b - a >= j.duration).map(([a,b]) => ({d, a, room:b-a})))
       return {j, choices, available}
     })
     if (!ready.length) {
@@ -361,9 +361,22 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
       completionIds.set(j.row.source_id,previous)
       continue
     }
-    choices.sort((x, y) => Number(x.d.day > j.target) - Number(y.d.day > j.target) ||
-      Number(y.d.day === j.row.preferred_date) - Number(x.d.day === j.row.preferred_date) ||
-      x.d.used - y.d.used || x.a - y.a)
+    if (j.row.packUnits) {
+      // Keep related units together where possible, but accept isolated gaps before
+      // reporting a deficit. Overflow belongs on intermediate days before the deadline.
+      const previous = scheduledUnits.get(j.row.source_id).at(-1)
+      const remaining = (groups.get(j.row.source_id).length-j.unit+1)*j.duration
+      const cost = ({d,a,room}) => {
+        const day = d.day === j.row.preferred_date ? 0 : d.day === j.deadline ? 3 : d.day === today ? 2 : 1
+        const gap = previous?.end === iso(a) ? 0 : room >= remaining ? 1 : 2
+        return day*3 + gap
+      }
+      choices.sort((x,y) => cost(x)-cost(y) || x.d.used-y.d.used || x.a-y.a)
+    } else {
+      choices.sort((x, y) => Number(x.d.day > j.target) - Number(y.d.day > j.target) ||
+        Number(y.d.day === j.row.preferred_date) - Number(x.d.day === j.row.preferred_date) ||
+        x.d.used - y.d.used || x.a - y.a)
+    }
     if (!choices.length) {
       missed.push(j)
       continue

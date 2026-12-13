@@ -2,6 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { llamarOllamaLocal, transcribirAudioLocal } from './localLlm.js'
 import { contextoChatStrava, resumirConsultaStrava } from './stravaInsights.js'
 import { agendaRelevante, memoriaRelevante } from './conversation.js'
+import { pideRedistribucion } from './planningIntent.js'
 
 const instruction = [
   'Extrae el plan en Europe/Madrid. Node asigna los huecos.',
@@ -9,7 +10,8 @@ const instruction = [
   'newItems: [{id,title,quantity,estimated_minutes_per_unit,estimated,due_date,preferred_date,work_date,work_start,work_end,priority,lista,asignatura,dependencies,allowExcludedDay}].',
   'Día de trabajo pedido → work_date; franja obligatoria → work_start/work_end HH:MM Madrid (tarde 15:00–21:00). Si faltan, null. preferred_date es flexible; due_date solo la entrega del mismo trabajo. Enlaza cada bloque numerado con el anterior.',
   'ID nuevo breve. Para mover pendientes usa replanTaskIds:[{ref:"p1",preferred_date:"YYYY-MM-DD"}]; conserva su ID. dependencies admite p1.',
-  'Prevalece la última corrección. Omite lo enviado. Cruza pendientes y memoria (el te=TE, te has=TAs). Fechas inciertas: null.',
+  'Prevalece la última corrección. Omite lo enviado. Cruza pendientes y memoria (el T/el te=TE Dibujo, te has=TAs). Fechas inciertas: null.',
+  'No inventes categorías ni subtemas fuera del dictado y pendientes. Al redistribuir usa sus referencias, no crees copias. Recupera las vencidas ayer. Node descuenta el avance ya hecho, no el previsto.',
   'Agrupa lotes repetitivos en 2–4 bloques en total antes del plazo: 14 páginas de sketchbook (5 libres, 9 perspectiva) no son 14 tareas. Un ítem por bloque, quantity:1, número/tipo de páginas en título y minutos de todo el bloque. Conserva todas las páginas.',
   'splittable: false solo para citas o trabajo que exige una sesión continua; true para trabajo repartible. Si faltan minutos estima y marca estimated: true (entrega 15, página 30–45, repaso o presentación 60–90).',
   'Prioridad high/medium/low; si falta usa "medium". Lista real: universidad UPV, mascotas Mascotas; defecto Mis tareas o null.',
@@ -183,7 +185,10 @@ function preparePlanContext(raw) {
   const mensaje = cleanText(raw.mensaje).replace(uuidPattern,'')
   const dictado = fold(mensaje)
   const terms = new Set(termsOf(mensaje))
-  if (/\bel te\b|\bte has\b/.test(dictado)) terms.add('diseno')
+  if (/\bel te?\b|\bte has\b/.test(dictado)) terms.add('diseno')
+  const redistribute = pideRedistribucion(mensaje)
+  const today = isInstant(raw.now) && new Date(raw.now).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'})
+  const yesterday = today && new Date(Date.parse(today) - 86400000).toISOString().slice(0,10)
   const facts = memoryForPlan(raw.memorias ?? [],terms)
   const memoriaPlanificacion = compactMemory(facts)
   const configuredHours = Array.isArray(config.weeklyBusy) ? config.weeklyBusy : []
@@ -196,11 +201,18 @@ function preparePlanContext(raw) {
     const title = planText(t.title ?? t.titulo)
     if (!title || hasSensitiveData(title)) return []
     const words = termsOf(title)
-    const score = words.reduce((sum, term) => sum + (terms.has(term) ? 2 : memoryTerms.has(term) ? 1 : 0), 0)
-    if (!score && !dictado.includes(fold(title))) return []
+    let score = words.reduce((sum, term) => sum + (terms.has(term) ? 2 : memoryTerms.has(term) ? 1 : 0), 0)
     const due = t.due_date ?? t.fecha_limite
     const planned = t.preferred_date ?? t.fecha_planificada
+    const yesterdayTask = yesterday && planned === yesterday
+    if (redistribute && /\b(?:clase|upv|uni|universidad)\b/.test(dictado)) {
+      if (t.lista_nombre && !/^(?:upv|universidad|clases?|academico)$/.test(fold(t.lista_nombre))) return []
+      score += yesterdayTask ? 12 : 1
+      if (/\bel te?\b/.test(dictado) && /\bte\b/.test(fold(title))) score += 10
+    }
+    if (!score && !dictado.includes(fold(title))) return []
     return [{score,id:t.id,task:{title:title.slice(0,120),lista:planText(t.lista_nombre) || null,
+      ...(yesterdayTask && {vencida_ayer:true}),
       due_date:isDay(due) ? due : null, preferred_date:isDay(planned) ? planned : null}}]
   })
   const groups = new Map()
@@ -465,7 +477,7 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
   const proposed = parsed.newItems.map((item,index) => {
     const path = 'newItems[' + index + ']'
     if (!item || typeof item !== 'object' || Array.isArray(item)) invalidPlan(path,'se esperaba un objeto')
-    const quantity = integerValue(item.quantity), minutes = integerValue(item.estimated_minutes_per_unit)
+    const quantity = integerValue(item.quantity ?? 1), minutes = integerValue(item.estimated_minutes_per_unit)
     if (!positive(quantity)) invalidPlan(path+'.quantity','se esperaba un entero positivo')
     if (minutes != null && !positive(minutes)) {
       invalidPlan(path+'.estimated_minutes_per_unit','se esperaba un entero positivo')
@@ -944,7 +956,7 @@ export async function elegirAccionRapida(message, tools, now, deps = {}) {
     'Si solo pide otra fecha, pasa YYYY-MM-DD; si solo pide otra hora, pasa HH:mm. El servidor conserva los datos originales. ' +
     'Indica calendario de destino o fin nuevos solo si el usuario los pide expresamente.' : ''
   const taskRules = tools[0].functionDeclarations.some(f => f.name === 'borrar_tarea') ?
-    ' En borrados, usa query para el tema o título, y lista solo para una lista real indicada. ' +
+    ' «Me he quitado», «he avanzado» y «ya he hecho» expresan progreso, nunca borrado. Solo borra por orden explícita. En borrados, usa query para el tema o título, y lista solo para una lista real indicada. ' +
     'Conserva el filtro de atraso y la cantidad explícita. Para «tareas del sketchbook» busca «Sketchbook» en el título.' : ''
   const driveRules = tools[0].functionDeclarations.some(f => f.name === 'leer_nota_drive') ?
     ' Si pide una receta, unos apuntes o una nota personal concreta, llama a leer_nota_drive aunque no mencione Drive. ' +

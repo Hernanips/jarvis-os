@@ -1,5 +1,6 @@
 import { supabase } from '../config/clients.js';
 import { reconciliarDesdeGoogle } from './tasksSync.js';
+import { cantidades, numero } from './taskProgress.js';
 import { leerPaginasGoogle, rutaMovimientoTarea } from './googleTasksAdapter.js';
 import { instant, isoEnZona } from './googleCalendarAdapter.js';
 
@@ -304,21 +305,14 @@ function limpiarTituloBusqueda(texto) {
   );
 }
 
-const cantidades = new Map([
-  ['cero',0], ['un',1], ['una',1], ['uno',1], ['dos',2], ['tres',3], ['cuatro',4],
-  ['cinco',5], ['seis',6], ['siete',7], ['ocho',8], ['nueve',9], ['diez',10],
-  ['once',11], ['doce',12], ['trece',13], ['catorce',14], ['quince',15],
-  ['dieciseis',16], ['diecisiete',17], ['dieciocho',18], ['diecinueve',19], ['veinte',20],
-]);
-const numero = '(\\d+|' + [...cantidades.keys()].join('|') + ')';
 const cantidadTareas = new RegExp('\\b' + numero + '\\s+(?:tareas?|subtareas?|pendientes?|atrasad[ao]s?)\\b');
-const verboBorrar = '\\b(?:borr(?:a|ar|ame|es)|elimin(?:a|ar|ame|es)|quit(?:a|ar|ame|es)|suprim(?:e|ir|eme|as))\\b';
+const verboBorrar = '\\b(?:borr(?:a|ar|ame|es)|elimin(?:a|ar|ame|es)|quit(?:a|ar|ame|es)(?=\\b.*\\bde(?:l| la| mi) (?:lista|calendario)\\b)|suprim(?:e|ir|eme|as))\\b';
 const peticionBorrado = new RegExp(verboBorrar);
 const cantidadTrasVerbo = new RegExp(verboBorrar + '\\s+(?:(?:las?|los?)\\s+)?' + numero + '\\b');
 
 async function borrarTareasFiltradas(args, mensaje, listas, leerTareas, borrar, ejecutarEnLotes, userId, exacta) {
   const texto = normalizar(mensaje);
-  const ordenBreve = exacta && /^(?:borra|elimina|quita|suprime)(?:la|lo)$/.test(texto);
+  const ordenBreve = exacta && /^(?:borra|elimina|suprime)(?:la|lo)$/.test(texto);
   if ((!ordenBreve && !peticionBorrado.test(texto)) || /\bno\s+(?:me\s+)?(?:borr|elimin|quit|suprim)\p{L}*\b/u.test(texto)) {
     return {ok:false, error:'Indica explícitamente qué tareas quieres borrar.'};
   }
@@ -1428,6 +1422,10 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     }
 
     if (accion === 'borrar_tareas_lote') {
+      const texto = normalizar(contexto.mensaje);
+      if (!peticionBorrado.test(texto) || /\bno\s+(?:me\s+)?(?:borr|elimin|quit|suprim)/.test(texto)) {
+        return {ok:false,error:'No hay una petición explícita de borrado.'};
+      }
       const catGlobal = args.category || args.lista || null;
       const listaGlobal = catGlobal ? buscarListaPorNombre(catGlobal) : null;
 

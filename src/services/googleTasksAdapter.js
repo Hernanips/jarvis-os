@@ -102,11 +102,12 @@ export function crearGoogleTasksAdapter({userId, supabaseClient, accessToken, re
 
   const pages = (path,options) => leerPaginasGoogle(request,path,{maxResults:'100',...options})
 
-  async function leerTareasGoogle() {
+  async function leerTareasGoogle({soloPendientes = false} = {}) {
     const tasks = []
     const catalog = (await pages(lists)).map(list => ({id:id(list.id), title:list.title}))
     for (const list of catalog) {
-      const rows = await pages(collection(list.id), {showCompleted:'true', showHidden:'true', showDeleted:'true', showAssigned:'true'})
+      const rows = await pages(collection(list.id), soloPendientes ? {showCompleted:'false',showAssigned:'true'} :
+        {showCompleted:'true', showHidden:'true', showDeleted:'true', showAssigned:'true'})
       for (const row of rows) {
         tasks.push({id:id(row.id), google_task_id:row.id, list_id:list.id, lista:list.id, lista_nombre:list.title,
           title:row.title, titulo:row.title, status:row.status, deleted:row.deleted === true,
@@ -115,7 +116,7 @@ export function crearGoogleTasksAdapter({userId, supabaseClient, accessToken, re
           notes:row.notes?.match(/^\[jarvis-task:[a-f0-9-]+\]$/m)?.[0]})
       }
     }
-    return {tasks, lists:catalog, complete:true}
+    return {tasks, lists:catalog, complete:!soloPendientes}
   }
 
   async function leerListaPredeterminada() {
@@ -131,6 +132,7 @@ export function crearGoogleTasksAdapter({userId, supabaseClient, accessToken, re
     if (!listId || listId === '@default') listId = (await leerListaPredeterminada()).id
     const body = {}
     if (args.title !== undefined) body.title = args.title
+    if (!create && args.completed === true) body.status = 'completed'
     if (args.due_date !== undefined) body.due = googleDate(args.due_date)
     if (create && args.description !== undefined) body.notes = args.description
     const path = collection(listId)

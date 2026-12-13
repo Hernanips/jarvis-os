@@ -69,6 +69,34 @@ test('los cambios muestran el título guardado de una tarea borrada y la lista q
   assert.match(taskText.nodes().map(n => n.textContent).join(''), /Repasar Dibujo · Lista: UPV$/);
 });
 
+test('la tarjeta distingue la preferencia de dibujar en clase de la franja libre reservada', t => {
+  const task = {id:'p',title:'Sketchbook: 2 páginas perspectiva',preferInClass:true,
+    start:'2026-12-16T13:00:00Z',end:'2026-12-16T14:00:00Z'};
+  const card = render(t,{diff:{toUpdate:[task]}});
+  const text = card.nodes().map(n => n.textContent).join('\n');
+  assert.match(text,/Actualizar · 14:00–15:00/);
+  assert.match(text,/En clase si es posible.*alternativa/);
+});
+
+test('una propuesta de solo progreso muestra qué cambia y qué se va a tachar antes de aprobar', async t => {
+  const diff = {toComplete:[{id:'color',title:'Trabajo de Color',lista_nombre:'UPV'}],
+    toUpdate:[{id:'dibujo',previousTitle:'5 páginas perspectiva',title:'3 páginas perspectiva'}]};
+  let applied = false;
+  const card = render(t,{diff},async () => {
+    applied = true;
+    return {receipts:[{titulo:'Trabajo de Color',estado:'completed',google_task_id:'color'}]};
+  });
+  const labels = card.nodes().map(n => n.textContent);
+  assert.ok(labels.includes('Marcar como hechas'));
+  assert.ok(labels.includes('Trabajo de Color · UPV'));
+  assert.ok(labels.includes('5 páginas perspectiva → 3 páginas perspectiva'));
+  assert.equal(applied,false);
+  assert.ok(card.button('Descartar'));
+  await card.button('Aplicar plan').click();
+  assert.ok(applied);
+  assert.ok(card.nodes().some(n => n.textContent.includes('Trabajo de Color · Hecha')));
+});
+
 test('el chat renderiza una propuesta con preguntas incluso sin diff ni firma', t => {
   globalThis.document = {createElement:tag => new Element(tag)};
   t.after(() => { delete globalThis.document; });

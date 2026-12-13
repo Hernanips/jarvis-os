@@ -60,13 +60,18 @@ export function mostrarSiEsPropuesta(data, crearTarjeta, handlers, manual = fals
 export function mostrarPropuesta(card, data, { apply, revise }) {
   card.classList.add('plan-card');
   const { planId } = data;
-  const diff = {toCreate:[], toMove:[], unchanged:[], ...data.diff};
+  const diff = {toCreate:[], toMove:[], toUpdate:[], toComplete:[], unchanged:[], ...data.diff};
   const questions = data.questions ?? diff.questions ?? [];
   const conflicts = data.conflicts ?? diff.conflicts ?? [];
   append(card, 'h3', 'Propuesta de planificación');
-  append(card, 'p', diff.toCreate.length + ' por crear · ' + diff.toMove.length + ' por mover').className = 'plan-summary';
-  const names = new Map([...diff.unchanged, ...diff.toCreate, ...diff.toMove].map(t => [t.id, title(t)]));
-  const rows = [...diff.toCreate.map(task => ({ task, action: 'Crear' })), ...diff.toMove.map(task => ({ task, action: 'Mover' }))];
+  const counts = [diff.toCreate.length + ' por crear', diff.toMove.length + ' por mover'];
+  if (diff.toUpdate.length) counts.push(diff.toUpdate.length + ' por actualizar');
+  if (diff.toComplete.length) counts.push(diff.toComplete.length + ' por completar');
+  append(card, 'p', counts.join(' · ')).className = 'plan-summary';
+  const names = new Map([...diff.unchanged, ...diff.toCreate, ...diff.toMove, ...diff.toUpdate, ...diff.toComplete].map(t => [t.id, title(t)]));
+  const rows = [...diff.toCreate.map(task => ({ task, action: 'Crear' })), ...diff.toMove.map(task => ({ task, action: 'Mover' })),
+    ...diff.toUpdate.filter(t => t.start && t.end).map(task => ({task,action:'Actualizar'}))];
+  const hasChanges = rows.length || diff.toUpdate.length || diff.toComplete.length;
   rows.sort((a,b) => Date.parse(a.task.start) - Date.parse(b.task.start));
   let currentDay, list;
   for (const { task, action } of rows) {
@@ -81,6 +86,8 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
     const estimate = task.estimated === true ? ' (~' + Math.round((end - start) / 60000) + ' min est.)' : '';
     const item = append(list, 'li', action + ' · ' + hour.format(start) + '–' + hour.format(end) + estimate + '\n' + title(task));
     item.className = action === 'Crear' ? 'plan-create' : 'plan-move';
+    if (task.previousTitle && task.previousTitle !== task.title) append(item,'small','\nAntes: ' + task.previousTitle);
+    if (task.preferInClass) append(item,'small','\nEn clase si es posible. El horario indicado queda como alternativa.');
     if (task.due_date) append(item, 'small', '\nEntrega el ' + dayText(task.due_date));
     if (task.lista_nombre || action === 'Crear') {
       append(item, 'small', ' · Lista: ' + (task.lista_nombre || 'Predeterminada')).className = 'plan-list';
@@ -93,6 +100,9 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
     ul.className = className;
     for (const line of lines) append(ul, 'li', line);
   }
+  section('Actualizar', diff.toUpdate.filter(t => !t.start || !t.end).map(t =>
+    [t.previousTitle, title(t)].filter(Boolean).join(' → ')));
+  section('Marcar como hechas', diff.toComplete.map(t => [title(t),t.lista_nombre].filter(Boolean).join(' · ')));
   section('Cambios en Google Tasks', (data.cambiosExternos?.cambios ?? []).map(e =>
     (e.title?.trim() || e.cambios?.titulo || names.get(e.id) || e.id) + ' · ' + changeText(e)));
   section('Por aclarar', questions, 'plan-questions');
@@ -119,9 +129,9 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
     reviseButton();
     button(actions, 'Descartar', discard);
   }
-  if (questions.length || conflicts.length || !planId || !rows.length) {
+  if (questions.length || conflicts.length || !planId || !hasChanges) {
     blocked(questions.length || conflicts.length ? 'Resuelve los puntos pendientes y vuelve a pedir el plan.' :
-      !rows.length ? 'No hay tareas que crear o mover.' : 'Falta una propuesta aplicable. Vuelve a pedir el plan.');
+      !hasChanges ? 'No hay cambios que aplicar.' : 'Falta una propuesta aplicable. Vuelve a pedir el plan.');
     return;
   }
   // Only for the countdown. The backend verifies the signature, user and expiry.
@@ -147,7 +157,7 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
       actions.replaceChildren();
       status.textContent = 'Plan aplicado.';
       section('Recibos de Google Tasks', receipts.map(r =>
-        [r.titulo, r.fecha_planificada && dayText(r.fecha_planificada), r.google_task_id].filter(Boolean).join(' · ')));
+        [r.titulo, r.estado === 'completed' ? 'Hecha' : r.fecha_planificada && dayText(r.fecha_planificada), r.google_task_id].filter(Boolean).join(' · ')));
     } catch (e) {
       if (e.status === 409 || Date.now() >= expires) { expire(); return; }
       if (e.status === 400) { blocked('La propuesta ya no es válida. Vuelve a pedir el plan.'); return; }

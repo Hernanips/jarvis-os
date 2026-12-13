@@ -5,7 +5,10 @@ import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/servic
 import { contextoChatStrava, detectarConsultaStrava, referenciaDeportiva } from '../src/services/stravaInsights.js';
 import { esPreguntaAbierta, fuentesConversacion } from '../src/services/conversation.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
-import { pideAccionCalendario, pideCrearEvento, pideEditarEvento, pidePlanificacion } from '../src/services/planningIntent.js';
+import { pideAccionCalendario, pideCrearEvento, pideEditarEvento, pidePlanificacion, pideRedistribucion } from '../src/services/planningIntent.js';
+import { progresoDirecto } from '../src/services/taskProgress.js';
+import { registrarProgreso } from '../src/services/planningWorkflow.js';
+import { crearGoogleTasksAdapter } from '../src/services/googleTasksAdapter.js';
 import { borradorEventoNuevo, ejecutarAccionGoogle, esAclaracionCrearEvento, esRespuestaEventoPendiente, pistasEdicionEvento } from '../src/services/googleApi.js';
 import { ambitoAgenda, entidadReciente, pideModificarEntidad, resolverContinuacion, ultimoTurno } from '../src/services/quickContext.js';
 import { confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, responderConversacion, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
@@ -470,9 +473,11 @@ export default async function handler(req, res) {
       const turno = chat ? ultimoTurno(body.history) : null;
       const receta = chat && consultaReceta(body.message);
       const abierta = chat && esPreguntaAbierta(body.message);
+      const avances = chat && !abierta && !memoriaChat && !receta && progresoDirecto(body.message);
+      const redistribuir = chat && !abierta && !memoriaChat && !receta && pideRedistribucion(body.message);
       const tipoReferencia = chat && !receta && !abierta && tipoReferenciaRapida(body.message);
       const entidad = turno ? entidadReciente(turno) : tipoReferencia ? await leerReferenciaRapida(userId) : null;
-      const continuacion = chat && (!cancelaBorradorEvento(body.message) || entidad?.tipo === 'evento')
+      const continuacion = chat && !avances && !redistribuir && (!cancelaBorradorEvento(body.message) || entidad?.tipo === 'evento')
         ? resolverContinuacion(body.message,turno,entidad,pistasEdicionEvento) : null;
       if (continuacion?.pregunta) return res.status(200).json({reply:continuacion.pregunta,actions:[],docs:[]});
       const accionCalendario = continuacion ? continuacion.referencia.tipo === 'evento' : !body.mode && pideAccionCalendario(body.message);
@@ -483,7 +488,8 @@ export default async function handler(req, res) {
       const ambito = chat && !continuacion && !conversacion && ambitoAgenda(body.message);
       const lecturaDirigida = continuacion || conversacion || ambito || analizarNota || receta || tipoReferencia;
       const consultaStrava = !body.mode && !body.syncTokenOnly && !memoriaChat && !accionCalendario && !lecturaDirigida && detectarConsultaStrava(body.message);
-      const mode = !body.mode && !body.syncTokenOnly && !consultaStrava && !memoriaChat && !lecturaDirigida && pidePlanificacion(body.message)
+      const directo = avances && !lecturaDirigida && !consultaStrava && !accionCalendario;
+      const mode = (redistribuir && !accionCalendario) || (chat && !directo && !consultaStrava && !memoriaChat && !lecturaDirigida && pidePlanificacion(body.message))
         ? 'plan_preview' : body.mode;
       if (mode === 'plan_preview' || mode === 'plan_apply') {
         const result = await ejecutarModoPlan({...body, mode}, {userId, supabaseClient:supabase,
@@ -544,6 +550,13 @@ export default async function handler(req, res) {
           .delete()
           .eq('user_id', userId)
           .gte('created_at', body.truncateFromIso);
+      }
+
+      if (directo) {
+        const deps = crearGoogleTasksAdapter({userId,supabaseClient:supabase,accessToken:googleToken,refreshToken:googleRefreshToken});
+        const {reply,actions} = await registrarProgreso(userId,avances,deps);
+        const turnCreatedAt = await guardarTurnoRapido(userId,body.message,reply);
+        return res.status(200).json({reply,actions,docs:[],turnCreatedAt,provider:'formateador'});
       }
 
       if (consultaStrava) {
@@ -815,7 +828,7 @@ export default async function handler(req, res) {
             '',
             '=== INVENTARIO VERIFICADO EXTRAÍDO DEL MENSAJE (CHECKLIST OBLIGATORIO) ===',
             JSON.stringify(inventarioExtraido, null, 2),
-            'REGLA ABSOLUTA: DEBES cubrir TODOS los items_pendientes de este JSON sin dejarte NI UNO, respetando cada cantidad_total exacta, cada fecha_limite y cada dia_preferido. Si reemplazar_lista_completa es true, borra primero todas las tareas viejas de lista_tasks_objetivo con borrar_tareas_lote y crea el reparto completo. Si eventos_nuevos_calendar está vacío [], NO llames a crear_evento.',
+            'Respeta las cantidades, fechas y títulos de los pendientes. Reorganizar una lista no autoriza a borrarla ni a eliminar sus tareas. Si eventos_nuevos_calendar está vacío [], NO llames a crear_evento.',
             '=========================================================================='
           ].join('\n');
         }
@@ -843,18 +856,17 @@ export default async function handler(req, res) {
         '- Al resumir hoy, céntrate en lo que queda pendiente a partir de las ' + horaLegible + '; no recuerdes clases ni eventos ya terminados.',
         '',
         'REGLAS DE EJECUCIÓN (OBLIGATORIAS):',
-        '1. VELOCIDAD EN LOTES: Con el estado actual ya cargado arriba, agrupa en una MISMA respuesta todas las llamadas necesarias (ej: borrar_tareas_lote + crear_tareas_lote + actualizar_bloque_memoria a la vez). El servidor ejecutará primero los borrados y después las creaciones automáticamente.',
+        '1. Agrupa solo las acciones independientes solicitadas. Nunca borres y recrees una tarea para actualizarla.',
         '2. QUÉ HERRAMIENTA USAR SEGÚN EL MENSAJE:',
         '   - Si el usuario informa de que YA HA HECHO algo que coincide con una tarea pendiente (ej: "ya le he dado de comer a los peces"), marca la tarea como completada con editar_tarea(search_title, category, completed: true) SIN preguntar.',
         '   - Si el usuario solo pide VER o LISTAR tareas/calendario (aunque diga "porque vamos a reorganizarlas"), muestra el resumen claro y NO modifiques nada.',
         '   - GOOGLE CALENDAR (crear_evento): úsalo ÚNICAMENTE si el usuario pide añadir un evento/cita/examen NUEVO que NO aparezca ya en "Eventos actuales en Calendar" (aunque tenga un nombre parecido). NUNCA crees eventos ni dupliques carreras/exámenes/entregas ya agendados al reorganizar Google Tasks. Si creas un evento académico nuevo (examen, exposición, clase), consulta SIEMPRE el horario real de esa asignatura en la Memoria Viva (ej: si la clase es de 12:00 a 14:00, ponlo en ese horario, jamás inventes las 09:00).',
-        '   - Reorganización de una lista (ej: UPV): borra las tareas obsoletas de esa lista con borrar_tareas_lote(category: "UPV"), crea el reparto limpio repartido entre los días disponibles con crear_tareas_lote y actualiza la memoria con el inventario y restricciones. Hazlo SIN pedir confirmación.',
+        '   - Conserva los ID al reprogramar. Solo borra por orden explícita. «Me he quitado» o «ya he hecho» expresan progreso, nunca borrado.',
         '   - Dato personal sin fecha: actualiza SOLO la memoria viva.',
         '   - Notas, recetas, apuntes o documentos: usa las herramientas de Google Drive (*_nota_drive).',
         '',
-        '3. REGLA ESTRICTA PARA GOOGLE TASKS (TAREAS ATÓMICAS INDIVIDUALES):',
-        '   - PROHIBIDO usar subtareas y PROHIBIDO agrupar varias unidades en un solo título (nada de "3 páginas" ni "A + B + C").',
-        '   - 1 unidad/hoja/ejercicio/sesión = 1 tarea independiente numerada (ej: "Bloque X: 1/6", "Bloque X: 2/6"...) para que el usuario pueda tachar cada una según la termine y mover las restantes sin editar títulos.',
+        '3. GOOGLE TASKS:',
+        '   - Conserva los bloques ya creados. Descuenta solo las unidades realizadas y completa el bloque cuando no quede ninguna.',
         '   - Usa SOLO las categorías y nombres que mencione el usuario; nunca inventes subtipos que no haya pedido.',
         '   - Para borrar por palabras del título o por cantidad usa borrar_tarea con query, cantidad y filtros. Indica lista solo si el usuario nombra una lista real. Para borrar_tareas_lote indica category.',
         '   - En search_title pasa SOLO el campo "titulo" literal devuelto en las tareas actuales.',

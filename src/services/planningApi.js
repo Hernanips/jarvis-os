@@ -48,8 +48,8 @@ export async function ejecutarModoPlan(body, {userId, supabaseClient, accessToke
   if (proposal.error) return {status:502,body:proposal}
   let planId = null
   if (!proposal.questions.length && !proposal.conflicts.length) {
-    const {plan_id,user_id,toCreate,toMove} = proposal.diff
-    const diff = {plan_id,user_id,toCreate,toMove,questions:[],conflicts:[]}
+    const {plan_id,user_id,toCreate,toMove,toUpdate,toComplete} = proposal.diff
+    const diff = {plan_id,user_id,toCreate,toMove,toUpdate,toComplete,questions:[],conflicts:[]}
     const payload = Buffer.from(JSON.stringify({diff,expires:now.getTime()+30*60000})).toString('base64url')
     planId = payload + '.' + signature(payload,key)
   }
