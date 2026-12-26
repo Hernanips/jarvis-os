@@ -42,7 +42,7 @@ test('continuidad y filtros de la PWA entre invocaciones independientes',async t
   function fixture(t) {
     t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-12T11:00:00+01:00')})
     const db = database()
-    const state = {writes:[],reads:[],prompts:[],searches:[],events:{},tasks:{}}
+    const state = {writes:[],reads:[],prompts:[],searches:[],events:{},tasks:{},ranges:[]}
     t.mock.method(supabase,'from',name => {
       if (name === 'tasks_state') return db.from(name)
       if (name === 'chat_messages') return {insert:async () => ({error:null})}
@@ -76,6 +76,7 @@ test('continuidad y filtros de la PWA entre invocaciones independientes',async t
       }
       const id = pathname.split('/').at(-2)
       if (pathname.endsWith('/events')) {
+        state.ranges.push([searchParams.get('timeMin'),searchParams.get('timeMax')])
         if (searchParams.has('orderBy')) state.reads.push(id)
         else state.searches.push([id,searchParams.get('q')])
         return Response.json({items:state.events[id] ?? []})
@@ -86,6 +87,26 @@ test('continuidad y filtros de la PWA entre invocaciones independientes',async t
     })
     return state
   }
+
+  await t.test('Dime qué tengo en el calendario consulta siete días de Madrid desde hoy y ordena sin mezclar Tasks',async t => {
+    const s = fixture(t)
+    s.events.work = [event('ayer','Examen pasado',11),event('ultima','Clase final',18),event('lejos','Fuera del periodo',19)]
+    s.events.mine = [{...event('hoy','Dentista',12),description:'texto privado'}]
+    s.events.games = [event('carrera','Carrera',14)]
+    const {reply} = await send('Dime qué tengo en el calendario.')
+    assert.match(reply,/12 dic.*18 dic.*Dentista.*Carrera.*Clase final/s)
+    assert.doesNotMatch(reply,/Examen pasado|Fuera del periodo|texto privado|pendientes/)
+    assert.deepEqual(s.reads.sort(),Object.keys(calendars).sort())
+    assert.deepEqual(s.ranges[0],['2026-12-11T23:00:00.000Z','2026-12-18T23:00:00.000Z'])
+    assert.deepEqual(s.prompts,[])
+    assert.deepEqual(s.writes,[])
+    t.mock.timers.setTime(Date.parse('2026-12-30T23:55:00Z'))
+    await send('¿Qué tengo en el calendario mañana?')
+    assert.deepEqual(s.ranges.at(-1),['2026-12-31T23:00:00.000Z','2027-01-01T23:00:00.000Z'])
+    t.mock.timers.setTime(Date.parse('2027-03-28T07:00:00Z'))
+    await send('Dime mi agenda de hoy')
+    assert.deepEqual(s.ranges.at(-1),['2027-03-27T23:00:00.000Z','2027-03-28T22:00:00.000Z'])
+  })
 
   await t.test('Y borra el evento selecciona el recibo de edición, su hora y Personal',async t => {
     const s = fixture(t)
@@ -222,11 +243,14 @@ test('continuidad y filtros de la PWA entre invocaciones independientes',async t
       requests.push(request)
       return Response.json(await send(request.message,request.history))
     }}
-    const element = () => ({children:[],dataset:{},style:{},classList:{remove(){}},addEventListener(){},
+    const element = () => ({children:[],dataset:{},style:{},classList:{add(){},remove(){}},
+      addEventListener(name,fn){if (name === 'click') this.click = fn},
       appendChild(child){this.children.push(child)},getAttribute(){return 'false'}})
-    const elements = {'chat-box':element(),userInput:element(),planMode:element()}
+    const elements = {'chat-box':element(),userInput:element(),planMode:element(),'jarvis-toast':element()}
+    const copied = []
+    const navigator = {clipboard:{writeText:async text => copied.push(text)}}
     const document = {getElementById:id => elements[id],createElement:element,querySelectorAll:() => []}
-    for (const [key,value] of Object.entries({window,location,document,localStorage:{getItem:() => null}})) {
+    for (const [key,value] of Object.entries({window,location,document,navigator,localStorage:{getItem:() => null}})) {
       const previous = Object.getOwnPropertyDescriptor(globalThis,key)
       Object.defineProperty(globalThis,key,{value,configurable:true})
       t.after(() => previous ? Object.defineProperty(globalThis,key,previous) : delete globalThis[key])
@@ -240,6 +264,15 @@ test('continuidad y filtros de la PWA entre invocaciones independientes',async t
     const model = requests[1].history.at(-1)
     assert.equal(model.role,'model')
     assert.match(model.parts[0].text,/Tutoría/)
+    const messages = elements['chat-box'].children.filter(el => el.className.startsWith('message '))
+    for (const msg of messages.slice(0,2)) {
+      const buttons = msg.children.flatMap(el => el.children)
+      assert.ok(!buttons.some(btn => btn.className?.includes('msg-provider-tag')))
+      const copy = buttons.find(btn => btn.ariaLabel === 'Copiar mensaje')
+      await copy.click()
+    }
+    assert.deepEqual(copied,['¿Qué tengo de clase hoy?',model.parts[0].text])
+    assert.equal(elements['jarvis-toast'].textContent,'COPIADO')
     assert.deepEqual(model.referencia,{tipo:'evento',titulo:'Tutoría',calendario:'Académico',fecha:'2026-12-12',hora:'17:00'})
     assert.doesNotMatch(JSON.stringify(requests),/texto privado/)
     assert.deepEqual(s.writes.map(w => [w.method,w.path]),[['DELETE','/calendar/v3/calendars/work/events/cita']])

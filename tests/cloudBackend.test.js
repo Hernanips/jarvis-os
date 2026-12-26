@@ -13,6 +13,64 @@ const extracted = {newItems:[{title:'Repasar',quantity:1,estimated_minutes_per_u
 const answer = {candidates:[{content:{parts:[{text:JSON.stringify(extracted)}]}}]}
 const response = (data,status=200) => Response.json(data,{status})
 
+const errands = ['Preparar las láminas de Color','Revisar el contrato','Enviar el presupuesto','Limpiar la bici',
+  'Ordenar el estudio','Comprar pienso','Llamar al dentista','Reservar pista','Estudiar Historia','Preparar la mochila',
+  'Lavar la ropa','Devolver el libro','Recoger paquete','Revisar las luces','Cambiar la batería','Comprar fruta',
+  'Preparar la presentación','Redactar el informe','Revisar matrícula','Regar las plantas']
+const twenty = 'Organízame estas 20 tareas:\n'+errands.map((title,i) =>
+  (i+1)+') '+(i ? title : 'Preparar 3 láminas de Color')+' en 10 minutos').join('\n')
+
+for (const failure of ['omisión','duplicado','cantidad','ambos']) {
+  test('del mensaje con 20 encargos al plan firmado · '+failure,async () => {
+    const calls = []
+    const userId = randomUUID()
+    const supabaseClient = database()
+    supabaseClient.rpc = async (_, {amount}) => {assert.ok(amount<8000); return {data:true}}
+    const tasks = errands.map((title,index) => ({title,quantity:index ? 1 : 3,estimated_minutes_per_unit:10}))
+    const bad = structuredClone(tasks)
+    if (failure === 'omisión') bad.splice(16,1)
+    else if (failure === 'duplicado') bad[16] = bad[15]
+    else bad[0].quantity = 2
+    const result = await ejecutarModoPlan({mode:'plan_preview',message:twenty},{
+      userId,supabaseClient,now,accessToken:'test',
+      env:{...env,LLM_FALLBACK_PROVIDER:'gemini',GROQ_MODEL:'openai/gpt-oss-120b'},
+      fetch:async (url,init) => {
+        if (url.includes('googleapis.com') && !url.includes('generativelanguage')) {
+          assert.equal(init.method,'GET')
+          if (url.includes('calendarList')) return response({})
+          if (url.includes('users/@me/lists?')) return response({items:[{id:'p',title:'Mis tareas'}]})
+          return response({items:[]})
+        }
+        const body = JSON.parse(init.body)
+        if (url.includes('api.groq.com')) {
+          calls.push('groq')
+          assert.ok(body.max_completion_tokens>1792 && Buffer.byteLength(init.body)+body.max_completion_tokens+256<8000)
+          assert.equal(JSON.parse(body.messages[1].content).tareasEsperadas,20)
+          return response({choices:[{message:{content:JSON.stringify({newItems:bad})}}]})
+        }
+        calls.push('gemini')
+        assert.match(url,/\/models\/plan:/)
+        assert.equal(JSON.parse(body.contents[0].parts[0].text).mensaje,twenty)
+        const text = JSON.stringify({newItems:failure === 'ambos' ? bad : tasks})
+        return response({candidates:[{content:{parts:[{text}]}}]})
+      },
+    })
+    assert.deepEqual(calls,['groq','gemini'])
+    assert.equal(result.status,200)
+    if (failure === 'ambos') {
+      assert.equal(result.body.planId,null)
+      assert.match(result.body.questions.join(' '),/3 láminas.*2/)
+      assert.deepEqual(result.body.diff.toCreate,[])
+    } else {
+      const signed = JSON.parse(Buffer.from(result.body.planId.split('.')[0],'base64url'))
+      assert.equal(signed.diff.toCreate.length,22)
+      assert.equal(signed.diff.toCreate.filter(t => t.title.includes('Color')).length,3)
+      assert.ok(errands.every(title => signed.diff.toCreate.some(t => t.title.startsWith(title))))
+      assert.deepEqual(result.body.questions,[])
+    }
+  })
+}
+
 test('plan_preview y plan_apply entre invocaciones, sin mutaciones en la vista previa ni duplicados al reintentar', async () => {
   const userId = randomUUID(), supabaseClient = database(), posts = []
   async function fetch(url,init) {

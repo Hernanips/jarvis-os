@@ -182,21 +182,26 @@ export function enviarRapido(texto) {
   enviarMensaje();
 }
 
-function adjuntarPieMensaje(msgEl, textoCrudo, provider) {
+function botonCopiar(texto) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'msg-copy-btn';
+  btn.title = 'Copiar mensaje';
+  btn.ariaLabel = btn.title;
+  btn.innerHTML = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a1 1 0 0 0-1-1H6a3 3 0 0 0-3 3v8a1 1 0 0 0 1 1h1"/></svg>';
+  btn.addEventListener('click', async () => {
+    const ok = await copiarTextoPortapapeles(texto);
+    mostrarToastCopiado(ok ? 'COPIADO' : 'NO SE PUDO COPIAR');
+  });
+  return btn;
+}
+
+function adjuntarPieMensaje(msgEl, textoCrudo) {
   if (!msgEl) return null;
   const bar = document.createElement('div');
   bar.className = 'msg-tts-bar';
 
-  if (provider) {
-    const esLocal = provider === 'local';
-    const tag = document.createElement('div');
-    tag.className = 'msg-provider-tag ' + (esLocal ? 'is-local' : 'is-cloud');
-    tag.title = esLocal ? 'Respondido por tu PC en local' : 'Respondido en la nube';
-    tag.innerHTML =
-      '<span class="msg-provider-dot"></span>' +
-      '<span>' + (esLocal ? 'LOCAL' : 'CLOUD') + '</span>';
-    bar.appendChild(tag);
-  }
+  bar.appendChild(botonCopiar(textoCrudo));
 
   let btn = null;
   if ('speechSynthesis' in window) {
@@ -223,6 +228,7 @@ function mostrarToastCopiado(texto = 'COPIADO') {
     toast = document.createElement('div');
     toast.id = 'jarvis-toast';
     toast.className = 'jarvis-toast';
+    toast.setAttribute('role', 'status');
     document.body.appendChild(toast);
   }
   toast.textContent = texto;
@@ -339,6 +345,7 @@ function pintarContenidoUsuario(msgEl, textoCrudo) {
   editBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>';
   editBtn.addEventListener('click', () => abrirEditorMensajeUsuario(msgEl));
 
+  bar.appendChild(botonCopiar(textoCrudo));
   bar.appendChild(editBtn);
   msgEl.appendChild(textDiv);
   msgEl.appendChild(bar);
@@ -527,7 +534,8 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
       userMsgEl.dataset.serverCreatedAt = data.turnCreatedAt;
     }
 
-    const recibosHtml = renderizarRecibosHtml(data.actions);
+    const aviso = data.memoryWarning ? '<p role="status">' + escapeHtml(data.memoryWarning) + '</p>' : '';
+    const recibosHtml = aviso + renderizarRecibosHtml(data.actions);
     if (mostrarSiEsPropuesta(data, () => agregarMensajeChat(recibosHtml), {apply:aplicarPlan, revise}, preview)) {
       planMode.setAttribute('aria-pressed', 'false');
       return;
@@ -541,7 +549,7 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
       habilitarCopiaAlMantener(msgEl);
     }
     adjuntarDocCards(msgEl, data.docs);
-    const btnVoz = adjuntarPieMensaje(msgEl, reply, data.provider);
+    const btnVoz = adjuntarPieMensaje(msgEl, reply);
     leerSiActivo(reply, btnVoz);
 
     const turno = { role: 'model', parts: [{ text: reply }] };

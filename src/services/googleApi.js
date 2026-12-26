@@ -150,6 +150,22 @@ function moverFechaCivil(fecha, dias) {
   return new Date(Date.parse(fecha + 'T00:00:00Z') + dias * milisegundosDia).toISOString().slice(0,10);
 }
 
+// Resolve common reads without asking a model to guess dates. Leave other
+// date expressions and specific calendar names to the existing selector.
+export function consultaAgenda(message, today) {
+  const text = normalizar(message).replace(/[¿?¡!.,]/g,'').trim().replace(/^(?:jarvis |por favor )+/,'').replace(/ por favor$/,'');
+  const match = /^(?:(?:dime |muestrame |ensename )?que (?:eventos? )?(?:tengo|hay)(?: (hoy|manana|pasado manana|esta semana|la semana que viene))? en (?:mi |el |la )?|(?:dime|muestrame|ensename|consulta|abre|revisa) (?:mi |el |la )?)(?:calendario|agenda)(?: (?:de |para )?(hoy|manana|pasado manana|esta semana|la semana que viene|la proxima semana|los proximos 7 dias))?$/.exec(text);
+  if (!match || (match[1] && match[2])) return null;
+  const period = match[1] ?? match[2];
+  const sunday = (7 - new Date(today).getUTCDay()) % 7;
+  const offset = {hoy:0,manana:1,'pasado manana':2}[period];
+  let start = 0, end = 6;
+  if (offset != null) start = end = offset;
+  else if (period === 'esta semana') end = sunday;
+  else if (period?.includes('semana')) { start = sunday + 1; end = start + 6; }
+  return {name:'consultar_calendario',args:{start_date:moverFechaCivil(today,start),end_date:moverFechaCivil(today,end)}};
+}
+
 // El calendario civil de la cita determina la semana, incluso al cruzar el domingo.
 function fechaEnSemanaDelEvento(evento, zona, hora, dia, ahora) {
   const inicio = evento.start.date ?? isoEnZona(instant(evento.start.dateTime,zona),zona);
@@ -761,19 +777,18 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     }
 
     async function obtenerEventosTodosLosCalendarios(startStr, endStr) {
-      let inicio = startStr
-        ? new Date(`${startStr.substring(0, 10)}T00:00:00`)
-        : new Date(Date.now() - 1 * 86400000);
-      let limite = endStr
-        ? new Date(`${endStr.substring(0, 10)}T23:59:59`)
-        : new Date(inicio.getTime() + (startStr ? 7 : 22) * 86400000);
+      const start = startStr?.slice(0,10) || new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'});
+      const end = endStr?.slice(0,10) || moverFechaCivil(start,accion === 'leer_tareas' && !startStr ? 20 : 6);
+      // Google timeMax is exclusive. Offset changes at DST boundaries.
+      const inicio = new Date(instant(start));
+      const limite = new Date(instant(moverFechaCivil(end,1)));
 
       const resumenCalendarios = Object.create(null);
 
       await Promise.all(
         calendarios.map(async (cal) => {
           const etiquetaCal = nombreCalendario(cal);
-          const range = {timeMin:inicio.toISOString(),timeMax:limite.toISOString()};
+          const range = {timeMin:inicio.toISOString(),timeMax:limite.toISOString(),timeZone:'Europe/Madrid'};
           const path = `/calendars/${encodeURIComponent(cal.id)}/events`;
           let eventos;
           if (cal.accessRole === 'freeBusyReader') {
@@ -786,7 +801,9 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
               ...(contexto.soloContexto && {fields:'nextPageToken,items(summary,start,end,status,recurringEventId)'})});
           }
 
-          const lineas = eventos.filter(ev => ev.status !== 'cancelled' && ev.start && ev.end).map(ev => {
+          const lineas = eventos.filter(ev => ev.status !== 'cancelled' && ev.start && ev.end &&
+            (!contexto.agendaDirecta || (instant(ev.start.date ?? ev.start.dateTime) < limite &&
+              instant(ev.end.date ?? ev.end.dateTime) > inicio))).map(ev => {
             const esTodoElDia = Boolean(ev.start?.date);
             let horario = '';
             if (esTodoElDia) {
@@ -801,7 +818,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
               horario = `${fDia} ${hIni} a ${fFin}`;
             }
             const recTag = ev.recurringEventId ? ' 🔄(Recurrente)' : '';
-            const desc = ev.description ? ` [Notas: ${ev.description}]` : '';
+            const desc = ev.description && !contexto.agendaDirecta ? ` [Notas: ${ev.description}]` : '';
             return `${ev.summary || 'Sin título'}${recTag} -> ${horario}${desc}`;
           });
           (resumenCalendarios[etiquetaCal] ??= []).push(...lineas);
@@ -1061,6 +1078,7 @@ export async function ejecutarAccionGoogle(accion, args, googleTokenInicial, use
     if (accion === 'consultar_calendario') {
       return {
         ok: true,
+        ...(contexto.agendaDirecta && {periodo:{desde:args.start_date,hasta:args.end_date}}),
         _newGoogleAccessToken: tokenRenovadoEnEstaLlamada,
         calendarios_disponibles: calendarios.map(nombreCalendario),
         calendarios_editables: nombresEditables,

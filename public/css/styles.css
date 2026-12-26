@@ -85,7 +85,7 @@ input, textarea { font-size: 16px; }
 }
 .btn-secondary, .plan-actions button + button, .mem-delete-btn { border: var(--line); }
 .btn-primary, .plan-actions button, .msg-edit-actions button, .assistant > .msg-edit-save { padding: var(--sm) var(--lg); }
-.icon-top-btn, .action-circle-btn, .doc-action-btn, .mini-icon-btn, .msg-tts-btn {
+.icon-top-btn, .action-circle-btn, .doc-action-btn, .mini-icon-btn, .msg-tts-btn, .msg-copy-btn {
     color: var(--text-muted);
     border: 1px solid transparent;
 }
@@ -100,7 +100,7 @@ header { padding-top: env(safe-area-inset-top); border-bottom: var(--line); back
 }
 .header-inner { justify-content: space-between; padding-block: var(--md); }
 .brand { gap: 10px; white-space: nowrap; font: 600 15px/1.2 var(--mono); color: var(--text-strong); letter-spacing: .075em; }
-.status-dot, .receipt-dot, .msg-provider-dot, .memory-saved-pill .dot {
+.status-dot, .receipt-dot, .memory-saved-pill .dot {
     display: inline-block;
     flex: none;
     width: 8px;
@@ -203,8 +203,10 @@ header { padding-top: env(safe-area-inset-top); border-bottom: var(--line); back
     line-height: 1.55;
 }
 .msg-user-text { min-width: 0; }
-.msg-user-bar, .msg-tts-bar, .msg-provider-tag, .msg-edit-actions { display: flex; align-items: center; }
-.msg-edit-btn { opacity: .65; }
+.msg-user-bar, .msg-tts-bar, .msg-edit-actions { display: flex; align-items: center; }
+.msg-edit-btn, .user .msg-copy-btn { opacity: .75; color: inherit; }
+.mem-history { margin-top: var(--md); color: var(--text-muted); font-size: 13px; }
+.mem-history summary { cursor: pointer; padding: 8px 0; }
 .msg-edit-btn svg, .msg-tts-btn svg, .mini-icon-btn svg { width: 16px; height: 16px; }
 .user.editing { width: 100%; display: block; padding: var(--md); }
 .msg-edit-textarea { display: block; width: 100%; line-height: 1.5; resize: none; }
@@ -212,11 +214,8 @@ header { padding-top: env(safe-area-inset-top); border-bottom: var(--line); back
 .msg-edit-save { color: var(--inverse); background: var(--on-inverse); }
 .user button:focus-visible { outline-color: currentColor; }
 .assistant > .msg-edit-save { display: flex; margin-top: var(--md); border: var(--line); }
-.msg-tts-bar { gap: var(--sm); margin: var(--sm) -8px -10px 0; }
-.msg-tts-btn { margin-left: auto; }
-.msg-provider-tag, .memory-saved-pill { gap: 6px; color: var(--text-muted); font: var(--label); letter-spacing: .06em; }
-.msg-provider-dot { background: currentColor; width: 6px; height: 6px; }
-.is-local .msg-provider-dot { background: transparent; border: 1px solid; }
+.msg-tts-bar { justify-content: flex-end; gap: var(--xs); margin: var(--sm) -8px -10px 0; }
+.memory-saved-pill { gap: 6px; color: var(--text-muted); font: var(--label); letter-spacing: .06em; }
 .memory-saved-pill { display: inline-flex; align-items: center; }
 
 .assistant > p + p, .assistant > pre, .assistant > pre + p, .msg-list-item + p, p + .msg-list-item { margin-top: .8em; }
@@ -528,7 +527,7 @@ header { padding-top: env(safe-area-inset-top); border-bottom: var(--line); back
 .doc-quote { border-left: 2px solid var(--border-strong); padding-left: var(--md); color: var(--text-muted); }
 
 @media (hover: hover) {
-    :where(.icon-top-btn, .action-circle-btn, .doc-action-btn, .receipts-summary, .chip, .chip-action, .btn-secondary, .msg-tts-btn, .mini-icon-btn, .icon-option-btn, .icon-picker-trigger, .mem-back-btn, .plan-actions button + button):hover:not(:disabled),
+    :where(.icon-top-btn, .action-circle-btn, .doc-action-btn, .receipts-summary, .chip, .chip-action, .btn-secondary, .msg-tts-btn, .msg-copy-btn, .mini-icon-btn, .icon-option-btn, .icon-picker-trigger, .mem-back-btn, .plan-actions button + button):hover:not(:disabled),
     .mem-row:hover, .receipt-chip.clickable:hover { background-color: var(--bg-hover); color: var(--text-strong); }
     :is(.btn-primary, .google-btn, #planMode, .plan-actions button:first-child, .mem-edit-send, .send-btn,
         .msg-edit-save, .listening .action-circle-btn):not(:disabled):hover { filter: brightness(.9); }

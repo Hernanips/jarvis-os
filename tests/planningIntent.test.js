@@ -18,6 +18,11 @@ test('consultas y acciones puntuales conservan la ruta rápida', () => {
   }
 })
 
+test('una lista explícita de varios encargos se revisa incluso sin fechas', () => {
+  assert.equal(pidePlanificacion('Tengo estas tareas: 1) Revisar el plano 2) Comprar folios 3) Llamar a Pablo'),true)
+  assert.equal(pidePlanificacion('Qué tareas tengo de estas 20 cosas: 1) Viajes 2) Prácticas 3) Compras'),false)
+})
+
 test('las órdenes de reprogramar citas usan la edición de Calendar', () => {
   for (const text of ['Mueve la quedada con los de clase al jueves','Cambia la quedada al día 20',
     'Pasa Dentista a las 19:00','Reprograma la reunión para mañana']) {

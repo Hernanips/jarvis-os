@@ -1,3 +1,5 @@
+import {inventory} from './planInventory.js'
+
 function normalizarPeticion(message) {
   return message.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
     .replace(/^[\s¿¡]+/, '').replace(/^(?:oye[, ]+)?(?:jarvis[, ]+)?(?:por favor[, ]+)?/, '').trim()
@@ -55,7 +57,12 @@ export function pidePlanificacion(message) {
   if (/^(?:(?:re)?planific(?:a|ar|ame|arme|es)|(?:re)?organiz(?:a|ar|ame|arme|es)|reprogram(?:a|ar|ame|arme|es)|repart(?:e|ir|eme|irme|as)|distribu(?:ye|ir|yeme|yas))\b/.test(request) ||
       /^(?:hazme|preparame|prepara|quiero|necesito) (?:un |el )?plan\b/.test(request)) return true
 
-  // An unstructured dictation needs both distinct work items and timing evidence.
+  // An explicit checklist is already enough to justify a preview.
+  if (/\b(?:tareas|cosas|encargos)\b/.test(request) && /\b(?:crea|anade|apunta|tengo|necesito|quiero)\b/.test(request)) {
+    const {entries,expected} = inventory(request)
+    if (entries.length >= 3 || (expected && request.includes(':'))) return true
+  }
+  // Other dictations need distinct work items and timing evidence.
   const clauses = request.split(/[,;.!?\n]+|\s+(?:y|tambien|despues|luego)\s+/)
   const jobs = clauses.filter(c => /\b(?:estudiar|repasar|preparar|terminar|comprar|entregar|hacer|ir a|escribir|dibujar|revisar|practicar|leer)\b/.test(c) ||
     /\b(?:tema|trabajo|lamina|ejercicio|examen|practica|entrega)\b/.test(c))

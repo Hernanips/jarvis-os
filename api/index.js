@@ -1,4 +1,5 @@
 import { supabase } from '../src/config/clients.js';
+import { memoryView, reportedCompletions } from '../src/services/memoryLifecycle.js';
 import { columnasMemoria, compactMemory, durableFacts, implicitStatement, publicMemoryText, readTurnMemory, saveTurnMemory, withMemory } from '../src/services/persistentMemory.js';
 import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta, mensajeErrorUsuario } from '../src/services/executor.js';
@@ -10,7 +11,7 @@ import { pideAccionCalendario, pideCrearEvento, pideEditarEvento, pidePlanificac
 import { progresoDirecto } from '../src/services/taskProgress.js';
 import { registrarProgreso } from '../src/services/planningWorkflow.js';
 import { crearGoogleTasksAdapter } from '../src/services/googleTasksAdapter.js';
-import { borradorEventoNuevo, ejecutarAccionGoogle, esAclaracionCrearEvento, esRespuestaEventoPendiente, pistasEdicionEvento } from '../src/services/googleApi.js';
+import { borradorEventoNuevo, consultaAgenda, ejecutarAccionGoogle, esAclaracionCrearEvento, esRespuestaEventoPendiente, pistasEdicionEvento } from '../src/services/googleApi.js';
 import { ambitoAgenda, entidadReciente, pideModificarEntidad, resolverContinuacion, ultimoTurno } from '../src/services/quickContext.js';
 import { confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, responderConversacion, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
 import {
@@ -124,6 +125,13 @@ async function guardarTurnoRapido(userId, message, reply) {
 
 function leerMemorias(userId) {
   return supabase.from('user_memories').select(columnasMemoria).eq('user_id',userId).order('updated_at',{ascending:false});
+}
+
+function memoriasParaPanel(rows) {
+  return rows.map(row => {
+    const view = memoryView(row);
+    return view.history.length ? {...row,view} : row;
+  });
 }
 
 async function reservarGroq(amount) {
@@ -475,14 +483,18 @@ export default async function handler(req, res) {
       const messageForMemory = body.mode === 'plan_preview' ? body.mensaje ?? body.message :
         chat && !memoriaChat ? body.message : '';
       const facts = durableFacts(messageForMemory);
+      const completed = chat && !memoriaChat ? reportedCompletions(body.message) : [];
       const statement = chat && !facts.length ? implicitStatement(messageForMemory) : null;
       // One snapshot per authenticated request, shared by every model step and the final write.
       let snapshot;
       const memoria = () => snapshot ??= readTurnMemory(supabase,userId);
       async function responder(data) {
-        if (facts.length && !data.error) {
-          const receipts = await saveTurnMemory(supabase,userId,await memoria(),facts);
+        if ((facts.length || completed.length) && !data.error) {
+          const receipts = await saveTurnMemory(supabase,userId,await memoria(),facts,{completed});
           if (receipts?.length) data = {...data,memoryUpdated:true,actions:[...(data.actions ?? []),...receipts]};
+        }
+        if (snapshot && (await snapshot) === null) {
+          data = {...data,memoryWarning:'No he podido leer tu memoria en este turno. Revisa las preferencias y los horarios.'};
         }
         return res.status(200).json(data);
       }
@@ -503,7 +515,9 @@ export default async function handler(req, res) {
       const declaracion = chat && Boolean(facts.length || statement) && !redistribuir && !pidePlanificacion(body.message);
       const conversacion = (abierta || declaracion) && !continuacion && !memoriaChat && !accionCalendario && !analizarNota && !receta;
       const ambito = chat && !continuacion && !conversacion && ambitoAgenda(body.message);
-      const lecturaDirigida = continuacion || conversacion || ambito || analizarNota || receta || tipoReferencia;
+      const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
+      const agendaDirecta = chat && !continuacion && consultaAgenda(body.message,today);
+      const lecturaDirigida = continuacion || conversacion || agendaDirecta || ambito || analizarNota || receta || tipoReferencia;
       const consultaStrava = !body.mode && !body.syncTokenOnly && !memoriaChat && !accionCalendario && !lecturaDirigida && detectarConsultaStrava(body.message);
       const directo = avances && !lecturaDirigida && !consultaStrava && !accionCalendario;
       const mode = (redistribuir && !accionCalendario) || (chat && !directo && !consultaStrava && !memoriaChat && !lecturaDirigida && pidePlanificacion(body.message))
@@ -533,7 +547,7 @@ export default async function handler(req, res) {
       if (body.mode === 'list_memories') {
         const {data:mems,error} = await leerMemorias(userId);
         if (error) return res.status(503).json({error:'No se pudieron leer las memorias en Supabase.'});
-        return res.status(200).json({memories:mems || []});
+        return res.status(200).json({memories:memoriasParaPanel(mems || [])});
       }
 
       if (body.mode === 'delete_memory') {
@@ -553,7 +567,7 @@ export default async function handler(req, res) {
           res.status(status).json({error});
         if (memoriaChat) return res.status(200).json({reply,provider,actions:[],docs:[]});
         const {data:memories,error:errorLectura} = await leerMemorias(userId);
-        return res.status(200).json({ok:true,reply,provider,memories:memories ?? undefined,
+        return res.status(200).json({ok:true,reply,provider,memories:memories ? memoriasParaPanel(memories) : undefined,
           aviso:errorLectura ? 'El cambio se guardó, pero no se pudo recargar la memoria.' : undefined});
       }
 
@@ -575,7 +589,23 @@ export default async function handler(req, res) {
         const deps = crearGoogleTasksAdapter({userId,supabaseClient:supabase,accessToken:googleToken,refreshToken:googleRefreshToken});
         const {reply,actions} = await registrarProgreso(userId,avances,deps);
         const turnCreatedAt = await guardarTurnoRapido(userId,body.message,reply);
-        return res.status(200).json({reply,actions,docs:[],turnCreatedAt,provider:'formateador'});
+        return responder({reply,actions,docs:[],turnCreatedAt,provider:'formateador'});
+      }
+
+      if (chat && /^(?:vale )?(?:ya )?(?:lo tengo todo|tengo todo esto|esta todo) (?:entregado|terminado|enviado)$/.test(claveMemoria(body.message))) {
+        return res.status(200).json({reply:'¿Qué entregas has terminado? Dime los títulos o códigos para actualizar solo esas.',actions:[],docs:[]});
+      }
+
+      // A standalone delivery report is a statement, not an instruction to
+      // mutate an unrelated Google task or list the entire agenda.
+      if (completed.length && !facts.length && !accionCalendario && !lecturaDirigida &&
+          !/[,;\n]|[.!]\s+\S/.test(body.message)) {
+        const actions = await saveTurnMemory(supabase,userId,await memoria(),[],{completed});
+        const reply = actions.length ? 'He pasado la entrega de '+completed[0].toUpperCase()+' al historial de memoria.' :
+          'No he podido confirmar un cambio en la memoria. Puedes revisar la entrega en el panel. Tus tareas siguen igual.';
+        const turnCreatedAt = await guardarTurnoRapido(userId,body.message,reply);
+        return res.status(200).json({reply,actions,docs:[],turnCreatedAt,provider:'formateador',
+          ...(actions.length > 0 && {memoryUpdated:true})});
       }
 
       if (consultaStrava) {
@@ -593,7 +623,7 @@ export default async function handler(req, res) {
         if (suggestion) facts.push(suggestion);
         return responder(respuesta);
       }
-      if (!localChat || continuacion || ambito) {
+      if (!localChat || continuacion || ambito || agendaDirecta) {
         const mensajeActual = body.message;
         if (typeof mensajeActual !== 'string' || !mensajeActual.trim()) return res.status(400).json({error:'Falta el mensaje.'});
         const pendiente = !body.mode && !lecturaDirigida && !accionCalendario &&
@@ -631,14 +661,13 @@ export default async function handler(req, res) {
           declaraciones = assistantTools[0].functionDeclarations.filter(f => f.name === accion);
         }
         else declaraciones = declaraciones.filter(f => !/memoria|_lote$|limpiar_completadas|borrar_lista/.test(f.name));
-        const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
         const accionSobreTareas = referencia?.tipo === 'tarea' || (declaraciones.some(f => f.name === 'borrar_tarea') &&
           /\b(?:borr|elimin|quit|suprim|tach|marc|complet|edit|cambi|muev|mov|cre|anad|añad|agreg)\p{L}*\b/iu.test(message) &&
           /\b(?:tareas?|subtareas?|listas?|sketchbook|upv|tach\p{L}*|pendientes?|atrasad[ao]s?)\b/iu.test(message));
         const [catalogo,memorias] = await Promise.all([
           peticionCalendario ? ejecutarHerramienta('listar_calendarios_google',{},userId,googleToken,googleRefreshToken) :
             accionSobreTareas && !notaSeleccionada ? ejecutarHerramienta('listar_listas_tasks',{},userId,googleToken,googleRefreshToken) : null,
-          memoria(),
+          agendaDirecta ? [] : memoria(),
         ]);
         if (peticionCalendario && !catalogo?.ok) return res.status(200).json({reply:catalogo?.error || 'No pude consultar los calendarios de Google.',actions:[],docs:[]});
         const borradorEvento = peticionEventoNuevo ? borradorEventoNuevo(message,catalogo.nombresEditables) : null;
@@ -646,7 +675,7 @@ export default async function handler(req, res) {
           const turnCreatedAt = await guardarTurnoRapido(userId,message,borradorEvento.pregunta);
           return res.status(200).json({reply:borradorEvento.pregunta,actions:[],docs:[],provider:'formateador',turnCreatedAt});
         }
-        const directa = continuacion?.call ?? (ambito ? {name:'consultar_estado_dia',args:{}} : null);
+        const directa = continuacion?.call ?? (agendaDirecta || (ambito ? {name:'consultar_estado_dia',args:{}} : null));
         const memory = compactMemory(memorias ?? [],mensajeActual);
         const {call,text,provider} = directa ? {call:directa} : notaSeleccionada ? {call:{name:'leer_nota_drive',args:notaSeleccionada}} :
           await elegirAccionRapida(message,[{functionDeclarations:declaraciones}],today,
@@ -686,6 +715,7 @@ export default async function handler(req, res) {
           catalogo?._newGoogleAccessToken || googleToken,googleRefreshToken,
           {mensaje:continuacion?.mensaje ?? message,listas:catalogo?.listas,calendarios:catalogo?.calendarios,borradorEvento,editarEvento,
             reciboEventoReciente:turno?.respuesta,eventoExacto:continuacion?.referencia.tipo === 'evento' ? referencia : null,ambito,
+            agendaDirecta:Boolean(agendaDirecta),soloContexto:Boolean(agendaDirecta),
             notaExacta:!receta && (analizarNota || consultarNotaAnterior || referencia?.tipo === 'nota'),tareaExacta:referencia?.tipo === 'tarea'}) : null;
         const actions = result ? extraerRecibos(call.name,args,result) : [];
         const docs = result?._docPreview ? [result._docPreview] : [];

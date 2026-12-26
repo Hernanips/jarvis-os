@@ -1,50 +1,52 @@
 # Jarvis OS
 
-PWA y dashboard de integración personal orientado a la automatización de flujos de trabajo, gestión de hábitos y centralización de métricas en un único punto de control.
+Asistente personal en español para organizar tareas y consultar la agenda por texto o voz. Es una aplicación web instalable en el móvil y en escritorio. La interfaz está escrita en JavaScript, HTML y CSS, con una API en Node.js desplegable en Vercel.
 
-El proyecto está diseñado bajo una arquitectura serverless centrada en **seguridad por capas (RLS), rendimiento ligero y una estética visual técnica y minimalista**.
+## De un dictado a un plan que puedes revisar
 
----
+> Tengo que preparar tres láminas de Color y repasar Historia. El lunes por la tarde tengo clase. Organízamelo antes del miércoles.
 
-## 📌 Descripción
+Jarvis consulta las tareas y el calendario, recupera preferencias relevantes y prepara una propuesta por días. Puedes ver qué se crearía o cambiaría, comprobar las duraciones estimadas y descartar el plan. Si falta tiempo, el planificador muestra el conflicto.
 
-Jarvis OS surge de la necesidad de unificar datos dispersos en múltiples plataformas cotidianas (tareas, calendarios, entrenamiento y descanso) sin depender de aplicaciones de terceros cerradas.
+```mermaid
+flowchart TD
+    PWA[Chat y dictado] --> API[API de Node.js]
+    API --> S[Estado de Google Tasks y Calendar]
+    API --> M[Memoria de Supabase]
+    S --> E[Extracción con contexto mínimo]
+    M --> E
+    E --> V[Verificación de encargos y cantidades]
+    V --> P[Planificador en JavaScript]
+    P --> C[Propuesta para revisar]
+    C -->|Confirmar| A[Aplicar el plan firmado]
+    A --> G[Google Tasks y tasks_state]
+```
 
-Funciona como un centro de mando personal que combina llamadas a APIs de terceros, persistencia relacional en tiempo real y componentes visuales interactivos.
+- **Interpretación.** Gemini, Groq u Ollama convierten el mensaje en datos estructurados. [La comprobación de inventario](src/services/planInventory.js) contrasta las listas identificables y sus cantidades. Una discrepancia puede activar el proveedor de respaldo. Si persiste, la propuesta queda pendiente de aclaración.
+- **Planificación.** [El motor](src/services/planner.js) calcula los huecos en la zona horaria de Madrid y respeta dependencias, clases y fechas límite. El modelo no elige los huecos.
+- **Confirmación.** La [vista previa](src/services/planningApi.js) puede actualizar el estado local al leer Google. Las escrituras del plan en Google Tasks requieren una propuesta firmada, vinculada al usuario y vigente durante 30 minutos. Las acciones individuales explícitas tienen su propio flujo.
+- **Memoria.** [El backend](src/services/persistentMemory.js) selecciona datos relevantes por turno. El panel permite revisar y editar los recuerdos. Las fechas académicas pasadas se apartan del contexto activo. Una fecha vencida por sí sola no acredita una entrega.
 
----
+## Otras consultas
 
-## 🛠️ Tecnologías y Arquitectura
+- Agenda de Google Calendar, listas de Google Tasks y notas de Drive.
+- Nutrición y peso registrados en Supabase.
+- Resúmenes y comparativas de Strava calculados en Node.js. Los datos de su API se mantienen fuera de los modelos.
+- Transcripción por Groq o Whisper local. El flujo en la nube puede funcionar con el PC apagado.
 
-- **Frontend:** React / TypeScript (PWA instalable)
-- **Estilos:** Tailwind CSS (tema oscuro técnico inspirado en diseño minimalista)
-- **Backend & Auth:** Supabase (PostgreSQL) con políticas estrictas de **Row Level Security (RLS)**
-- **Despliegue & Edge:** Vercel (CI/CD continuo)
-- **Integraciones externas:**
-  - Google Tasks API & Google Calendar API (gestión de agenda y compromisos)
-  - Strava API & Garmin Connect (seguimiento de sesiones de running/ciclismo y métricas biométricas)
-  - Integración de hábitos y descanso
+## Comprobar el proyecto
 
----
+Con Node.js 22 y npm, instala las dependencias y ejecuta la suite desde la raíz.
 
-## ⚙️ Decisiones de Diseño y Desarrollo
+```sh
+npm ci
+node --test
+```
 
-- **Seguridad y privacidad por diseño:** Acceso aislado por usuario mediante UUID vinculado a Auth en Supabase. Credenciales y tokens OAuth gestionados estrictamente en variables de entorno seguras.
-- **Enfoque PWA:** Experiencia fluida en móvil y escritorio sin sobrecarga de frameworks nativos pesados.
-- **Visualización de datos activa:** Componentes interactivos optimizados para consulta rápida de estado diario sin fricción.
-- **Arquitectura desacoplada:** Servicios independientes por cada proveedor de API para aislar fallos de conexión y renovar tokens de forma transparente.
+Las pruebas usan respuestas simuladas de proveedores y servicios externos. Cubren, entre otros casos, un dictado de veinte encargos, cantidades incorrectas, cambios de hora en Madrid y la conservación de datos al editar la memoria. Una prueba con respuestas simuladas no mide la precisión de un modelo en producción.
 
----
+Para desplegar una instancia se necesitan las integraciones de Google OAuth, Supabase y los proveedores elegidos. [Las migraciones](supabase/migrations/) amplían una base existente y requieren revisión manual. El repositorio todavía no incluye la creación completa de las tablas originales de memoria, chat, nutrición y credenciales.
 
-## 🎯 Qué demuestra este proyecto
+## Licencia
 
-- Integración y consumo de APIs REST con flujos de autenticación OAuth2.
-- Modelado relacional en PostgreSQL y control granular de permisos con RLS.
-- Arquitectura frontend mantenible con tipado estricto en TypeScript.
-- Desarrollo orientado a producto personal funcional en producción continua.
-
----
-
-## 📄 Licencia
-
-Este proyecto se publica bajo la licencia **MIT**.
+[MIT](LICENSE).

@@ -3,6 +3,7 @@ import { llamarOllamaLocal, transcribirAudioLocal } from './localLlm.js'
 import { contextoChatStrava, resumirConsultaStrava } from './stravaInsights.js'
 import { agendaRelevante, memoriaRelevante } from './conversation.js'
 import { pideRedistribucion } from './planningIntent.js'
+import { inventory, inventoryIssues } from './planInventory.js'
 import { classifiedStatement, compactMemory as turnFacts, safeMemoryRows, withMemory, privateMessage } from './persistentMemory.js'
 
 const instruction = [
@@ -195,7 +196,7 @@ function preparePlanContext(raw) {
   const redistribute = pideRedistribucion(mensaje)
   const today = isInstant(raw.now) && new Date(raw.now).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'})
   const yesterday = today && new Date(Date.parse(today) - 86400000).toISOString().slice(0,10)
-  const rows = safeMemoryRows(raw.memorias)
+  const rows = safeMemoryRows(raw.memorias,today || undefined)
   const facts = memoryForPlan(rows,terms)
   // Keep the structured calendar/assignment references separate from first-person preferences.
   const memoriaPlanificacion = compactMemory(facts.filter(line =>
@@ -233,7 +234,8 @@ function preparePlanContext(raw) {
     group.quantity++
     groups.set(key,group)
   }
-  const visible = pendientes.sort((a,b) => b.score - a.score).slice(0,12)
+  const source = inventory(mensaje)
+  const visible = pendientes.sort((a,b) => b.score - a.score).slice(0,source.large ? 32 : 12)
   const context = {
     mensaje, now: isInstant(raw.now) ? raw.now : null,
     tablaCalendario: calendarDates(raw.tablaCalendario),
@@ -248,7 +250,7 @@ function preparePlanContext(raw) {
     config: limits,
   }
   const pendingIds = new Map(visible.map((row,i) => ['p'+(i+1),row.id]))
-  return {context,pendingIds}
+  return {context,pendingIds,source}
 }
 
 /** Project only facts and task labels useful to the current plan. */
@@ -565,7 +567,7 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
     if (!moves.get(task.id) || task.estimated_minutes_per_unit || (task.start && task.end)) return task
     return {...task, estimated_minutes_per_unit:estimateMinutes(cleanText(task.title ?? task.titulo)), estimated:true}
   })
-  return {existingTasks:tasks,newItems:groupSketchbookPages(newItems,refs.allocate),replanTaskIds,replanDates,
+  return {existingTasks:tasks,newItems:groupSketchbookPages(newItems,refs.allocate),inventoryItems:newItems,replanTaskIds,replanDates,
     dudas_criticas,schedule:normalizeSchedule(parsed.restricciones)}
 }
 
@@ -655,7 +657,7 @@ function prepareGroq(config, context) {
   let format = groqStrictModels.has(config.model) ? 'schema' : 'object'
   const room = () => 7999 - groqPromptBound(groqBody({...config,format},payload))
   // Select a format before attempting/reserving the request.
-  if (format === 'schema' && room() < groqMaxTokens) format = 'object'
+  if (format === 'schema' && room() < config.outputTokens) format = 'object'
   while (config.memory.length > 1 && room() < groqMinTokens) config.memory.pop()
   // Leave the dictation intact. Trim trailing, lower-ranked context first.
   for (const key of ['ocupacion','gruposPendientes','listasGoogle','memoriaPlanificacion','tareasPendientes']) {
@@ -669,7 +671,7 @@ function prepareGroq(config, context) {
 }
 
 function groqBody(config, payload) {
-  const body = {model:config.model,max_completion_tokens:groqMaxTokens,
+  const body = {model:config.model,max_completion_tokens:config.outputTokens,
     messages:[{role:'system',content:withMemory(instruction,config.memory)},{role:'user',content:payload}]}
   if (config.format === 'schema') {
     body.response_format = {type:'json_schema',json_schema:{name:'planificacion',strict:true,schema:planSchema}}
@@ -680,7 +682,7 @@ function groqBody(config, payload) {
 
 async function reservePlanTokens(body, config, deps, signal) {
   const prompt = groqPromptBound(body)
-  body.max_completion_tokens = Math.min(groqMaxTokens,7999 - prompt)
+  body.max_completion_tokens = Math.min(config.outputTokens,7999 - prompt)
   if (body.max_completion_tokens < groqMinTokens) {
     throw fault('HTTP_413',true,'El dictado supera el presupuesto de Groq incluso con el contexto reducido.')
   }
@@ -801,24 +803,31 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     issues.push(...configs.gemini.issues, ...configs.groq.issues)
     return {error:{code:'INVALID_CONFIGURATION', attempts, detail:issues.join('. ') + '.'}}
   }
-  const geminiTimeout = configuredTimeout(env.GEMINI_PLAN_TIMEOUT_MS,20_000,60_000)
-  const liteTimeout = configuredTimeout(env.GEMINI_LITE_PLAN_TIMEOUT_MS,15_000)
   let project
   try { project = preparePlanContext({...contexto, mensaje}) } catch { return error('INVALID_CONTEXT') }
-  const {pendingIds,context:minimal} = project
+  const {pendingIds,context:minimal,source} = project
   if (!minimal.now || !minimal.mensaje) return error('INVALID_CONTEXT')
   const {busyBlocks} = minimal
   const promptContext = extractionContext(minimal)
+  const geminiTimeout = configuredTimeout(env.GEMINI_PLAN_TIMEOUT_MS,source.complex ? 55_000 : 20_000,60_000)
+  const liteTimeout = configuredTimeout(env.GEMINI_LITE_PLAN_TIMEOUT_MS,source.complex ? 40_000 : 15_000,60_000)
+  configs.groq.outputTokens = source.large ? 3584 : groqMaxTokens
+  if (source.expected || source.entries.length) {
+    promptContext.control = 'Comprueba cada encargo y conserva sus unidades. No multipliques la cantidad también en el título. Omite campos opcionales vacíos.'
+    if (source.expected) promptContext.tareasEsperadas = source.expected
+  }
   // Scheduling facts are already in the projected JSON. Share the remaining facts across retries.
-  const memory = turnFacts(contexto.memorias ?? [],mensaje,{exclude:minimal.memoriaPlanificacion,bytes:480})
+  const today = new Date(minimal.now).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'})
+  const memory = turnFacts(contexto.memorias ?? [],mensaje,{exclude:minimal.memoriaPlanificacion,bytes:480,today})
   for (const config of [...Object.values(configs),geminiLite]) config.memory = [...memory]
   const payload = compactJson(promptContext)
   const groq = prepareGroq(configs.groq,promptContext)
   const groqIds = new Map([...pendingIds].slice(0,groq.visibleCount))
   const existingTasks = contexto.existingTasks ?? []
   configs.groq.format = groq.format
-  const queue = selected.map((provider, i) => provider === 'gemini' && i ? geminiLite : configs[provider])
+  const queue = selected.map((provider, i) => provider === 'gemini' && i && !source.complex ? geminiLite : configs[provider])
   const triedProviders = new Set()
+  let incomplete
   for (let i = 0; i < queue.length; i++) {
     const config = queue[i]
     const {provider} = config
@@ -831,9 +840,9 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     const metrics = {provider,model:config.model,promptChars:prompt.length,estimatedPromptTokens:Math.ceil(Buffer.byteLength(prompt)/3),
       result:'OK'}
     try {
-      const deadline = deps.timeoutMs ?? (provider === 'gemini' ? (config.lite ? liteTimeout : geminiTimeout) : 30_000)
+      const deadline = deps.timeoutMs ?? (provider === 'gemini' ? (config.lite ? liteTimeout : geminiTimeout) : source.complex ? 45_000 : 30_000)
       const raw = await timedRequest(config,input,deps,deadline,remaining)
-      const {schedule, ...extraction} = normalize(parsePlan(raw,config.format === 'text'),existingTasks,minimal.mensaje,provider === 'groq' ? groqIds : pendingIds)
+      const {schedule,inventoryItems,...extraction} = normalize(parsePlan(raw,config.format === 'text'),existingTasks,minimal.mensaje,provider === 'groq' ? groqIds : pendingIds)
       const planConfig = {...minimal.config}
       if (schedule.excludedWeekdays.length) {
         planConfig.excludedWeekdays = [...new Set([...(planConfig.excludedWeekdays ?? []),...schedule.excludedWeekdays])]
@@ -841,7 +850,13 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
       if (schedule.weeklyBusy.length) {
         planConfig.weeklyBusy = normalizeSchedule({weeklyBusy:[...(planConfig.weeklyBusy ?? []),...schedule.weeklyBusy]}).weeklyBusy
       }
-      return {now:minimal.now,busyBlocks,config:planConfig,...extraction,providerUsed:provider}
+      const plan = {now:minimal.now,busyBlocks,config:planConfig,...extraction,providerUsed:provider}
+      const issues = inventoryIssues(source,plan,inventoryItems)
+      if (!issues.length) return plan
+      metrics.result = 'INCOMPLETE_PLAN'
+      incomplete = {...plan,dudas_criticas:issues}
+      // Retry from the original message with the other configured provider.
+      // Do not feed an incomplete extraction back as if it were user input.
     } catch (cause) {
       const failure = cause?.[safeFault] ? cause : fault('INVALID_RESPONSE',true,'No se pudo interpretar la respuesta del proveedor.')
       metrics.result = failure.code
@@ -867,7 +882,7 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
       console.info('[plan_preview] extracción',{...metrics,durationMs:Math.round(performance.now()-started)})
     }
   }
-  return error('EXTRACTION_FAILED')
+  return incomplete ?? error('EXTRACTION_FAILED')
 }
 
 // The selector sees only the current turn. Reading results are summarized separately.
@@ -1041,9 +1056,9 @@ function datoConversacion(value) {
 
 export async function responderConversacion(message, {hoy,fuentes,memorias,google,comidas}, deps = {}) {
   const contexto = {}
-  const priority = memoriaRelevante(safeMemoryRows(memorias),fuentes,datoConversacion)
+  const priority = memoriaRelevante(safeMemoryRows(memorias,hoy),fuentes,datoConversacion)
   const topical = fuentes.deporte || fuentes.comidas || fuentes.pendientes || fuentes.calendario
-  const memory = turnFacts(memorias ?? [],message,{priority,topical})
+  const memory = turnFacts(memorias ?? [],message,{priority,topical,today:hoy})
   if (google?.ok) {
     const {agenda,pendientes} = agendaRelevante(google,fuentes,hoy,datoConversacion)
     if (agenda.length) contexto.proximosEventos = agenda
@@ -1086,7 +1101,7 @@ export async function responderConversacion(message, {hoy,fuentes,memorias,googl
       const reply = conversationalText(text)
       if (reply) return answer(reply,'local')
     } else {
-      const {text,provider} = await consultaRapida(system,prompt,{timeoutMs:15000,...deps,conversacion:true,memory})
+      const {text,provider} = await consultaRapida(system,prompt,{timeoutMs:pregunta.length >= 900 ? 45000 : 15000,...deps,conversacion:true,memory})
       return answer(text,provider)
     }
   } catch { /* No se muestran errores de proveedores ni resultados de herramientas. */ }
@@ -1144,15 +1159,24 @@ function lecturaEnTexto(tool, result, question, today, visibles, ambito) {
     for (const [calendar,rows] of Object.entries(result.eventos_calendario ?? result.eventos_por_calendario ?? {})) {
       for (const row of rows) {
         const [event] = row.split(' [Notas:', 1)
-        if (onlyToday && !event.includes(' -> ' + today)) continue
+        if (onlyToday && !result.periodo && !event.includes(' -> ' + today)) continue
         const parts = /^(.+?)(?: 🔄\(Recurrente\))? -> (\d{4}-\d\d-\d\d) \([^)]+\) (?:(\d\d:\d\d) a \d\d:\d\d|\(Todo el día\))$/.exec(event)
         if (nextWeek && (!parts || parts[2] < (includePending ? today : from) || parts[2] > through)) continue
-        events.push(shortLabel(event.replace(' -> ', ' · ')) + ' · ' + shortLabel(calendar))
+        events.push({date:parts?.[2] ?? '',time:parts?.[3] ?? '',
+          text:shortLabel(event.replace(' -> ', ' · ')) + ' · ' + shortLabel(calendar)})
         visibles.push(parts && {tipo:'evento',titulo:parts[1],calendario:calendar,fecha:parts[2],hora:parts[3]})
       }
     }
-    section(onlyToday ? 'En tu calendario de hoy:' : 'En tu calendario:', events)
-    if (!events.length) sections.push(onlyToday ? 'Hoy no tienes eventos en el calendario.' : 'No aparecen eventos en el intervalo consultado.')
+    events.sort((a,b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time) || a.text.localeCompare(b.text,'es'))
+    let label = onlyToday ? 'En tu calendario de hoy' : 'En tu calendario'
+    if (result.periodo && !onlyToday) {
+      const day = date => new Date(date+'T12:00:00Z').toLocaleDateString('es-ES',{timeZone:'Europe/Madrid',day:'numeric',month:'short'})
+      const {desde,hasta} = result.periodo
+      label = desde === hasta ? 'Agenda del '+day(desde) : 'Agenda del '+day(desde)+' al '+day(hasta)
+    }
+    section(label+':', events.map(row => row.text))
+    if (!events.length) sections.push(onlyToday ? 'Hoy no tienes eventos en el calendario.' :
+      result.periodo ? label + ' · Sin eventos.' : 'No aparecen eventos en el intervalo consultado.')
   } else if (tool === 'listar_notas_drive') {
     section('Notas disponibles:', (result.notas ?? []).map(n => shortLabel(n.titulo) + ' (' + shortLabel(n.carpeta) + ')'))
   } else if (tool === 'consultar_comidas') {

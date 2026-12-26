@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { completionChanges, memoryView } from './memoryLifecycle.js'
 
 export const columnasMemoria = 'id, category, kind, title, summary, details, fact, updated_at'
 const fold = value => String(value ?? '').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().trim()
@@ -33,30 +34,32 @@ function linesOf(row) {
 }
 
 // Project a copy before ranking. A private section must never leak through its title or fact fallback.
-export function safeMemoryRows(rows = []) {
+export function safeMemoryRows(rows = [], today) {
   return rows.flatMap(row => {
     if (!row || row.active === false || row.archived || row.source === 'strava') return []
     const label = [row.category,row.title].filter(Boolean).join(' ')
     if (label && !publicMemoryText(label)) return []
-    const details = linesOf(row).flatMap(line => String(line).split(/\r?\n/)).map(publicMemoryText).filter(Boolean)
+    const active = memoryView(row,today)
+    const details = [active.summary,...active.details].flatMap(line => line.split(/\r?\n/)).map(publicMemoryText).filter(Boolean)
     return details.length ? [{title:row.title,category:row.category,details}] : []
   })
 }
 
 // Called only with authenticated, user-authored memory, never tool results, assistant replies or history.
-export function compactMemory(rows, message, {priority = [], topical = false, exclude = [], bytes = 760} = {}) {
-  const terms = new Set(key(message).split(' ').filter(w => w.length >= 4 &&
+export function compactMemory(rows, message, {priority = [], topical = false, exclude = [], bytes = 760, today} = {}) {
+  const terms = new Set(key(message).split(' ').filter(w => (w.length >= 4 || /\d|^upv$|^te$/.test(w)) &&
     !['tengo','para','como','esta','quiero','sobre','puedo','hacer','desde','ahora','tiene'].includes(w)))
   const ranked = priority.map(text => ({text,score:10}))
-  for (const row of safeMemoryRows(rows)) {
+  for (const row of safeMemoryRows(rows,today)) {
     const topic = key(row.title || row.category)
     for (const text of row.details) {
       const plain = key(text)
       if (!plain || /^(?:inactivo|archivado|obsoleto|cancelado|caducado)\b/.test(plain)) continue
       const style = /\b(?:respuestas?|responde\w*|llamame|me llamo|idioma|tono|hablame)\b/.test(plain)
-      const related = (topic + ' ' + plain).split(' ').some(w => terms.has(w))
+      const hits = [...terms].filter(w => (' '+plain+' ').includes(' '+w+' ')).length
+      const related = hits || topic.split(' ').some(w => terms.has(w))
       if (topical && !style && !related) continue
-      const score = (related ? 5 : 0) + (style ? 3 : 0) + (/\b(?:prefiero|objetivo|evitar|rutina|horario)\b/.test(plain) ? 1 : 0)
+      const score = (hits ? 5 + Math.min(hits,4) : related ? 3 : 0) + (style ? 3 : 0) + (/\b(?:prefiero|objetivo|evitar|rutina|horario)\b/.test(plain) ? 1 : 0)
       ranked.push({text,score})
     }
   }
@@ -97,11 +100,18 @@ function execute(query, signal) {
   return query.abortSignal ? query.abortSignal(signal) : query
 }
 
-export function readTurnMemory(db,userId,timeoutMs = 1200) {
+export function readTurnMemory(db,userId,timeoutMs = 2500) {
   return bounded(timeoutMs,async signal => {
-    const query = db.from('user_memories').select(columnasMemoria).eq('user_id',userId).order('updated_at',{ascending:false})
-    const {data,error} = await execute(query.limit ? query.limit(80) : query,signal)
-    return !error && Array.isArray(data) ? data : null
+    const rows = []
+    const size = 200
+    for (;;) {
+      const query = db.from('user_memories').select(columnasMemoria).eq('user_id',userId).order('updated_at',{ascending:false})
+      const page = query.range ? query.order('id').range(rows.length,rows.length+size-1) : query.limit?.(size) ?? query
+      const {data,error} = await execute(page,signal)
+      if (error || !Array.isArray(data)) return null
+      rows.push(...data)
+      if (!query.range || data.length < size) return rows
+    }
   })
 }
 
@@ -147,7 +157,9 @@ function subject(text, known = false) {
     if (race) {
       const event = /\b(?:maraton|carrera|trail|triatlon|\d+ ?km?) (?:de |del )?([a-z]+)\b/.exec(text)?.[1]
       const place = event && !/^(?:sin|en|el|este|para|por|antes|con|sub)$/.test(event) ? '-' + event : ''
-      return ['objetivo-carrera' + place,'Objetivo de carrera']
+      const distance = /\b(?:media maraton|maraton|triatlon|trail|\d+ ?km?)\b/.exec(text)?.[0]
+      const raceId = distance ? '-' + slug(distance.replace(/(\d+) ?km?/,'$1k')) : ''
+      return ['objetivo-carrera' + raceId + place,'Objetivo de carrera']
     }
     return ['objetivo-' + routineTopic(text),'Objetivo personal']
   }
@@ -224,7 +236,7 @@ function merge(rows, fact, userId) {
   const canonical = line => key(line).replace(/^(?:a partir de ahora|desde ahora|ahora|en adelante) /,'')
   const same = line => canonical(line) === canonical(fact.text)
   if (rows.some(row => linesOf(row).some(same))) return null
-  const matches = line => subject(key(line),true)?.[0] === fact.category
+  const matches = line => Boolean(line) && !line.startsWith('Completado · ') && subject(key(line),true)?.[0] === fact.category
   const candidates = rows.filter(row => row.category === fact.category || linesOf(row).some(matches))
   if (candidates.length > 1) return null
   const row = candidates[0]
@@ -241,12 +253,20 @@ function merge(rows, fact, userId) {
   return {row,summary,details:next}
 }
 
-export function saveTurnMemory(db,userId,rows,facts,timeoutMs = 900) {
-  if (!rows || !facts.length) return []
+export function saveTurnMemory(db,userId,rows,facts,{timeoutMs = 1500,completed = []} = {}) {
+  if (!rows || (!facts.length && !completed.length)) return []
   const receipts = []
   return bounded(timeoutMs, async signal => {
-    for (const fact of facts) {
-      const change = merge(rows,fact,userId)
+    for (const fact of [...facts,...completionChanges(rows,completed)]) {
+      let change
+      if (fact.retire) {
+        const {row,retire} = fact
+        const previous = row.summary || row.details?.length ? row.details ?? [] : linesOf(row)
+        const summary = retire(row.summary || '')
+        const details = previous.map(retire)
+        if (summary === (row.summary || '') && details.every((v,i) => v === previous[i])) continue
+        change = {row,summary,details}
+      } else change = merge(rows,fact,userId)
       if (!change) continue
       const {row,...payload} = change
       payload.fact = [payload.summary,...payload.details.map(line => '- ' + line)].filter(Boolean).join('\n')

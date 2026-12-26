@@ -398,6 +398,44 @@ test('el proveedor elegido solo para planificación pasa de Groq a Gemini Lite i
   assert.deepEqual(attempts,[['groq','mock-backup','HTTP_429'],['gemini','ligero','OK']])
 })
 
+test('en un dictado largo se permite que el modelo termine después de los 20 segundos',async t => {
+  t.mock.timers.enable({apis:['setTimeout']})
+  const pending = extraerPlanificacion('Organiza el repaso de Historia. '+'Necesito repasar con calma. '.repeat(40),
+    {now},{env,fetch:(url,init) => new Promise(resolve => {
+      assert.match(url,/generativelanguage/)
+      setTimeout(() => resolve(answer('gemini',{newItems:[{title:'Repasar Historia'}]})),35000)
+    })})
+  t.mock.timers.tick(35000)
+  assert.equal((await pending).providerUsed,'gemini')
+})
+
+test('un dictado sin lista contrasta el total de páginas antes de aceptar los bloques',async () => {
+  const result = await extraerPlanificacion('Organízame 14 páginas del sketchbook antes del miércoles',{now},{
+    env,fetch:async url => answer(url.includes('groq') ? 'groq' : 'gemini',{newItems:[
+      {title:'Sketchbook: 5 páginas libres'},{title:'Sketchbook: 8 páginas de perspectiva'},
+    ]}),
+  })
+  assert.match(result.dudas_criticas.join(' '),/14 páginas.*13/)
+  assert.deepEqual(planTasks(result).toCreate,[])
+})
+
+test('un dictado sin numeración conserva cantidades en palabras y revisa encargos omitidos',async () => {
+  const message = 'Organízame esto: preparar tres láminas de Color, luego comprar pienso, llamar al dentista, ' +
+    'reservar pista y revisar matrícula.'
+  const calls = []
+  const result = await extraerPlanificacion(message,{now},{env,fetch:async url => {
+    const provider = url.includes('groq') ? 'groq' : 'gemini'
+    calls.push(provider)
+    return answer(provider,{newItems:[
+      {title:'Láminas de Color',quantity:provider === 'groq' ? 3 : 2},
+      {title:'Comprar pienso'}, {title:'Llamar al dentista'}, {title:'Reservar pista'},
+    ]})
+  }})
+  assert.deepEqual(calls,['gemini','groq'])
+  assert.match(result.dudas_criticas.join(' '),/tarea 5/)
+  assert.deepEqual(planTasks(result).toCreate,[])
+})
+
 test('el timeout de extracción de Gemini por defecto es de 20 segundos y activa Groq', async t => {
   t.mock.timers.enable({apis:['setTimeout']})
   const calls = []

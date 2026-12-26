@@ -4,6 +4,7 @@ import {fileURLToPath} from 'node:url'
 import {compactMemory, durableFacts, readTurnMemory, saveTurnMemory} from '../src/services/persistentMemory.js'
 import {extraerPlanificacion, minimizarContextoPlanificacion} from '../src/services/llmProvider.js'
 import {planTasks} from '../src/services/planner.js'
+import {memoryView, reportedCompletions} from '../src/services/memoryLifecycle.js'
 import {database as taskDatabase} from './helpers/tasksDatabase.js'
 
 const userId = 'usuario-prueba'
@@ -144,6 +145,31 @@ test('memoria persistente en peticiones independientes del chat',async t => {
     assert.equal(db.writes.length,2)
   })
 
+  await t.test('una entrega existente se actualiza sin crear otra memoria y deja de entrar en chat y planificación',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T14:00:00Z')})
+    db.rows.push({id:'upv',user_id:userId,title:'Académico y Proyectos UPV',category:'upv',updated_at:'2026-12-03T10:00:00Z',
+      summary:'Asignaturas de la UPV',details:['Fechas fijas: 9 de diciembre examen Historia, 14 dic exposición, 7 de enero parcial',
+        'TA4: cinco modelos de evaluación','TA40: diseñar una lámpara','Horario: lunes Dibujo 08:30-11:30']})
+    const result = await send('El TA4 ya está entregado.')
+    assert.equal(result.memoryUpdated,true)
+    assert.match(result.actions.at(-1).label,/Actualizada.*TA4/)
+    assert.equal(requests.length,0)
+    assert.equal(db.rows.length,1)
+    assert.equal(db.rows[0].updated_at,new Date().toISOString())
+    const {memories:[panel]} = await send('',{mode:'list_memories'})
+    assert.match(panel.view.history.join(' '),/examen Historia.*exposición.*Completado · TA4/)
+    assert.deepEqual(panel.view.details,['7 de enero parcial','TA40: diseñar una lámpara','Horario: lunes Dibujo 08:30-11:30'])
+    await send('El TA4 ya está entregado.')
+    assert.equal(db.writes.length,1)
+    const start = requests.length
+    await send(general)
+    await send('Organiza mis tareas de evaluación y el parcial de Historia',{mode:'plan_preview'})
+    for (const body of requests.slice(start)) {
+      assert.doesNotMatch(JSON.stringify(body),/cinco modelos|examen Historia|14 dic/)
+      assert.match(JSON.stringify(body),/enero parcial/)
+    }
+  })
+
   await t.test('clasifica declaraciones implícitas sin guardar texto inventado ni mostrar marcas del modelo',async () => {
     modelReply = 'Es una buena opción.\nMEMORIA|equipo|piscina'
     const text = 'Tengo acceso a una piscina climatizada todo el año'
@@ -166,6 +192,22 @@ test('memoria persistente en peticiones independientes del chat',async t => {
     assert.ok(requests[0].tools)
     assert.equal(db.reads,1)
     for (const body of requests) assert.ok(body.systemInstruction.parts[0].text.includes(style))
+  })
+
+  await t.test('el registro directo de progreso también actualiza la memoria existente',async () => {
+    db.rows.push({id:'c',user_id:userId,title:'UPV',details:['TA4: cinco modelos','TE de Dibujo']})
+    const data = await send('Ya he hecho el TA4')
+    assert.equal(data.actions.at(-1).type,'MEMORIA')
+    assert.deepEqual(db.rows[0].details,['Completado · TA4: cinco modelos','TE de Dibujo'])
+    assert.equal(requests.length,0)
+    assert.equal(db.reads,1)
+  })
+
+  await t.test('un aviso ambiguo de entrega no archiva toda la memoria ni toca Google',async () => {
+    const response = await send('Vale, ya tengo todo esto entregado.')
+    assert.match(response.reply,/Qué entregas/)
+    assert.equal(requests.length,0)
+    assert.deepEqual(db.writes,[])
   })
 
   await t.test('la propuesta lee la rutina de un turno anterior y aplica el cambio de día',async () => {
@@ -205,6 +247,7 @@ test('memoria persistente en peticiones independientes del chat',async t => {
     assert.equal(result.memoryUpdated,undefined)
     assert.deepEqual(db.rows,[])
     if (failure === 'timeout') assert.equal(db.aborted,true)
+    if (failure === 'lectura') assert.match(result.memoryWarning,/leer tu memoria/)
   })
 })
 
@@ -218,6 +261,28 @@ test('filtra avances, citas, consultas, credenciales y peticiones de no guardar'
     'Estudio Bellas Artes en la UPV','Uso un Garmin Forerunner 255']) assert.equal(durableFacts(message).length,1,message)
 })
 
+test('fechas vencidas se excluyen sin modificar originales ni deducir entregas',() => {
+  const row = {title:'Académico',details:['2026-12-09 examen','2026-12-10 parcial','2026-12-11 entrega','Cada 9 de diciembre hay clase']}
+  const view = memoryView(row,'2026-12-10')
+  assert.deepEqual(view.history,[row.details[0]])
+  assert.deepEqual(view.details,row.details.slice(1))
+  assert.equal(row.details.length,4)
+  for (const text of ['¿He entregado el TA4?','No he entregado el TA4','He hecho parte del TA4','Si he hecho el TA4',
+    'No guardes esto. Ya he entregado el TA4','Tengo que entregar el TA4','He terminado el TA4 o el TA5']) {
+    assert.deepEqual(reportedCompletions(text),[],text)
+  }
+  assert.deepEqual(reportedCompletions('Ya he entregado el TA4'),['ta4'])
+  assert.deepEqual(reportedCompletions('Ya he hecho la ficha 7'),['ficha7'])
+})
+
+test('lee también las páginas antiguas y prioriza el hecho concreto dentro del presupuesto',async () => {
+  const rows = Array.from({length:203},(_,i) => ({title:'UPV',details:[i === 202 ? 'TA4: cinco modelos' : 'Asignatura '+i]}))
+  const query = {select(){return this},eq(){return this},order(){return this},range(a,b){return {data:rows.slice(a,b+1)}}}
+  const snapshot = await readTurnMemory({from:()=>query},userId)
+  assert.equal(snapshot.length,203)
+  assert.equal(compactMemory(snapshot,'¿Qué tengo del TA4 en UPV?')[0],'TA4: cinco modelos')
+})
+
 test('corrección dentro de un bloque manual conserva las demás viñetas y respeta ediciones concurrentes',async () => {
   const db = database([{id:'manual',category:'deporte',user_id:userId,title:'Entreno',summary:'Plan de carrera',
     updated_at:'prev',details:[routine,'Otro dato que debo conservar']}])
@@ -229,6 +294,39 @@ test('corrección dentro de un bloque manual conserva las demás viñetas y resp
   db.rows[0].updated_at = 'edición posterior en el panel'
   assert.deepEqual(await saveTurnMemory(db,userId,snapshot,durableFacts(routine)),[])
   assert.deepEqual(db.rows[0].details,[corrected,'Otro dato que debo conservar'])
+})
+
+test('progresos concretos caducan solo la ficha identificada y respetan cambios concurrentes',async () => {
+  const row = {id:'manual',category:'upv',user_id:userId,title:'Académico',updated_at:'prev',
+    details:['Ficha 7 de Dibujo','Ficha 70 de Historia','Ficha 7 + TA4','Horario de clases']}
+  const db = database([row])
+  const before = await readTurnMemory(db,userId)
+  const options = {completed:reportedCompletions('Ya he hecho la ficha 7')}
+  await saveTurnMemory(db,userId,before,[],options)
+  assert.deepEqual(db.rows[0].details,['Completado · Ficha 7 de Dibujo',...row.details.slice(1)])
+  assert.deepEqual(await saveTurnMemory(db,userId,before,[],options),[])
+  const other = database([row,{...row,id:'second'}])
+  assert.deepEqual(await saveTurnMemory(other,userId,await readTurnMemory(other,userId),[],options),[])
+  assert.equal(other.writes.length,0)
+  const ambiguous = database([{...row,details:['Ficha 7 de Dibujo','Ficha 7 de Color']}])
+  assert.deepEqual(await saveTurnMemory(ambiguous,userId,await readTurnMemory(ambiguous,userId),[],options),[])
+  assert.equal(ambiguous.writes.length,0)
+  const edited = database([row])
+  const snapshot = await readTurnMemory(edited,userId)
+  edited.rows[0].updated_at = 'nueva versión'
+  assert.deepEqual(await saveTurnMemory(edited,userId,snapshot,[],options),[])
+  assert.deepEqual(edited.rows[0].details,row.details)
+})
+
+test('los objetivos 5K, 10K, media maratón y maratón se actualizan por separado',async () => {
+  const db = database()
+  for (const race of ['5K','10K','media maratón','maratón','10K en menos de 50 minutos']) {
+    const snapshot = await readTurnMemory(db,userId)
+    await saveTurnMemory(db,userId,snapshot,durableFacts('Mi objetivo es correr '+race))
+  }
+  assert.equal(db.rows.length,4)
+  assert.deepEqual(db.rows[1].details,['Mi objetivo es correr 10K en menos de 50 minutos'])
+  assert.ok(db.rows[0].fact.includes('5K'))
 })
 
 test('la memoria compacta tiene presupuesto, prioriza hechos útiles y evita duplicados',() => {

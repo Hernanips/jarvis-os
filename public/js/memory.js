@@ -39,10 +39,10 @@ function formatearFechaLargaMem(iso) {
 
 function normalizarItemMemoria(m) {
   const titulo = m.title || (m.category || 'General').replace(/[_-]+/g, ' ');
-  const detalles = Array.isArray(m.details) && m.details.length > 0
+  const detalles = m.view ? m.view.details : Array.isArray(m.details) && m.details.length > 0
     ? m.details
     : String(m.fact || '').split('\n').map(s => s.replace(/^[-•*]\s*/, '').trim()).filter(Boolean);
-  const resumen = m.summary || detalles[0] || m.fact || '';
+  const resumen = m.view ? m.view.summary || detalles[0] || 'Sin datos vigentes' : m.summary || detalles[0] || m.fact || '';
 
   return {
     ...m,
@@ -93,6 +93,11 @@ function renderizarVistaMemorias() {
 
       <div class="mem-detail-label">Detalles</div>
       <ul class="mem-detail-list">${bullets || '<li>Sin detalles adicionales.</li>'}</ul>
+      ${activa.view?.history.length ? `<details class="mem-history">
+        <summary>Historial · ${activa.view.history.length}</summary>
+        <p>Fechas pasadas y entregas confirmadas. Se conservan aquí y se excluyen del contexto automático.</p>
+        <ul class="mem-detail-list">${activa.view.history.map(text => '<li>' + escapeHtml(text) + '</li>').join('')}</ul>
+      </details>` : ''}
     `;
     return;
   }
