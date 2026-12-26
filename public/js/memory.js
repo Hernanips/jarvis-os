@@ -93,9 +93,11 @@ function renderizarVistaMemorias() {
 
       <div class="mem-detail-label">Detalles</div>
       <ul class="mem-detail-list">${bullets || '<li>Sin detalles adicionales.</li>'}</ul>
+      ${activa.view?.review?.length ? `<div class="mem-detail-label">Por revisar</div>
+        <ul class="mem-detail-list">${activa.view.review.map(text => '<li>' + escapeHtml(text) + '</li>').join('')}</ul>` : ''}
       ${activa.view?.history.length ? `<details class="mem-history">
         <summary>Historial · ${activa.view.history.length}</summary>
-        <p>Fechas pasadas y entregas confirmadas. Se conservan aquí y se excluyen del contexto automático.</p>
+        <p>Fechas pasadas, detalles vinculados y datos por revisar. Se conservan fuera del contexto automático. Solo las entregas confirmadas se marcan como completadas.</p>
         <ul class="mem-detail-list">${activa.view.history.map(text => '<li>' + escapeHtml(text) + '</li>').join('')}</ul>
       </details>` : ''}
     `;

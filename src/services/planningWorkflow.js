@@ -2,14 +2,15 @@ import { randomUUID } from 'node:crypto'
 import { extraerPlanificacion } from './llmProvider.js'
 import { planificarCambios } from './replanning.js'
 import { reconciliarDesdeGoogle, sincronizarHaciaGoogle } from './tasksSync.js'
-import { resolverProgreso, progresoDirecto } from './taskProgress.js'
+import { resolverProgreso, progresoDirecto, numero, valor } from './taskProgress.js'
 import { readTurnMemory } from './persistentMemory.js'
+import { instant } from './googleCalendarAdapter.js'
 
 function nombreCanonico(title) {
   return typeof title === 'string' ? title.trim().normalize('NFC').toLocaleLowerCase('es') : ''
 }
 
-const plain = text => nombreCanonico(text).normalize('NFD').replace(/\p{Diacritic}/gu,'')
+const plain = text => nombreCanonico(text).normalize('NFD').replace(/\p{Diacritic}/gu,'').replace(/\bportfolio\b/g,'porfolio')
 const weekdays = ['domingo','lunes','martes','miercoles','jueves','viernes','sabado']
 const stopWords = new Set(['entrega','entregas','fecha','limite','deadline','proyecto','ficha','fichas','practica','practicas',
   'ejercicio','ejercicios','tema','temas','hacer','realizar','preparar','del','las','los','para','una','con'])
@@ -29,10 +30,16 @@ function workInDictation(message, now) {
   const today = new Date(now).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'})
   const midnight = new Date(today+'T00:00:00Z')
   const periods = {manana:['06:00','14:00'],tarde:['15:00','21:00'],noche:['21:00','23:59']}
-  const windows = []
-  for (const clause of plain(message).split(/[,.;!?\n]+/)) {
+  const windows = [], reserved = []
+  const nextDay = day => {
+    const relative = ['hoy','manana','pasado manana'].indexOf(day)
+    const offset = relative >= 0 ? relative : (weekdays.indexOf(day)-midnight.getUTCDay()+7)%7
+    return new Date(midnight.getTime()+offset*86400000).toISOString().slice(0,10)
+  }
+  const text = plain(message)
+  const breakBeforeDay = /\s+(?=el (?:domingo|lunes|martes|miercoles|jueves|viernes|sabado) (?:por|de) la (?:manana|tarde|noche) (?:no quiero|no puedo|sin tareas|quiero (?:dejarlo|reservarlo|guardarlo))\b)/g
+  for (const clause of text.replace(breakBeforeDay,';').split(/[,.;!?\n]+|\s+(?:bueno|en realidad|perdon)\b/)) {
     const ref = assignment(clause)
-    if (/\b(?:entrega(?:r|s)?|antes de|a partir de|desde|plazo|vence|no quiero|no puedo)\b/.test(clause)) continue
     const period = /\b(?:por|de) la (manana|tarde|noche)\b/.exec(clause)
     const timeText = period ? clause.replace(period[0],'') : clause
     const days = timeText.match(/\b(?:domingo|lunes|martes|miercoles|jueves|viernes|sabado|hoy|pasado manana|manana)\b/g) ?? []
@@ -42,20 +49,31 @@ function workInDictation(message, now) {
       const day = days[0]
       // Dates qualified by an explicit day of the month belong to the structured extractor.
       if (new RegExp('\\b'+day+'\\s+(?:dia\\s+)?\\d+\\b').test(timeText)) continue
-      const relative = ['hoy','manana','pasado manana'].indexOf(day)
-      const offset = relative >= 0 ? relative : (weekdays.indexOf(day)-midnight.getUTCDay()+7)%7
-      window.work_date = new Date(midnight.getTime()+offset*86400000).toISOString().slice(0,10)
+      window.work_date = nextDay(day)
     }
+    if (window.work_date && period && /\b(?:no quiero (?:hacer nada|tareas)|no puedo trabajar|sin tareas)\b/.test(clause)) {
+      const [start,end] = periods[period[1]].map(hour => new Date(instant(window.work_date+'T'+hour)).toISOString())
+      reserved.push({start,end})
+      continue
+    }
+    if (/\b(?:entrega(?:r|s)?|antes de|a partir de|desde|plazo|vence|no quiero|no puedo)\b/.test(clause) ||
+        /\bpara el (?:domingo|lunes|martes|miercoles|jueves|viernes|sabado)\b/.test(clause) && !period) continue
     // Let the extractor keep a more precise spoken clock time.
     if (period && !/\b(?:a las?|\d{1,2}:\d{2})\b/.test(clause)) [window.work_start,window.work_end] = periods[period[1]]
-    windows.push({ref,window,terms:new Set(topicWords(clause))})
+    const target = /\b(?:dejarlo|reservarlo|guardarlo) para (.+)/.exec(clause)
+    windows.push({ref,window,terms:new Set(topicWords(target?.[1] ?? clause)),target:Boolean(target)})
   }
-  return windows
+  const due = new RegExp('\\b(?:dibujos|laminas|paginas) [^,.;!?]{1,80}? para el ('+weekdays.join('|')+')\\b(?!\\s+\\d)','g')
+  const deadlines = [...text.matchAll(due)].map(([description,day]) => ({terms:topicWords(description),date:nextDay(day)}))
+  const duration = new RegExp('\\bdedicar '+numero+' (horas?|minutos?) a (?:\\w+ )?(?:el |la |mi )?(\\w{4,})\\b','g')
+  const durations = [...text.matchAll(duration)].map(([,value,unit,term]) => ({term,minutes:valor(value)*(unit.startsWith('hora') ? 60 : 1)}))
+  return {windows,reserved,deadlines,durations}
 }
 
 // Calendar titles stay on the server. Use the date only when the deliverable is identifiable.
 function applyCalendarConstraints(input, message, entregas) {
-  const windows = workInDictation(message,input.now)
+  const spoken = workInDictation(message,input.now)
+  const dedicated = new Map()
   const deadlines = entregas.map(({title,date}) => {
     const label = plain(title)
     return {ref:assignment(label),terms:topicWords(label),date}
@@ -71,13 +89,26 @@ function applyCalendarConstraints(input, message, entregas) {
     })
     const dates = new Set(candidates.map(d => d.date))
     const titleWords = topicWords(title)
-    const windowsForTask = windows.filter(w => ref ? covers(w.ref,ref) :
-      !w.ref && titleWords.length && titleWords.every(word => w.terms.has(word)) &&
+    const windowsForTask = spoken.windows.filter(w => ref ? covers(w.ref,ref) :
+      !w.ref && titleWords.length && (w.target ? w.terms.size && [...w.terms].every(word => terms.has(word)) : titleWords.every(word => w.terms.has(word))) &&
       (!input.replanDates[task.id] || !w.window.work_date || w.window.work_date === input.replanDates[task.id]))
     const result = {...task}
+    const duration = spoken.durations.filter(d => d.minutes > 0 && d.minutes <= 1440 && titleWords.includes(d.term))
+    if (duration.length === 1 && task.quantity === 1 &&
+        input.newItems.filter(t => topicWords(plain(t.title)).includes(duration[0].term)).length === 1) {
+      result.estimated_minutes_per_unit = duration[0].minutes
+      result.estimated = false
+    }
+    const due = spoken.deadlines.filter(d => titleWords.some(w => /^(?:dibujos?|laminas?|paginas?)$/.test(w)) &&
+      titleWords.filter(w => !['terminar','dibujar','sketchbook'].includes(w)).every(w => d.terms.includes(w)))
+    if (due.length === 1) result.due_date = due[0].date
     if (dates.size === 1) result.due_date = candidates[0].date
     if (windowsForTask.length === 1) {
       const hard = windowsForTask[0].window
+      if (windowsForTask[0].target && hard.work_start && hard.work_date) {
+        if (!dedicated.has(hard)) dedicated.set(hard,{day:hard.work_date,start:hard.work_start,end:hard.work_end,sources:[]})
+        dedicated.get(hard).sources.push(task.id)
+      }
       if (hard.work_date) result.work_date = hard.work_date
       if (hard.work_start) {
         const start = result.work_start > hard.work_start ? result.work_start : hard.work_start
@@ -96,7 +127,9 @@ function applyCalendarConstraints(input, message, entregas) {
     if (result.work_date) replanDates[task.id] = result.work_date
     return result
   })
-  return {...input,newItems:input.newItems.map(apply),existingTasks,replanDates}
+  const newItems = input.newItems.map(apply)
+  return {...input,config:{...input.config,dedicated:[...dedicated.values()]},
+    busyBlocks:[...(input.busyBlocks ?? []),...spoken.reserved],newItems,existingTasks,replanDates}
 }
 
 async function prepararOperacionesGoogle(diff, catalog, deps) {

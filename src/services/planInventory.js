@@ -6,13 +6,107 @@ const units = new RegExp('\\b'+numero+' (laminas?|ejercicios?|modelos?|bocetos?|
 const pages = new RegExp('\\b'+numero+' paginas?\\b','g')
 const actions = /\b(?:preparar|comprar|estudiar|repasar|leer|hacer|terminar|escribir|llamar|entregar|revisar|limpiar|enviar|recoger|reservar|dibujar)\b/g
 const stop = /^(?:del|las|los|con|para|una|unos|unas|por|que|hoy|manana|minutos?|horas?|cada|tengo|luego|tambien|necesito|quiero|primero|despues)$/
-const words = text => (text.replace(actions,' ').replace(/\b\d+\s*(?:min(?:utos?)?|h(?:oras?)?)\b/g,' ').match(/[a-z0-9]+/g) ?? [])
+const words = text => (text.replace(/\bportfolio\b/g,'porfolio').replace(actions,' ').replace(/\b\d+\s*(?:min(?:utos?)?|h(?:oras?)?)\b/g,' ').match(/[a-z0-9]+/g) ?? [])
   .filter(w => (w.length > 2 || /\d/.test(w)) && !stop.test(w)).map(w => w.replace(/s$/,''))
+
+// Con una lista numerada y minutos uniformes, cada línea ya es una fuente
+// verificable. Si hay fechas, excepciones o ediciones, se usa el extractor.
+export function uniformChecklist({mensaje,now,config,listasGoogle}, existingTasks) {
+  const lines = mensaje.replace(/\\(?=[.)]|\r?\n)/g,'').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+  const start = lines.findIndex(line => /^1[.)]\s/.test(line))
+  if (start < 1 || lines.length - start < 3) return null
+  const header = fold(lines.slice(0,start).join(' ')).replace(/[.,:]+/g,' ').replace(/\s+/g,' ').trim()
+  const form = new RegExp('^(?:organizame|planifica(?:me)?|reparteme|distribuye(?:me)?) (?:estas |las )?'+numero+
+    ' (?:tareas|cosas|encargos)(?: (?:durante |en )?(?:los )?proximos '+numero+' dias)?'+
+    ' (?:calcula |estima |usa |de )?'+numero+' (?:minutos|min) (?:por (?:unidad|tarea)|cada una)(?: para todas)?$')
+  const match = form.exec(header)
+  if (!match) return null
+  const count = valor(match[1]), days = valor(match[2]), minutes = valor(match[3])
+  if (count !== lines.length-start || count > 80 || !(minutes > 0 && minutes <= 180) ||
+      (match[2] && !(days > 0 && days <= 21))) return null
+  const seen = new Set(existingTasks.filter(t => t.status === 'pending').map(t => fold(t.title ?? t.titulo ?? '').replace(/ \(\d+\/\d+\)$/,'')))
+  const newItems = []
+  for (const [index,line] of lines.slice(start).entries()) {
+    const item = /^(\d+)[.)]\s+(.+)$/.exec(line)
+    if (!item || Number(item[1]) !== index+1) return null
+    const raw = item[2].replace(/\.$/,'')
+    const text = fold(raw)
+    if (text.length > 150 || /[;:?]|\b(?:para|antes|despues|excepto|salvo|lunes|martes|miercoles|jueves|viernes|sabado|domingo|hoy|manana|minutos?|horas?|lista|mueve|borra|actualiza|marca|reprograma)\b/.test(text)) return null
+    const amount = units.exec(text)
+    const quantity = amount ? valor(amount[1]) : 1
+    const title = amount ? raw.slice(0,amount.index)+raw.slice(amount.index+amount[1].length+1) : raw
+    if (!quantity || quantity > 50 || /\d/.test(title) || units.test(fold(title)) || seen.has(fold(title))) return null
+    seen.add(fold(title))
+    const list = /\b(?:color|historia|laminas?|universidad|upv|asignatura|examen)\b/.test(text) ? 'upv' :
+      /\b(?:pienso|gatos?|perros?|acuario|peces|mascotas?)\b/.test(text) ? 'mascotas' : 'mis tareas'
+    newItems.push({title,quantity,estimated_minutes_per_unit:minutes,estimated:false,
+      lista:listasGoogle.find(name => fold(name) === list) ?? null})
+  }
+  const limits = {...config}
+  if (days) {
+    const today = new Date(now).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'})
+    const last = new Date(Date.parse(today)+(days-1)*86400000).toISOString().slice(0,10)
+    if (!limits.endDate || last < limits.endDate) limits.endDate = last
+  }
+  return {newItems,config:limits}
+}
+
+// Reconoce rectificaciones habladas aun sin puntuación. Solo corrige una
+// coincidencia inequívoca, antes de que el planificador expanda las unidades.
+const correction = new RegExp('\\b(?:en realidad|perdon|mejor dicho|rectifico)[, ]+(?:los |las )?'+
+  '((?:dibujos|paginas|laminas|ejercicios|bocetos|fichas)(?: [a-z]+){0,4}?) son '+numero+'\\b','g')
+export function correctQuantities(message,items) {
+  const issues = []
+  for (const [,subject,value] of fold(message).matchAll(correction)) {
+    const terms = words(subject)
+    const matches = items.filter(item => {
+      const title = words(fold(item.title))
+      return terms.every(term => title.includes(term))
+    })
+    const wanted = valor(value)
+    if (matches.length > 1 && matches.length === wanted && matches.every(t => t.quantity === 1 && !units.test(fold(t.title)))) continue
+    if (matches.length !== 1 || wanted < 1 || wanted > 100) {
+      issues.push('Revisa la corrección de «'+subject+'». No he podido verificar las unidades.')
+      continue
+    }
+    const [item] = matches
+    const count = units.exec(fold(item.title))
+    if (count && item.quantity === 1) {
+      // Si el proveedor agrupó todo en un bloque, conservar el tiempo por unidad.
+      const previous = valor(count[1])
+      if (!previous) { issues.push('Confirma el reparto de «'+subject+'».'); continue }
+      item.estimated_minutes_per_unit = Math.ceil(item.estimated_minutes_per_unit * wanted / previous)
+      item.title = item.title.slice(0,count.index)+wanted+item.title.slice(count.index+count[1].length)
+    } else {
+      if (count) item.title = item.title.slice(0,count.index)+item.title.slice(count.index+count[1].length+1)
+      item.quantity = wanted
+    }
+  }
+  return issues
+}
+
+// Cuando el dictado termina en «organízalo» puede no haber comas ni saltos
+// de línea. Conserva los objetos de los verbos y las cantidades rectificadas.
+function spokenList(text) {
+  if (!/\b(?:organizalo|planificalo|distribuyelo|repartelo)\b/.test(text)) return []
+  const corrected = new Map([...text.matchAll(correction)].map(([,name,n]) => [name,n]))
+  const parts = text.split(/[,;.!?\n]|\b(?:ademas|tambien|bueno|entonces|para el|el (?:lunes|martes|miercoles|jueves|viernes|sabado|domingo))\b|\s+y\s+|\s+(?=(?:comprar|limpiar|revisar|preparar|terminar|estudiar|llamar)\b)/)
+  const entries = []
+  for (const part of parts) {
+    const line = part.trim()
+    const amount = units.exec(line)
+    if (amount) {
+      const subject = line.slice(amount.index+amount[1].length+1)
+      entries.push((corrected.get(subject) ?? amount[1])+' '+subject)
+    } else if (line.search(actions) === 0 && words(line).length) entries.push(line)
+  }
+  return entries.length >= 4 ? entries : []
+}
 
 // Keep an independent account of explicit items before asking a provider.
 // Counts of tasks and quantities inside one task are different things.
 export function inventory(message) {
-  const text = fold(message)
+  const text = fold(message).replace(/\\(?=[.)]|\r?\n)/g,'')
   const bullets = text.split(/(?:^|\n)[ \t]*[-•*]\s+/).slice(1)
   const numbered = [...text.matchAll(/(?:^|\s)([1-9]\d?)[.)]\s+/g)]
   const listed = bullets.length >= 3 ? bullets : numbered.every((m,i) => +m[1] === i+1) ?
@@ -22,7 +116,7 @@ export function inventory(message) {
   const spoken = text.split(/[:,;.!?\n]+|\s+y\s+(?=\w+(?:ar|er|ir)\b)/)
     .map(s => s.trim().replace(/^(?:y |luego |tambien |despues |tengo que |necesito )+/,''))
     .filter(s => s.search(actions) === 0)
-  const entries = listed.length >= 3 ? listed : spoken.length >= 5 ? spoken : []
+  const entries = listed.length >= 3 ? listed : spoken.length >= 5 ? spoken : spokenList(text)
   const expected = total >= 4 ? total : listed.length >= 3 ? listed.length : 0
   const large = expected >= 7 || entries.length >= 7
   // Only compare an unambiguous total. A dictation reconciling existing
@@ -65,7 +159,7 @@ export function inventoryIssues({expected,entries,sketchbook}, plan, beforeGroup
     if (!unique.length && !quantity) continue
     const matches = targets.filter(t => unique.length ? unique.some(term => t.terms.has(term)) :
       [...terms].every(term => t.terms.has(term)))
-    if (!matches.length) issues.push('No he podido verificar la tarea '+(i+1)+' de tu lista.')
+    if (!matches.length) issues.push('No he podido verificar la tarea '+(i+1)+' de tu lista («'+entries[i].slice(0,90)+'»).')
     else if (quantity && matches.length === 1) {
       const {item} = matches[0]
       const inTitle = units.exec(fold(item.title ?? item.titulo ?? ''))

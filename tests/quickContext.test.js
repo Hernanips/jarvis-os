@@ -108,6 +108,34 @@ test('continuidad y filtros de la PWA entre invocaciones independientes',async t
     assert.deepEqual(s.ranges.at(-1),['2027-03-27T23:00:00.000Z','2027-03-28T22:00:00.000Z'])
   })
 
+  await t.test('agenda de fin de año agrupa por día, conserva citas distintas y no repite distancias',async t => {
+    const s = fixture(t)
+    t.mock.timers.setTime(Date.parse('2026-12-26T14:00:00Z'))
+    s.events.games = [{summary:'🏃 Carrera fácil: 7 km • 7km',start:{date:'2026-12-27'},end:{date:'2026-12-28'}}]
+    s.events.mine = [event('uno','Reunión',30),event('dos','Reunión',31)]
+    const {reply} = await send('Dime qué tengo en el calendario.')
+    assert.match(reply,/26 dic.*1 ene.*Domingo.*Carrera fácil: 7 km · Todo el día · Deporte/s)
+    assert.equal(reply.match(/Reunión · 17:00–21:00/g).length,2)
+    assert.doesNotMatch(reply,/7km/)
+    const tomorrow = await send('¿Qué tengo en el calendario mañana?')
+    assert.match(tomorrow.reply,/27 dic.*Carrera fácil/s)
+    assert.doesNotMatch(tomorrow.reply,/Reunión/)
+    const next = await send('¿Qué tengo en el calendario la semana que viene?')
+    assert.match(next.reply,/28 dic.*3 ene.*Reunión/s)
+    assert.doesNotMatch(next.reply,/Carrera fácil/)
+  })
+
+  await t.test('una entrega repetida se muestra una vez y conserva la ambigüedad para editar',async t => {
+    const s = fixture(t)
+    t.mock.timers.setTime(Date.parse('2026-12-26T14:00:00Z'))
+    const title = 'Examen teórico tipo test de Fundamentos del Color'
+    s.events.work = ['uno','dos'].map(id => ({id,summary:title,start:{date:'2027-01-07'},end:{date:'2027-01-08'}}))
+    const data = await send('¿Qué tienes apuntado sobre mis entregas pendientes de clase?')
+    assert.equal(data.reply.split(title).length,2)
+    assert.ok(!data.referencia)
+    assert.deepEqual(s.writes,[])
+  })
+
   await t.test('Y borra el evento selecciona el recibo de edición, su hora y Personal',async t => {
     const s = fixture(t)
     const original = event('editado',eventName)

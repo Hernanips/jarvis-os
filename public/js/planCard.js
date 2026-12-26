@@ -65,6 +65,10 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
   const conflicts = data.conflicts ?? diff.conflicts ?? [];
   append(card, 'h3', 'Propuesta de planificación');
   const counts = [diff.toCreate.length + ' por crear', diff.toMove.length + ' por mover'];
+  const sources = new Set(diff.toCreate.map(t => t.source_id));
+  if (!sources.has(undefined) && sources.size < diff.toCreate.length) {
+    counts[0] = sources.size + (sources.size === 1 ? ' encargo' : ' encargos') + ' · ' + diff.toCreate.length + ' tareas por crear';
+  }
   if (diff.toUpdate.length) counts.push(diff.toUpdate.length + ' por actualizar');
   if (diff.toComplete.length) counts.push(diff.toComplete.length + ' por completar');
   append(card, 'p', counts.join(' · ')).className = 'plan-summary';
@@ -103,11 +107,18 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
   section('Actualizar', diff.toUpdate.filter(t => !t.start || !t.end).map(t =>
     [t.previousTitle, title(t)].filter(Boolean).join(' → ')));
   section('Marcar como hechas', diff.toComplete.map(t => [title(t),t.lista_nombre].filter(Boolean).join(' · ')));
-  section('Cambios en Google Tasks', (data.cambiosExternos?.cambios ?? []).map(e =>
-    (e.title?.trim() || e.cambios?.titulo || names.get(e.id) || e.id) + ' · ' + changeText(e)));
   section('Por aclarar', questions, 'plan-questions');
   for (const c of conflicts) if (c.title) names.set(c.id,c.title);
   section('Conflictos', conflicts.map(c => (names.get(c.id) || c.id) + ' · ' + conflictText(c,names)), 'plan-conflicts');
+  const external = data.cambiosExternos?.cambios ?? [];
+  if (external.length) {
+    const details = append(card,'details','');
+    append(details,'summary','Cambios en Google Tasks · ' + external.length);
+    const list = append(details,'ul','');
+    for (const e of external) {
+      append(list,'li',(e.title?.trim() || e.cambios?.titulo || names.get(e.id) || e.id) + ' · ' + changeText(e));
+    }
+  }
 
   const status = append(card, 'p', '');
   status.setAttribute('role','status');

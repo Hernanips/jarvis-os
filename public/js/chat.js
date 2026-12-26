@@ -188,12 +188,16 @@ function botonCopiar(texto) {
   btn.className = 'msg-copy-btn';
   btn.title = 'Copiar mensaje';
   btn.ariaLabel = btn.title;
-  btn.innerHTML = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a1 1 0 0 0-1-1H6a3 3 0 0 0-3 3v8a1 1 0 0 0 1 1h1"/></svg>';
+  btn.innerHTML = iconoMensaje('<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/>');
   btn.addEventListener('click', async () => {
     const ok = await copiarTextoPortapapeles(texto);
     mostrarToastCopiado(ok ? 'COPIADO' : 'NO SE PUDO COPIAR');
   });
   return btn;
+}
+
+function iconoMensaje(paths) {
+  return '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' + paths + '</svg>';
 }
 
 function adjuntarPieMensaje(msgEl, textoCrudo) {
@@ -342,7 +346,8 @@ function pintarContenidoUsuario(msgEl, textoCrudo) {
   editBtn.type = 'button';
   editBtn.className = 'msg-edit-btn';
   editBtn.title = 'Editar mensaje';
-  editBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>';
+  editBtn.ariaLabel = editBtn.title;
+  editBtn.innerHTML = iconoMensaje('<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>');
   editBtn.addEventListener('click', () => abrirEditorMensajeUsuario(msgEl));
 
   bar.appendChild(botonCopiar(textoCrudo));

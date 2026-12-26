@@ -56,6 +56,16 @@ test('agrupa por día de Madrid, muestra entrega y cambios móviles y solo permi
   assert.ok(card.nodes().some(n => n.textContent === 'Historia (1/3) · google-id'));
 });
 
+test('distingue encargos y unidades y pliega el histórico de sincronización', t => {
+  const toCreate = Array.from({length:22},(_,i) => ({title:'Unidad '+i,id:i,source_id:Math.max(0,i-2),
+    start:'2026-12-26T10:00:00Z',end:'2026-12-26T10:10:00Z'}))
+  const card = render(t,{diff:{toCreate}})
+  assert.ok(card.nodes().some(n => n.textContent.includes('20 encargos · 22 tareas por crear')))
+  const changes = card.nodes().find(n => n.tag === 'details')
+  assert.ok(!changes.open)
+  assert.ok(changes.nodes().some(n => n.tag === 'summary' && n.textContent.includes('Cambios en Google Tasks · 1')))
+})
+
 test('los cambios muestran el título guardado de una tarea borrada y la lista queda separada sin entrega', async t => {
   const deleted = {id:'11111111-1111-4111-8111-111111111111',user_id:'user',google_task_id:'google-id',
     titulo:'Boceto de Color',estado:'pending',updated_at:'1'};

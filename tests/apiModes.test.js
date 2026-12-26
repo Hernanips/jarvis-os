@@ -31,6 +31,8 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   const dictado = 'Organízame esto a partir de mañana jueves 10: a las 11:30 tengo que ir a secretaría a que me verifiquen la nota del grado superior (calcula unos 45 minutos), mañana también quiero terminar mi parte del trabajo de Color (calcula unas 2 horas, entrega el 15) y necesito comprar una carpeta para la entrega de Fundamentos del Dibujo del miércoles 16 (unos 30 minutos).'
   const deadline = new Date(Date.now() + 3 * 86400000).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'})
   const dictadoCinco = 'Organízame tres TA de Programación de 45 minutos cada uno, un repaso de Color de 25 minutos y una lámina de Dibujo de una hora que entrego el ' + deadline + '.'
+  const voz = 'Vale, a ver Esta semana tengo que hacer bastantes cosas Tengo que terminar 4 dibujos de perspectiva Y 3 dibujos libres para el viernes Además quiero dedicar 2 horas a revisar el porfolio Y también tengo que limpiar el acuario Comprar comida para los gatos Y revisar la bicicleta El lunes por la tarde no quiero hacer nada Y el martes por la mañana quiero dejarlo para el porfolio Bueno, en realidad los dibujos libres son cuatro, no tres Es verdad Organízalo teniendo en cuenta lo que ya tengo'
+  let omitBike = false
   t.mock.method(globalThis,'fetch',async (url,init) => {
     if (new URL(url).hostname.endsWith('googleapis.com') && !url.includes('generativelanguage')) googleMethods.push(init.method)
     if (url.includes('calendarList')) return Response.json({})
@@ -46,6 +48,13 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
       assert.equal(request.generationConfig.responseMimeType,'application/json')
       const input = request.contents[0].parts[0].text
       assert.doesNotMatch(input,/Vinted|Organizar armario|Menús/)
+      if (input.includes(voz)) {
+        const newItems = [{title:'Dibujos de perspectiva',quantity:4},{title:'Dibujos libres',quantity:3},
+          {title:'Revisar el portfolio',estimated_minutes_per_unit:45},{title:'Limpiar el acuario'},
+          {title:'Comprar comida para los gatos'},{title:'Revisar la bicicleta'}]
+        if (omitBike) newItems.pop()
+        return Response.json({candidates:[{content:{parts:[{text:JSON.stringify({newItems})}]}}]})
+      }
       if (input.includes(dictadoCinco)) {
         assert.match(request.systemInstruction.parts[0].text,/usa "medium"/i)
         assert.deepEqual(JSON.parse(input).listasGoogle,catalog.map(list => list.title))
@@ -97,6 +106,57 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     return handler({method:'POST',headers,body},res)
   }
   assert.equal((await post({mode:'plan_apply'},false)).code,401)
+  await t.test('una lista explícita de 20 encargos y 22 unidades respeta siete días, sin reinterpretar las líneas', async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T14:00:00Z')})
+    const titles = ['Preparar 3 láminas de Color','Revisar el contrato','Enviar el presupuesto','Limpiar la bicicleta',
+      'Ordenar el estudio','Comprar pienso','Llamar al dentista','Reservar pista','Estudiar Historia','Preparar la mochila',
+      'Lavar la ropa','Devolver el libro','Recoger un paquete','Revisar las luces','Cambiar la batería','Comprar fruta',
+      'Preparar la presentación','Redactar el informe','Revisar la matrícula','Regar las plantas']
+    const message = 'Organízame estas 20 tareas durante los próximos siete días.\nCalcula 10 minutos por unidad para todas.\n\n'+
+      titles.map((title,i) => (i+1)+'. '+title).join('\n')
+    const {payload} = await post({message})
+    assert.equal(payload.mode,'plan_preview')
+    assert.deepEqual(payload.questions,[])
+    assert.ok(payload.planId)
+    const {toCreate} = payload.diff
+    assert.equal(new Set(toCreate.map(t => t.source_id)).size,20)
+    assert.equal(toCreate.length,22)
+    assert.deepEqual(toCreate.filter(t => t.lista_nombre === 'UPV' && /Color/.test(t.title)).map(t => t.unit),['1/3','2/3','3/3'])
+    for (const title of titles.slice(1)) assert.ok(toCreate.some(t => t.title === title),title)
+    assert.ok(toCreate.every(t => !t.estimated && Date.parse(t.end)-Date.parse(t.start) === 600000 && t.start<'2027-01-02'))
+    assert.ok(googleMethods.every(m => m === 'GET'))
+  })
+  await t.test('dictado sin puntuación con bicicleta, corrección y franjas entra en planificación', async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T14:00:00Z')})
+    const {payload} = await post({message:voz})
+    assert.equal(payload.mode,'plan_preview')
+    assert.deepEqual(payload.questions,[])
+    assert.ok(payload.planId)
+    const {toCreate} = payload.diff
+    assert.equal(toCreate.length,12)
+    for (const kind of ['perspectiva','libres']) {
+      const drawings = toCreate.filter(t => t.title.includes(kind))
+      assert.equal(drawings.length,4)
+      assert.ok(drawings.every(t => t.due_date === '2027-01-01' && t.start < '2027-01-02'))
+    }
+    const portfolio = toCreate.find(t => /portfolio/.test(t.title))
+    assert.ok(portfolio.start >= '2026-12-29T05:00' && portfolio.end <= '2026-12-29T13:00:00.000Z')
+    assert.equal(Date.parse(portfolio.end)-Date.parse(portfolio.start),7200000)
+    assert.equal(portfolio.estimated,false)
+    assert.ok(toCreate.every(t => t === portfolio || t.end <= '2026-12-29T05:00:00.000Z' || t.start >= '2026-12-29T13:00'))
+    assert.ok(toCreate.every(t => t.end <= '2026-12-28T14:00:00.000Z' || t.start >= '2026-12-28T20:00'))
+    assert.ok(googleMethods.every(m => m === 'GET'))
+  })
+  await t.test('si se omite la bicicleta del dictado, el plan incompleto no se firma', async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T14:00:00Z')})
+    omitBike = true
+    t.after(() => { omitBike = false })
+    const {payload} = await post({message:voz})
+    assert.equal(payload.mode,'plan_preview')
+    assert.equal(payload.planId,null)
+    assert.match(payload.questions.join(' '),/tarea 6/)
+    assert.ok(googleMethods.every(m => m === 'GET'))
+  })
   await t.test('un POST normal con el dictado devuelve la tarjeta sin escribir en Google', async () => {
     const automatic = await post({message:dictado})
     assert.equal(automatic.code,200)

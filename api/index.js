@@ -1,6 +1,6 @@
 import { supabase } from '../src/config/clients.js';
 import { memoryView, reportedCompletions } from '../src/services/memoryLifecycle.js';
-import { columnasMemoria, compactMemory, durableFacts, implicitStatement, publicMemoryText, readTurnMemory, saveTurnMemory, withMemory } from '../src/services/persistentMemory.js';
+import { columnasMemoria, compactMemory, durableFacts, implicitStatement, memoryAnswer, memoryQuery, publicMemoryText, readTurnMemory, saveTurnMemory, withMemory } from '../src/services/persistentMemory.js';
 import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta, mensajeErrorUsuario } from '../src/services/executor.js';
 import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/services/stravaApi.js';
@@ -143,6 +143,7 @@ async function contestarPregunta(message,userId,googleToken,googleRefreshToken,l
   const fuentes = soloConversar ? {} : fuentesConversacion(message);
   const hoy = new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'});
   const fecha = dias => new Date(Date.parse(hoy) + dias * 86400000).toISOString().slice(0,10);
+  if (fuentes.estaSemana) fuentes.hasta = fecha(7 - (new Date(hoy).getUTCDay() || 7));
   const opcional = async leer => {
     try { return await leer(); } catch { return null; }
   };
@@ -154,16 +155,15 @@ async function contestarPregunta(message,userId,googleToken,googleRefreshToken,l
     memoria,
     (fuentes.calendario || fuentes.pendientes) && opcional(() => ejecutarAccionGoogle(
       fuentes.pendientes ? 'leer_tareas' : 'consultar_calendario',
-      {start_date:hoy,end_date:fecha(fuentes.deporte ? 90 : 14)},googleToken,userId,googleRefreshToken,
+      {start_date:hoy,end_date:fuentes.hasta ?? fecha(fuentes.deporte ? 90 : 14)},googleToken,userId,googleRefreshToken,
       {ambito:fuentes.ambito,soloContexto:true,signal:AbortSignal.timeout(7000)})),
     fuentes.comidas && opcional(() => ejecutarHerramienta('consultar_comidas',{date:hoy},userId)),
   ]);
   const respuesta = await responderConversacion(message,{hoy,fuentes,memorias:memorias ?? [],google,comidas},
     {local,reserveGroq:reservarGroq,statement});
-  const turnCreatedAt = await opcional(() => guardarTurnoRapido(userId,message,respuesta.reply));
   const referencia = referenciaDeportiva(await actividad);
-  return {...respuesta,reply:referencia ? respuesta.reply + '\n\n' + referencia : respuesta.reply,
-    turnCreatedAt,actions:[],docs:[],newGoogleToken:google?._newGoogleAccessToken ?? null};
+  return {...respuesta,referenciaStrava:referencia,
+    actions:[],docs:[],newGoogleToken:google?._newGoogleAccessToken ?? null};
 }
 
 function detallesMemoria(row) {
@@ -483,24 +483,36 @@ export default async function handler(req, res) {
       const messageForMemory = body.mode === 'plan_preview' ? body.mensaje ?? body.message :
         chat && !memoriaChat ? body.message : '';
       const facts = durableFacts(messageForMemory);
+      const abierta = chat && esPreguntaAbierta(body.message);
       const completed = chat && !memoriaChat ? reportedCompletions(body.message) : [];
       const statement = chat && !facts.length ? implicitStatement(messageForMemory) : null;
       // One snapshot per authenticated request, shared by every model step and the final write.
       let snapshot;
       const memoria = () => snapshot ??= readTurnMemory(supabase,userId);
-      async function responder(data) {
+      async function responder(data, guardarConversacion = false, referenciaStrava = null) {
         if ((facts.length || completed.length) && !data.error) {
           const receipts = await saveTurnMemory(supabase,userId,await memoria(),facts,{completed});
-          if (receipts?.length) data = {...data,memoryUpdated:true,actions:[...(data.actions ?? []),...receipts]};
+          if (receipts?.length) {
+            data = {...data,memoryUpdated:true,actions:[...(data.actions ?? []),...receipts]};
+            if (guardarConversacion && !abierta && facts.length === 1 && facts[0].category.startsWith('rutina-')) {
+              data.reply = 'He actualizado tu rutina en la memoria. La tendré en cuenta al preparar planes. Las tareas y citas existentes siguen igual.';
+            }
+          }
         }
+        if (guardarConversacion) data.turnCreatedAt = await guardarTurnoRapido(userId,body.message,data.reply).catch(() => null);
+        if (referenciaStrava) data = {...data,reply:data.reply + '\n\n' + referenciaStrava};
         if (snapshot && (await snapshot) === null) {
           data = {...data,memoryWarning:'No he podido leer tu memoria en este turno. Revisa las preferencias y los horarios.'};
         }
         return res.status(200).json(data);
       }
       const turno = chat ? ultimoTurno(body.history) : null;
+      const preguntaMemoria = chat && memoryQuery(body.message);
+      if (preguntaMemoria) {
+        const reply = memoryAnswer(preguntaMemoria,await memoria());
+        return responder({reply,actions:[],docs:[],provider:'formateador'},true);
+      }
       const receta = chat && consultaReceta(body.message);
-      const abierta = chat && esPreguntaAbierta(body.message);
       const avances = chat && !abierta && !memoriaChat && !receta && progresoDirecto(body.message);
       const redistribuir = chat && !abierta && !memoriaChat && !receta && pideRedistribucion(body.message);
       const tipoReferencia = chat && !receta && !abierta && tipoReferenciaRapida(body.message);
@@ -518,9 +530,10 @@ export default async function handler(req, res) {
       const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
       const agendaDirecta = chat && !continuacion && consultaAgenda(body.message,today);
       const lecturaDirigida = continuacion || conversacion || agendaDirecta || ambito || analizarNota || receta || tipoReferencia;
-      const consultaStrava = !body.mode && !body.syncTokenOnly && !memoriaChat && !accionCalendario && !lecturaDirigida && detectarConsultaStrava(body.message);
+      const planSolicitado = chat && !avances && !memoriaChat && !lecturaDirigida && pidePlanificacion(body.message);
+      const consultaStrava = !planSolicitado && !body.mode && !body.syncTokenOnly && !memoriaChat && !accionCalendario && !lecturaDirigida && detectarConsultaStrava(body.message);
       const directo = avances && !lecturaDirigida && !consultaStrava && !accionCalendario;
-      const mode = (redistribuir && !accionCalendario) || (chat && !directo && !consultaStrava && !memoriaChat && !lecturaDirigida && pidePlanificacion(body.message))
+      const mode = (redistribuir && !accionCalendario) || planSolicitado
         ? 'plan_preview' : body.mode;
       if (mode === 'plan_preview' || mode === 'plan_apply') {
         const result = await ejecutarModoPlan({...body, mode}, {userId, supabaseClient:supabase,
@@ -618,10 +631,10 @@ export default async function handler(req, res) {
       const primaryProvider = normalizarProveedor(process.env.LLM_PRIMARY_PROVIDER);
       const localChat = primaryProvider === 'local' || (!process.env.VERCEL && !primaryProvider);
       if (conversacion) {
-        const {suggestion,...respuesta} = await contestarPregunta(body.message,userId,googleToken,googleRefreshToken,
+        const {suggestion,referenciaStrava,...respuesta} = await contestarPregunta(body.message,userId,googleToken,googleRefreshToken,
           localChat,memoria(),declaracion && !abierta,statement);
         if (suggestion) facts.push(suggestion);
-        return responder(respuesta);
+        return responder(respuesta,true,referenciaStrava);
       }
       if (!localChat || continuacion || ambito || agendaDirecta) {
         const mensajeActual = body.message;
@@ -722,7 +735,7 @@ export default async function handler(req, res) {
         const reading = mostrarContenido && result ?
           result.ok ? await sintetizarNotaSolicitada(message,result.contenido_markdown,{memory,reserveGroq:reservarGroq,receta:Boolean(receta)}) :
             {reply:mensajeErrorUsuario(result.error) || 'No pude leer la nota solicitada.',provider:'formateador'} :
-          HERRAMIENTAS_SOLO_LECTURA.has(call?.name) ? await redactarLecturaRapida(call.name,result,message,today,{memory,reserveGroq:reservarGroq,ambito}) : null;
+          HERRAMIENTAS_SOLO_LECTURA.has(call?.name) ? await redactarLecturaRapida(call.name,result,message,today,{memory,memorias,reserveGroq:reservarGroq,ambito}) : null;
         const reply = mensajeErrorUsuario(result?.error) || reading?.reply || (result ? (result.mensaje || actions.map(a => a.label).join('\n') ||
           'Acción completada.') : (mensajeErrorUsuario(text) || 'Indica la acción que quieres realizar.'));
         const respuestaGuardada = call?.name === 'leer_nota_drive' && result?.ok ? confirmarNotaDrive(result) : mostrarContenido ? null : reply;

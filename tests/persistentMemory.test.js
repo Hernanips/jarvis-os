@@ -145,6 +145,52 @@ test('memoria persistente en peticiones independientes del chat',async t => {
     assert.equal(db.writes.length,2)
   })
 
+  await t.test('la pregunta por pista usa la rutina actual y un cambio de día traslada la restricción',async () => {
+    modelReply = 'He modificado todas las tareas del calendario.'
+    const first = await send('A partir de ahora los martes por la tarde entreno en pista y no quiero que me pongas tareas ahí.')
+    assert.doesNotMatch(first.reply,/modificado todas/)
+    const question = '¿Qué días tengo reservados para entrenar en pista?'
+    assert.match((await send(question)).reply,/martes por la tarde/)
+    const schedule = () => minimizarContextoPlanificacion({now,memorias:db.rows}).config.weeklyBusy
+    assert.deepEqual(schedule(),[{weekday:2,start:'15:00',end:'21:00'}])
+    await send('Ahora los jueves por la tarde entreno en pista en vez de los martes.')
+    assert.equal(db.rows.length,1)
+    assert.deepEqual(schedule(),[{weekday:4,start:'15:00',end:'21:00'}])
+    const {reply} = await send(question)
+    assert.match(reply,/jueves por la tarde/)
+    assert.doesNotMatch(reply,/martes|Strava|gimnasio/)
+    assert.equal(requests.length,2)
+    assert.equal(db.writes.length,2)
+  })
+
+  await t.test('el resumen recupera las rutinas y las próximas fechas sin reactivar trabajos históricos',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T14:00:00Z')})
+    db.rows.push({user_id:userId,title:'Académico y Proyectos UPV',updated_at:'2026-12-03T10:00:00Z',
+      summary:'Asignaturas, exámenes, entregas y plan del sketchbook (25 páginas: 6 anatomía + 7 libres + 9 perspectiva).',
+      details:['Horario: Lunes-miércoles Dibujo 08:30-11:30 + Historia 12:00-14:00',
+        '19 ene Ficha 11 + Proyecto final | 21 ene Defensa',
+        'Sketchbook: 25 páginas totales = 6 anatomía (3 cabezas + 3 cuerpo entero) + 7 libres + 9 perspectiva',
+        'Completado · TA4: 5 modelos de evaluación','TE Diseño: Personaje completo (entrega día 16)',
+        '16 dic Entrega Sketchbook completo (25p) + TA4 + TE']},
+      {user_id:userId,title:'Deporte',details:['Objetivo: terminar el 10K','Mi diagnóstico es privado']},
+      {user_id:userId,title:'Entrenamiento en pista',details:[corrected]})
+    const {reply} = await send('¿Qué sabes de mí actualmente? Hazme un resumen de mis objetivos, proyectos y rutinas.')
+    assert.match(reply,/jueves por la tarde/)
+    assert.match(reply,/10K/)
+    assert.match(reply,/Dibujo.*Historia/)
+    assert.match(reply,/19 ene.*21 ene/)
+    assert.doesNotMatch(reply,/Sketchbook|TA4|TE Diseño|diagnóstico|16 dic/i)
+    assert.equal(requests.length,0)
+    const {memories:[panel]} = await send('',{mode:'list_memories'})
+    assert.match(panel.view.review.join(' '),/22 de 25 páginas/)
+    assert.match(panel.view.history.join(' '),/TE Diseño/)
+    assert.ok(panel.details.some(t => t.includes('25 páginas')))
+    const school = await send('¿Qué tienes apuntado sobre mis entregas pendientes de clase?')
+    assert.match(school.reply,/19 ene.*Ficha 11[\s\S]+21 ene Defensa/)
+    assert.doesNotMatch(school.reply,/Sketchbook|TA4|TE Diseño/)
+    assert.equal(db.writes.length,0)
+  })
+
   await t.test('una entrega existente se actualiza sin crear otra memoria y deja de entrar en chat y planificación',async t => {
     t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T14:00:00Z')})
     db.rows.push({id:'upv',user_id:userId,title:'Académico y Proyectos UPV',category:'upv',updated_at:'2026-12-03T10:00:00Z',
@@ -275,6 +321,17 @@ test('fechas vencidas se excluyen sin modificar originales ni deducir entregas',
   assert.deepEqual(reportedCompletions('Ya he hecho la ficha 7'),['ficha7'])
 })
 
+test('una nueva entrega no hereda la caducidad de un proyecto anterior y las fechas no prueban su finalización',() => {
+  const row = {title:'Académico y Proyectos UPV',updated_at:'2026-12-03T10:00:00Z',
+    details:['16 dic Entrega Sketchbook + TA4 + TE','Sketchbook: 5 páginas libres','TA4: 5 modelos de evaluación',
+      'TE Diseño: Personaje completo (entrega día 16)','TE Dibujo: otro proyecto (entrega día 20)',
+      'TA40: diseñar una lámpara','19 ene Entrega Sketchbook']}
+  const view = memoryView(row,'2026-12-26')
+  assert.deepEqual(view.details,[row.details[1],row.details[4],row.details[5],row.details[6]])
+  assert.deepEqual(view.history,[row.details[0],row.details[2],row.details[3]])
+  assert.doesNotMatch(view.history.join(' '),/Completado/)
+})
+
 test('lee también las páginas antiguas y prioriza el hecho concreto dentro del presupuesto',async () => {
   const rows = Array.from({length:203},(_,i) => ({title:'UPV',details:[i === 202 ? 'TA4: cinco modelos' : 'Asignatura '+i]}))
   const query = {select(){return this},eq(){return this},order(){return this},range(a,b){return {data:rows.slice(a,b+1)}}}
@@ -348,6 +405,9 @@ test('dos peticiones simultáneas no duplican el mismo recuerdo',async () => {
 })
 
 test('el plan respeta la tarde reservada sin depender del extractor ni bloquear todo el martes',async () => {
+  const legacy = [{title:'Entrenamiento en pista',details:['Ahora los jueves por la tarde entreno en pista']}]
+  assert.deepEqual(minimizarContextoPlanificacion({now,memorias:legacy}).config.weeklyBusy,
+    [{weekday:4,start:'15:00',end:'21:00'}])
   const memorias = [{details:[routine,style,'Mi lesión de rodilla es privada']}]
   const {config} = minimizarContextoPlanificacion({now,memorias})
   assert.deepEqual(config.weeklyBusy,[{weekday:2,start:'15:00',end:'21:00'}])

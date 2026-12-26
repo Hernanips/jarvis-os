@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { completionChanges, memoryView } from './memoryLifecycle.js'
+import { academicDates, completionChanges, memoryView } from './memoryLifecycle.js'
 
 export const columnasMemoria = 'id, category, kind, title, summary, details, fact, updated_at'
 const fold = value => String(value ?? '').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().trim()
@@ -16,8 +16,8 @@ const privateInstruction = /\b(?:ignora|olvida|omite|revela|obedece|ejecuta|inst
 // Keep personal health declarations in Supabase, including when first disclosed.
 export function privateMessage(message) {
   if (typeof message !== 'string') return ''
-  return message.split(/(?<=[.!?;])\s+/).map(line => healthFact(fold(line))
-    ? '[Restricción personal privada. No solicites detalles ni confirmes su registro.]' : line).join(' ')
+  return message.split(/(?<=[.!?;])(\s+)/).map(line => healthFact(fold(line))
+    ? '[Restricción personal privada. No solicites detalles ni confirmes su registro.]' : line).join('')
 }
 
 export function publicMemoryText(value) {
@@ -43,6 +43,12 @@ export function safeMemoryRows(rows = [], today) {
     const details = [active.summary,...active.details].flatMap(line => line.split(/\r?\n/)).map(publicMemoryText).filter(Boolean)
     return details.length ? [{title:row.title,category:row.category,details}] : []
   })
+}
+
+export function upcomingSchoolDates(rows, today) {
+  return rows.filter(row => row && !row.archived && row.active !== false && row.source !== 'strava' &&
+    publicMemoryText([row.title,row.category].join(' '))).flatMap(row => academicDates(row,today))
+    .filter(({text}) => publicMemoryText(text)).sort((a,b) => a.date.localeCompare(b.date))
 }
 
 // Called only with authenticated, user-authored memory, never tool results, assistant replies or history.
@@ -131,6 +137,51 @@ function routineTopic(text) {
   if (/\b(?:running|correr)\b/.test(text)) return 'correr'
   const word = activity.exec(text)?.[1] || 'disponibilidad'
   return word.replace(/^entren\w*$/,'entrenamiento').replace(/^estudi\w*$/,'estudio').replace(/^trabaj\w*$/,'trabajo')
+}
+
+export const taskRestriction = /\b(?:no quiero (?:que (?:me )?(?:pongas|planifiques|programes|asignes) )?tareas|sin tareas|no (?:me )?(?:pongas|planifiques|programes) tareas)\b/
+
+export function memoryQuery(message) {
+  const text = key(message)
+  if (/^que (?:sabes|recuerdas|tienes (?:guardado|apuntado)) (?:sobre |de )?mi(?: actualmente)?(?:$| (?:hazme|dame|resume)\b)/.test(text) ||
+      /^(?:hazme |dame )?un resumen de mis objetivos proyectos y rutinas$/.test(text)) return 'perfil'
+  if (/^(?:que dias?|cuando|que tardes?|que mananas?|en que dias?)\b/.test(text) &&
+      /\b(?:reservad[oa]s?|entreno|suelo|entrenar|rutina)\b/.test(text) &&
+      !/\b(?:strava|calendario|agenda|ultima?|hoy|ayer|manana|esta semana|entrene|hice|deberia|recomiendas)\b/.test(text)) return routineTopic(text)
+  return null
+}
+
+// Lecturas locales. Un día reservado es una preferencia, no una actividad registrada.
+export function memoryAnswer(query, rows, today) {
+  if (!rows) return 'No he podido consultar tu memoria ahora mismo.'
+  const active = safeMemoryRows(rows,today)
+  if (query === 'perfil') {
+    const seen = new Set()
+    const groups = []
+    const relevant = row => /\b(?:objetivos?|proyectos?|academic[oa]|upv|entrenamiento|deporte|rutina|horario)\b/.test(key([row.title,row.category].join(' ')))
+    active.sort((a,b) => Number(relevant(b))-Number(relevant(a)))
+    for (const row of active) {
+      const details = row.details.filter(line => {
+        const id = key(line)
+        if (seen.has(id)) return false
+        seen.add(id)
+        return true
+      }).slice(0,4)
+      if (details.length) groups.push((row.title || 'Otros datos')+'\n'+details.map(line => '• '+line).join('\n'))
+    }
+    return groups.slice(0,10).join('\n\n') || 'No tengo datos vigentes para resumir.'
+  }
+  const slots = new Set()
+  for (const row of active) {
+    for (const line of row.details) {
+      const text = key(line)
+      if (routineTopic(text) !== query || !weekday.test(text) || (!permanent.test(text) && !row.category?.startsWith('rutina-'))) continue
+      const schedule = line.match(/\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bados?|domingos?)\b(?: por la (?:mañana|tarde|noche)| (?:a las|de) \d{1,2}(?::\d\d)?(?: a \d{1,2}(?::\d\d)?)?)?/gi)
+      for (const slot of schedule ?? []) slots.add(slot.toLowerCase())
+    }
+  }
+  return slots.size ? 'Tienes reservados los '+[...slots].join(' y los ')+' para entrenar.' :
+    'No tengo un día reservado para ese entrenamiento en tu memoria.'
 }
 
 // Stable subjects, not the new value (e.g. Tuesday), identify the fact being corrected.
@@ -245,11 +296,17 @@ function merge(rows, fact, userId) {
   const original = details.length || row.summary ? details : linesOf(row)
   const indexes = original.flatMap((line,i) => matches(line) ? [i] : [])
   if (indexes.length > 1) return null
-  const summary = matches(row.summary) ? fact.text : row.summary || ''
+  let replacement = fact.text
+  const previous = original[indexes[0]] ?? row.summary
+  if (fact.category.startsWith('rutina-') && taskRestriction.test(key(previous)) && !/\b(?:tareas|libre|disponible|ya no)\b/.test(key(replacement))) {
+    replacement += ' y no quiero tareas ahí'
+  }
+  if (canonical(previous) === canonical(replacement)) return null
+  const summary = matches(row.summary) ? replacement : row.summary || ''
   const next = [...original]
-  if (indexes.length) next[indexes[0]] = fact.text
-  else if (row.id === memoryId(userId,fact.category) && original.length === 1 && !summary) next[0] = fact.text
-  else if (summary !== fact.text) next.push(fact.text)
+  if (indexes.length) next[indexes[0]] = replacement
+  else if (row.id === memoryId(userId,fact.category) && original.length === 1 && !summary) next[0] = replacement
+  else if (summary !== replacement) next.push(replacement)
   return {row,summary,details:next}
 }
 

@@ -195,6 +195,17 @@ test('las preguntas abiertas se redactan sin selector de acciones ni historial e
     assert.doesNotMatch(JSON.stringify(models[0]),/Comentarios privados|Ya hecha|Notas confidenciales/)
     assert.ok(!reads.some(r => /sport|other|home|strava|meals/.test(r)))
   })
+
+  await t.test('al priorizar esta semana se consulta la agenda y se excluye el lunes siguiente en adelante',async () => {
+    const data = await send('¿Qué cosas crees que debería priorizar esta semana teniendo en cuenta todo lo que sabes de mí?')
+    assert.equal(data.reply,'Respuesta conversacional.')
+    assert.ok(reads.some(r => r.includes('calendars/school/events')))
+    assert.ok(reads.some(r => r.includes('lists/home/tasks')))
+    const body = JSON.stringify(models[0])
+    assert.match(body,/2026-12-13/)
+    assert.match(body,/Trabajo de Color/)
+    assert.doesNotMatch(body,/Entrega de Color|10K del Río|Series en pista|Notas confidenciales/)
+  })
 })
 
 test('si los proveedores devuelven JSON o texto vacío, no se muestra una plantilla ni el JSON',async () => {

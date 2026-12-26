@@ -85,7 +85,7 @@ input, textarea { font-size: 16px; }
 }
 .btn-secondary, .plan-actions button + button, .mem-delete-btn { border: var(--line); }
 .btn-primary, .plan-actions button, .msg-edit-actions button, .assistant > .msg-edit-save { padding: var(--sm) var(--lg); }
-.icon-top-btn, .action-circle-btn, .doc-action-btn, .mini-icon-btn, .msg-tts-btn, .msg-copy-btn {
+.icon-top-btn, .action-circle-btn, .doc-action-btn, .mini-icon-btn, .msg-tts-btn {
     color: var(--text-muted);
     border: 1px solid transparent;
 }
@@ -204,10 +204,10 @@ header { padding-top: env(safe-area-inset-top); border-bottom: var(--line); back
 }
 .msg-user-text { min-width: 0; }
 .msg-user-bar, .msg-tts-bar, .msg-edit-actions { display: flex; align-items: center; }
-.msg-edit-btn, .user .msg-copy-btn { opacity: .75; color: inherit; }
-.mem-history { margin-top: var(--md); color: var(--text-muted); font-size: 13px; }
-.mem-history summary { cursor: pointer; padding: 8px 0; }
-.msg-edit-btn svg, .msg-tts-btn svg, .mini-icon-btn svg { width: 16px; height: 16px; }
+.msg-edit-btn, .msg-copy-btn { opacity: .75; color: inherit; }
+.mem-history, .plan-card details { margin-top: var(--md); color: var(--text-muted); font-size: 13px; }
+.mem-history summary, .plan-card summary { cursor: pointer; padding: 8px 0; }
+.msg-edit-btn svg, .msg-copy-btn svg, .msg-tts-btn svg, .mini-icon-btn svg { width: 16px; height: 16px; }
 .user.editing { width: 100%; display: block; padding: var(--md); }
 .msg-edit-textarea { display: block; width: 100%; line-height: 1.5; resize: none; }
 .msg-edit-actions { justify-content: flex-end; gap: var(--sm); margin-top: var(--md); }
@@ -527,12 +527,12 @@ header { padding-top: env(safe-area-inset-top); border-bottom: var(--line); back
 .doc-quote { border-left: 2px solid var(--border-strong); padding-left: var(--md); color: var(--text-muted); }
 
 @media (hover: hover) {
-    :where(.icon-top-btn, .action-circle-btn, .doc-action-btn, .receipts-summary, .chip, .chip-action, .btn-secondary, .msg-tts-btn, .msg-copy-btn, .mini-icon-btn, .icon-option-btn, .icon-picker-trigger, .mem-back-btn, .plan-actions button + button):hover:not(:disabled),
+    :where(.icon-top-btn, .action-circle-btn, .doc-action-btn, .receipts-summary, .chip, .chip-action, .btn-secondary, .msg-tts-btn, .mini-icon-btn, .icon-option-btn, .icon-picker-trigger, .mem-back-btn, .plan-actions button + button):hover:not(:disabled),
     .mem-row:hover, .receipt-chip.clickable:hover { background-color: var(--bg-hover); color: var(--text-strong); }
     :is(.btn-primary, .google-btn, #planMode, .plan-actions button:first-child, .mem-edit-send, .send-btn,
         .msg-edit-save, .listening .action-circle-btn):not(:disabled):hover { filter: brightness(.9); }
     .delete:hover:not(:disabled), .mem-delete-btn:hover:not(:disabled) { color: var(--alert-ink); background: var(--alert-bg); }
-    .msg-edit-btn:hover { opacity: 1; background: transparent; color: inherit; }
+    .msg-edit-btn:hover, .msg-copy-btn:hover { opacity: 1; background: transparent; color: inherit; }
 }
 @media (max-width: 600px) {
     .brand { font-size: 12px; gap: var(--sm); }

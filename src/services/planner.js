@@ -242,7 +242,10 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
       if (block.weekday === weekday) slots = cut(slots,
         boundary(day,clock(block.start),false), boundary(day,clock(block.end),true))
     }
-    days.push({day, slots, used, excluded:excludedWeekdays.has(weekday)})
+    const dedicated = (config.dedicated ?? []).filter(block => block.day === day).map(block => ({
+      sources:block.sources, start:boundary(day,clock(block.start),false), end:boundary(day,clock(block.end),true),
+    }))
+    days.push({day, slots, used, dedicated, excluded:excludedWeekdays.has(weekday)})
   }
   const predecessor = new Map()
   for (const seriesBlocks of series.values()) {
@@ -272,7 +275,11 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   function workSlots(j,d,after = -Infinity) {
     const start = j.row.work_start ? boundary(d.day,clock(j.row.work_start),false) : -Infinity
     const end = j.row.work_end ? boundary(d.day,clock(j.row.work_end),true) : Infinity
-    return d.slots.map(([a,b]) => [Math.max(a,start,after),Math.min(b,end)]).filter(([a,b]) => a < b)
+    let slots = d.slots
+    for (const block of d.dedicated) {
+      if (!block.sources.includes(j.row.source_id ?? j.id)) slots = cut(slots,block.start,block.end)
+    }
+    return slots.map(([a,b]) => [Math.max(a,start,after),Math.min(b,end)]).filter(([a,b]) => a < b)
   }
   function recordNewUnit(row) {
     // Units of an item are interchangeable when allocating time. Insert each

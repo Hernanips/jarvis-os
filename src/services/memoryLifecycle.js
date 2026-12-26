@@ -31,24 +31,80 @@ function segments(text) {
   return text.split(separator).map(s => s.trim()).filter(Boolean)
 }
 
+// Relaciona solo entregables identificables dentro del mismo bloque. Nunca
+// deduce que se ha aprobado una asignatura porque haya pasado un examen.
+function assignments(text) {
+  const plain = fold(text)
+  const tags = refs(text)
+  if (/\bsketchbook\b/.test(plain)) tags.push('sketchbook')
+  if (/\bTE\b/.test(text)) tags.push('te')
+  return tags
+}
+
+function inconsistentTotal(line) {
+  const text = fold(line).replace(/\([^()]*\)/g,'')
+  const match = /\b(\d+) (paginas|dibujos|laminas)(?: totales)?\s*[:=]\s*(.+)/.exec(text)
+  if (!match) return null
+  const counts = match[3].split('+').map(part => /^\s*(\d+)\b/.exec(part)?.[1])
+  if (counts.length < 2 || !counts.every(Boolean)) return null
+  const sum = counts.reduce((total,n) => total + Number(n),0)
+  const label = {paginas:'páginas',dibujos:'dibujos',laminas:'láminas'}[match[2]]
+  return sum === Number(match[1]) ? null :
+    'El desglose suma '+sum+' de '+match[1]+' '+label+'. Revisa el total antes de usarlo.'
+}
+
 export function memoryView(row, today = madrid(Date.now())) {
   const details = Array.isArray(row.details) ? row.details.filter(v => typeof v === 'string' && v.trim()) : []
   const anchor = row.updated_at && Number.isFinite(Date.parse(row.updated_at)) ? madrid(row.updated_at) : null
   const history = []
+  const review = new Set()
+  const source = details.length || row.summary ? details : String(row.fact ?? '').split(/\n/).map(s => s.replace(/^\s*[-•*]\s*/,''))
+  const deadlines = new Map()
+  for (const part of [row.summary || '',...source].flatMap(segments)) {
+    const date = dated(part,anchor)
+    if (!date || !/\bentregas?\b/.test(fold(part)) || /\b(?:cada|anual|desde|semanal)\b/.test(fold(part))) continue
+    for (const id of assignments(part)) {
+      if (!deadlines.has(id)) deadlines.set(id,new Set())
+      deadlines.get(id).add(date)
+    }
+  }
+  function expiredLink(part) {
+    const text = fold(part)
+    if (dated(part,anchor) || /\b(?:horario|rutina|preferencia|cada|nuevo|pendiente|proximo|repetir|aplazad\w*)\b/.test(text)) return false
+    const day = /\bdia (\d{1,2})\b/.exec(text)?.[1]
+    const ids = assignments(part)
+    return ids.length && ids.every(id => {
+      const dates = deadlines.get(id)
+      if (dates?.size !== 1 || (id === 'te' && !day)) return false
+      const [date] = dates
+      return date < today && (!day || Number(day) === Number(date.slice(-2)))
+    })
+  }
   const active = text => {
     const school = academic.test(fold([row.title,row.category,text].join(' ')))
-    const parts = segments(text)
+    const parts = segments(text).flatMap(part => part.split(/\s+y\s+(?=(?:el )?plan del sketchbook\b)/i))
     const current = parts.filter(part => {
       const date = school && dated(part,anchor)
       const past = date && date < today && !/\b(?:cada|anual|desde|horario|hasta|semanal)\b/.test(fold(part))
-      if (!part.startsWith(completed) && !past) return true
+      const warning = inconsistentTotal(part)
+      if (warning) review.add(warning)
+      if (!part.startsWith(completed) && !past && !warning && !(school && expiredLink(part))) return true
       history.push(part)
       return false
     })
     return current.length === parts.length ? text : current.join(' | ')
   }
-  const source = details.length || row.summary ? details : String(row.fact ?? '').split(/\n/).map(s => s.replace(/^\s*[-•*]\s*/,''))
-  return {summary:active(row.summary || ''),details:source.map(active).filter(Boolean),history}
+  return {summary:active(row.summary || ''),details:source.map(active).filter(Boolean),history,review:[...review]}
+}
+
+export function academicDates(row,today) {
+  if (!academic.test(fold([row.title,row.category].join(' ')))) return []
+  const anchor = Number.isFinite(Date.parse(row.updated_at)) ? madrid(row.updated_at) : null
+  const {summary,details} = memoryView(row,today)
+  return [summary,...details].flatMap(segments).flatMap(text => {
+    const date = dated(text,anchor)
+    return date && date >= today ? [{date,text}] : []
+  })
 }
 
 // Only an explicit, affirmative report may retire a named assignment.

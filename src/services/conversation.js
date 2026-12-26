@@ -26,13 +26,14 @@ const agenda = /\b(?:calendarios?|agenda|horarios?|huecos?|citas?|reuniones|even
 
 export function fuentesConversacion(message) {
   const text = fold(message)
-  const personal = /\b(?:mis?|tengo|llevo|he (?:comido|entrenado|hecho|cenado|desayunado)|comi|que me quedan|me va bien|me viene bien|estoy|pendientes?|project|upv|lo (?:comido|entrenado) hoy)\b/.test(text)
+  const priorities = /\bprioriz\w*\b/.test(text)
+  const personal = priorities || /\b(?:mis?|tengo|llevo|he (?:comido|entrenado|hecho|cenado|desayunado)|comi|que me quedan|me va bien|me viene bien|estoy|pendientes?|project|upv|lo (?:comido|entrenado) hoy)\b/.test(text)
   const deporte = personal && (sports.test(text) || (/\bmi carga\b/.test(text) && !/\b(?:trabajo|tareas?|clase)\b/.test(text)))
   const comidas = personal && food.test(text)
   const pendientes = personal && tasks.test(text)
-  const calendario = deporte || (personal && agenda.test(text))
+  const calendario = priorities || deporte || (personal && agenda.test(text))
   const ambito = deporte && !pendientes ? ambitoAgenda('agenda de deporte') : ambitoAgenda('agenda ' + text)
-  return {deporte,comidas,pendientes,calendario,ambito}
+  return {deporte,comidas,pendientes,calendario,ambito,estaSemana:/\besta semana\b/.test(text)}
 }
 
 // Selecciona hechos por tema y por línea. Nunca se envían filas completas de Supabase.
@@ -64,12 +65,16 @@ export function memoriaRelevante(rows, fuentes, sanitize) {
 
 export function agendaRelevante(google, fuentes, hoy, sanitize) {
   const eventos = []
+  const seen = new Set()
   for (const rows of Object.values(google?.eventos_por_calendario ?? google?.eventos ?? {})) {
     for (const row of rows) {
       const [titulo,fecha] = row.split(' [Notas:')[0].split(' -> ')
       if (!/^\d{4}-\d\d-\d\d \([^)]+\) (?:\d\d:\d\d a \d\d:\d\d|\(Todo el día\))$/.test(fecha) || fecha.slice(0,10) < hoy) continue
       const nombre = sanitize(titulo)
-      if (nombre) eventos.push({nombre,fecha})
+      if (fuentes.hasta && fecha.slice(0,10) > fuentes.hasta) continue
+      const key = JSON.stringify([nombre,fecha])
+      if (nombre && !seen.has(key)) eventos.push({nombre,fecha})
+      seen.add(key)
     }
   }
   eventos.sort((a,b) => a.fecha.localeCompare(b.fecha))
@@ -82,6 +87,7 @@ export function agendaRelevante(google, fuentes, hoy, sanitize) {
   for (const rows of Object.values(google?.tareas ?? {})) {
     for (const row of rows) {
       if (row.estado !== 'PENDIENTE') continue
+      if (fuentes.hasta && row.fecha?.slice(0,10) > fuentes.hasta) continue
       const nombre = sanitize(row.titulo)
       if (nombre) tareas.push({nombre,fecha:row.fecha?.slice(0,10) || null})
     }
