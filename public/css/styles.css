@@ -335,7 +335,8 @@ header { padding-top: env(safe-area-inset-top); border-bottom: var(--line); back
 .plan-tasks .plan-move::before { content: "→"; background: transparent; border: 1px solid var(--border-strong); color: var(--text-main); }
 .plan-tasks li::first-line { font: var(--label); color: var(--text-muted); }
 .plan-tasks small { font-size: 11px; }
-.plan-tasks .plan-list { display: inline-block; max-width: 100%; margin-left: .4em; white-space: normal; }
+.plan-tasks .plan-list { overflow-wrap: anywhere; }
+.plan-tasks .plan-warning { color: var(--alert-ink); font-weight: 600; }
 .plan-card h4.plan-conflicts, .plan-card ul.plan-conflicts { background: var(--alert-bg); border-left: 2px solid var(--nothing-red); }
 .plan-card h4.plan-conflicts {
     margin-bottom: 0;

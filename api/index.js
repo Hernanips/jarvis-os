@@ -1,6 +1,6 @@
 import { supabase } from '../src/config/clients.js';
 import { memoryView, reportedCompletions } from '../src/services/memoryLifecycle.js';
-import { columnasMemoria, compactMemory, durableFacts, implicitStatement, memoryAnswer, memoryQuery, publicMemoryText, readTurnMemory, saveTurnMemory, withMemory } from '../src/services/persistentMemory.js';
+import { columnasMemoria, compactMemory, durableFacts, implicitStatement, memoryAnswer, memoryQuery, pendingBibDates, publicMemoryText, readTurnMemory, saveTurnMemory, withMemory } from '../src/services/persistentMemory.js';
 import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta, mensajeErrorUsuario } from '../src/services/executor.js';
 import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/services/stravaApi.js';
@@ -507,10 +507,21 @@ export default async function handler(req, res) {
         return res.status(200).json(data);
       }
       const turno = chat ? ultimoTurno(body.history) : null;
-      const preguntaMemoria = chat && memoryQuery(body.message);
+      const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
+      const preguntaMemoria = chat && !memoriaChat && memoryQuery(body.message);
       if (preguntaMemoria) {
-        const reply = memoryAnswer(preguntaMemoria,await memoria());
-        return responder({reply,actions:[],docs:[],provider:'formateador'},true);
+        const rows = await memoria();
+        const dorsales = preguntaMemoria === 'revision' && rows && pendingBibDates(rows,today);
+        let calendar;
+        if (dorsales?.length) {
+          calendar = await ejecutarAccionGoogle('consultar_calendario',{
+            start_date:dorsales.map(d => d.start).sort()[0],end_date:dorsales.map(d => d.end).sort().at(-1)
+          },googleToken,userId,googleRefreshToken,{
+            ambito:ambitoAgenda('agenda de deporte'),soloContexto:true,signal:AbortSignal.timeout(7000)
+          }).catch(() => ({ok:false}));
+        }
+        const reply = memoryAnswer(preguntaMemoria,rows,today,calendar);
+        return responder({reply,actions:[],docs:[],provider:'formateador',newGoogleToken:calendar?._newGoogleAccessToken ?? null},true);
       }
       const receta = chat && consultaReceta(body.message);
       const avances = chat && !abierta && !memoriaChat && !receta && progresoDirecto(body.message);
@@ -527,7 +538,6 @@ export default async function handler(req, res) {
       const declaracion = chat && Boolean(facts.length || statement) && !redistribuir && !pidePlanificacion(body.message);
       const conversacion = (abierta || declaracion) && !continuacion && !memoriaChat && !accionCalendario && !analizarNota && !receta;
       const ambito = chat && !continuacion && !conversacion && ambitoAgenda(body.message);
-      const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
       const agendaDirecta = chat && !continuacion && consultaAgenda(body.message,today);
       const lecturaDirigida = continuacion || conversacion || agendaDirecta || ambito || analizarNota || receta || tipoReferencia;
       const planSolicitado = chat && !avances && !memoriaChat && !lecturaDirigida && pidePlanificacion(body.message);

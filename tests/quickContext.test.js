@@ -112,13 +112,19 @@ test('continuidad y filtros de la PWA entre invocaciones independientes',async t
     const s = fixture(t)
     t.mock.timers.setTime(Date.parse('2026-12-26T14:00:00Z'))
     s.events.games = [{summary:'🏃 Carrera fácil: 7 km • 7km',start:{date:'2026-12-27'},end:{date:'2026-12-28'}}]
+    s.events.games.push({summary:'🏃 10km Carrera larga • 10km',start:{date:'2027-01-01'},end:{date:'2027-01-02'}},
+      {summary:'🏃 Intervalos: 800-400-200 • 5km',start:{date:'2026-12-29'},end:{date:'2026-12-30'}})
     s.events.mine = [event('uno','Reunión',30),event('dos','Reunión',31)]
     const {reply} = await send('Dime qué tengo en el calendario.')
     assert.match(reply,/26 dic.*1 ene.*Domingo.*Carrera fácil: 7 km · Todo el día · Deporte/s)
     assert.equal(reply.match(/Reunión · 17:00–21:00/g).length,2)
     assert.doesNotMatch(reply,/7km/)
+    assert.match(reply,/10 km Carrera larga · Todo el día/)
+    assert.match(reply,/Intervalos: 800-400-200 • 5 km/)
+    assert.equal(reply.match(/10 km/g).length,1)
     const tomorrow = await send('¿Qué tengo en el calendario mañana?')
     assert.match(tomorrow.reply,/27 dic.*Carrera fácil/s)
+    assert.equal(tomorrow.referencia.titulo,'🏃 Carrera fácil: 7 km • 7km')
     assert.doesNotMatch(tomorrow.reply,/Reunión/)
     const next = await send('¿Qué tengo en el calendario la semana que viene?')
     assert.match(next.reply,/28 dic.*3 ene.*Reunión/s)

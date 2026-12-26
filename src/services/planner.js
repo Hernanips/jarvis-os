@@ -238,14 +238,19 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
     for (const [a, b] of preservedBlocks) slots = cut(slots, Math.floor(a), Math.ceil(b))
     const used = Math.max(0, end - start) - slots.reduce((sum,[a,b]) => sum + b - a, 0)
     for (const [a, b] of occupied) slots = cut(slots, Math.floor(a), Math.ceil(b))
+    const classes = []
+    const noClass = config.classBreaks?.some(({from,until}) => from <= day && day < until)
     for (const block of weeklyBusy) {
-      if (block.weekday === weekday) slots = cut(slots,
-        boundary(day,clock(block.start),false), boundary(day,clock(block.end),true))
+      if (block.weekday !== weekday) continue
+      const interval = [boundary(day,clock(block.start),false), boundary(day,clock(block.end),true)]
+      if (config.classHours?.includes([weekday,block.start,block.end].join('/'))) {
+        if (!noClass) classes.push(interval)
+      } else slots = cut(slots,...interval)
     }
     const dedicated = (config.dedicated ?? []).filter(block => block.day === day).map(block => ({
       sources:block.sources, start:boundary(day,clock(block.start),false), end:boundary(day,clock(block.end),true),
     }))
-    days.push({day, slots, used, dedicated, excluded:excludedWeekdays.has(weekday)})
+    days.push({day, slots, used, dedicated, classes, excluded:excludedWeekdays.has(weekday)})
   }
   const predecessor = new Map()
   for (const seriesBlocks of series.values()) {
@@ -275,11 +280,18 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   function workSlots(j,d,after = -Infinity) {
     const start = j.row.work_start ? boundary(d.day,clock(j.row.work_start),false) : -Infinity
     const end = j.row.work_end ? boundary(d.day,clock(j.row.work_end),true) : Infinity
-    let slots = d.slots
+    let slots = d.slots, explicit = false
     for (const block of d.dedicated) {
       if (!block.sources.includes(j.row.source_id ?? j.id)) slots = cut(slots,block.start,block.end)
+      else explicit = true
     }
-    return slots.map(([a,b]) => [Math.max(a,start,after),Math.min(b,end)]).filter(([a,b]) => a < b)
+    const within = slots.map(([a,b]) => [Math.max(a,start,after),Math.min(b,end)]).filter(([a,b]) => a < b)
+    if (!d.classes.length) return within
+    slots = within
+    for (const interval of d.classes) slots = cut(slots,...interval)
+    // Solo «quiero reservar esta franja para X» puede prevalecer sobre el
+    // horario de clase inferido. Se avisa antes de aplicar la propuesta.
+    return explicit && !slots.some(([a,b]) => b-a >= j.duration) ? within : slots
   }
   function recordNewUnit(row) {
     // Units of an item are interchangeable when allocating time. Insert each
@@ -412,7 +424,12 @@ export function planTasks({now, busyBlocks = [], existingTasks = [], newItems = 
   }
   // An external reference to the original single unit waits for the entire job.
   const titles = new Map(jobs.map(j => [j.id,j.row.title ?? j.row.titulo]))
+  const classes = days.flatMap(d => d.classes)
   for (const row of [...diff.toCreate,...diff.toMove]) {
+    if (classes.length) {
+      const start = instant(row.start), end = instant(row.end)
+      if (classes.some(([a,b]) => start < b && end > a)) row.classWarning = true
+    }
     if (row.dependencies?.length) row.dependencies = row.dependencies.map(id =>
       id === row.source_id+'/1' ? id : completionIds.get(id) ?? id)
   }

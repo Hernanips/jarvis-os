@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { academicDates, completionChanges, memoryView } from './memoryLifecycle.js'
+import { academicDates, bibDates, completionChanges, memoryView } from './memoryLifecycle.js'
 
 export const columnasMemoria = 'id, category, kind, title, summary, details, fact, updated_at'
 const fold = value => String(value ?? '').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().trim()
@@ -143,6 +143,9 @@ export const taskRestriction = /\b(?:no quiero (?:que (?:me )?(?:pongas|planifiq
 
 export function memoryQuery(message) {
   const text = key(message)
+  if (/\b(?:memoria|recuerdos?|datos guardados)\b/.test(text) &&
+      /\b(?:desactualiz\w*|contradic\w*|incoheren\w*|obsolet\w*|por revisar)\b/.test(text) &&
+      !/^(?:olvida|elimina|borra|actualiza|corrige|cambia|edita)\b/.test(text)) return 'revision'
   if (/^que (?:sabes|recuerdas|tienes (?:guardado|apuntado)) (?:sobre |de )?mi(?: actualmente)?(?:$| (?:hazme|dame|resume)\b)/.test(text) ||
       /^(?:hazme |dame )?un resumen de mis objetivos proyectos y rutinas$/.test(text)) return 'perfil'
   if (/^(?:que dias?|cuando|que tardes?|que mananas?|en que dias?)\b/.test(text) &&
@@ -151,26 +154,64 @@ export function memoryQuery(message) {
   return null
 }
 
-// Lecturas locales. Un día reservado es una preferencia, no una actividad registrada.
-export function memoryAnswer(query, rows, today) {
-  if (!rows) return 'No he podido consultar tu memoria ahora mismo.'
-  const active = safeMemoryRows(rows,today)
-  if (query === 'perfil') {
-    const seen = new Set()
-    const groups = []
-    const relevant = row => /\b(?:objetivos?|proyectos?|academic[oa]|upv|entrenamiento|deporte|rutina|horario)\b/.test(key([row.title,row.category].join(' ')))
-    active.sort((a,b) => Number(relevant(b))-Number(relevant(a)))
-    for (const row of active) {
-      const details = row.details.filter(line => {
-        const id = key(line)
-        if (seen.has(id)) return false
-        seen.add(id)
-        return true
-      }).slice(0,4)
-      if (details.length) groups.push((row.title || 'Otros datos')+'\n'+details.map(line => '• '+line).join('\n'))
-    }
-    return groups.slice(0,10).join('\n\n') || 'No tengo datos vigentes para resumir.'
+export function pendingBibDates(rows,today) {
+  return safeMemoryRows(rows,today).flatMap(row => row.details.map(line => bibDates(line,today))).filter(Boolean)
+}
+
+function reviewMemory(rows,today,calendar) {
+  const notes = new Set()
+  for (const row of rows) {
+    if (!row || row.archived || row.active === false || row.source === 'strava') continue
+    for (const issue of memoryView(row,today).review) notes.add(issue)
   }
+  const events = Object.values(calendar?.eventos_por_calendario ?? {}).flat()
+  for (const {start,end,km} of pendingBibDates(rows,today)) {
+    for (const event of events) {
+      const [title,date] = event.split(' -> ')
+      if (!date || date.slice(0,10) < start || date.slice(0,10) > end || !/\bdorsal(?:es)?\b/i.test(title)) continue
+      const distances = [...title.matchAll(/\b(\d+)\s?km?\b/gi)].map(m => Number(m[1]))
+      if (distances.length !== 1 || distances[0] === km) continue
+      notes.add('En memoria, la recogida de dorsal es para el '+km+'K. En el calendario figura como '+distances[0]+
+        'K el '+date.slice(0,10)+'. Podrían compartir recogida o ser pruebas distintas. Conviene verificarlo antes de cambiar la memoria.')
+    }
+  }
+  if (calendar && !calendar.ok) notes.add('No pude contrastar la recogida de dorsales con el calendario.')
+  return notes.size ? [...notes].join('\n\n') : 'No he detectado discrepancias en los datos que he podido comprobar. Las fechas académicas pasadas se conservan en el historial.'
+}
+
+function profileSummary(active) {
+  const groups = new Map(), seen = new Set()
+  for (const row of active) {
+    const topic = key([row.title,row.category].join(' '))
+    const sport = /\b(?:carreras?|deporte|deportivos?)\b/.test(topic)
+    const school = /\b(?:academic[oa]|upv|clases)\b/.test(topic)
+    const routine = /\b(?:rutina|entrenamiento|horario)\b/.test(topic)
+    const label = routine ? 'Tu rutina' : sport ? 'Tus objetivos deportivos' : school ? 'En clase' : row.title || 'Otros datos'
+    const lines = groups.get(label) ?? []
+    for (const detail of row.details) {
+      if (seen.has(key(detail))) continue
+      seen.add(key(detail))
+      if (row.details.length > 1 && /^(?:horario de clases,|objetivos y plan de carreras|preferencia: tareas atomicas)/.test(fold(detail))) continue
+      const line = detail.replace(/^(?:ahora |a partir de ahora )?los (.+?) entreno en (.+?)(?: y no quiero.*)?$/i,'Entrenas en $2 los $1')
+        .replace(/^participar en /i,'Quieres participar en ').replace(/^mi objetivo es /i,'Tu objetivo es ')
+        .replace(/^prefiero /i,'Prefieres ').replace(/^horario:\s*/i,'Tu horario habitual es ')
+        .replace(/\b(lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)[-–](lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)\b/gi,'$1 y $2')
+        .replace(/\s*\|\s*/g,'. ').replace(/\s*\+\s*(?=[A-Za-zÁÉÍÓÚ])/g,' y ')
+      lines.push(line.replace(/\.?$/,'.'))
+    }
+    if (lines.length) groups.set(label,lines)
+  }
+  const main = ['Tu rutina','Tus objetivos deportivos','En clase']
+  return [...new Set([...main,...groups.keys()])].filter(label => groups.has(label)).slice(0,8)
+    .map(label => '**'+label+'**\n'+groups.get(label).slice(0,4).join(' ')).join('\n\n') || 'No tengo datos vigentes para resumir.'
+}
+
+// Lecturas locales. Un día reservado es una preferencia, no una actividad registrada.
+export function memoryAnswer(query, rows, today, calendar) {
+  if (!rows) return 'No he podido consultar tu memoria ahora mismo.'
+  if (query === 'revision') return reviewMemory(rows,today,calendar)
+  const active = safeMemoryRows(rows,today)
+  if (query === 'perfil') return profileSummary(active)
   const slots = new Set()
   for (const row of active) {
     for (const line of row.details) {
@@ -215,7 +256,8 @@ function subject(text, known = false) {
     return ['objetivo-' + routineTopic(text),'Objetivo personal']
   }
   const gear = equipment.exec(text)
-  if (gear && (known || /\b(?:tengo|uso|utilizo|llevo|mi nueva|mi nuevo|me he comprado|he cambiado|entreno con)\b/.test(text))) {
+  if (gear && !/\b(?:tengo que|hay que|quiero dedicar|me queda|debo revisar)\b/.test(text) &&
+      (known || /\b(?:tengo|uso|utilizo|llevo|mi nueva|mi nuevo|me he comprado|he cambiado|entreno con)\b/.test(text))) {
     return ['equipo-' + gear[1].replace('bicicleta','bici'),'Material · ' + gear[1]]
   }
   if (/\b(?:estudio|curso|estoy cursando|mis asignaturas son|me he matriculado|estoy en)\b/.test(text) &&

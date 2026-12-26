@@ -111,6 +111,17 @@ test('solo una tarea pedida expresamente usa el jueves evitado y respeta las cla
   assert.equal(diff.toCreate.find(t => t.source_id === 'expresa').start,thursday+'T11:00:00.000Z')
 })
 
+test('reservar una franja concreta no permite pisar Google Calendar ni una rutina privada', () => {
+  const tuesday = '2026-12-15'
+  const task = item('p',1,{title:'Porfolio',work_date:tuesday,work_start:'09:00',work_end:'14:00',estimated_minutes_per_unit:120})
+  const config = {weeklyBusy:[{weekday:2,start:'08:30',end:'14:00'},{weekday:2,start:'11:00',end:'14:00'}],
+    classHours:['2/08:30/14:00'],dedicated:[{sources:['p'],day:tuesday,start:'09:00',end:'14:00'}]}
+  const busyBlocks = [{start:tuesday+'T09:00:00+01:00',end:tuesday+'T10:30:00+01:00'}]
+  const result = run({newItems:[task],config,busyBlocks})
+  assert.equal(result.toCreate.length,0)
+  assert.equal(result.conflicts[0].missingMinutes,90)
+})
+
 test('descuenta clases, exámenes y entrenos aunque se solapen', () => {
   const busyBlocks = [block('09:00','12:00'), block('11:30','13:30'), block('16:00','18:00')]
   const diff = run({busyBlocks, newItems: [item('ejercicio', 5, {due_date: day, estimated_minutes_per_unit: 60})]})

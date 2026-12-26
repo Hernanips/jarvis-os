@@ -49,7 +49,7 @@ function blocksAllDay(event, calendarTitle) {
   const explicitBlock = /^\[?(?:ocupad[oa]|bloqueo|no disponible|fuera de (?:la )?oficina|(?:dia )?festivo|feriado|public holiday)\b/
   const holidayCalendar = /\b(?:festivos|feriados|holidays)\b/
   if (explicitBlock.test(title) || holidayCalendar.test(calendar)) return true
-  const reminder = /\b(?:entregas?|entregar|deadlines?|recordatorios?|entrenamientos?|entrenos?|training|workouts?|runna)\b/
+  const reminder = /\b(?:entregas?|entregar|deadlines?|recordatorios?|entrenamientos?|entrenos?|training|workouts?|runna|deporte|deportes)\b/
   // Calendar uses opaque as its default. Known all-day reminders do not
   // reserve time unless the event explicitly describes a block.
   return event.transparency === 'opaque' && !reminder.test(title) && !reminder.test(calendar)
@@ -127,7 +127,7 @@ export function crearGoogleCalendarAdapter({userId, supabaseClient, accessToken,
     const from = instant(timeMin), until = instant(timeMax)
     if (until <= from) throw new RangeError('Rango de Calendar vacío o invertido')
     const range = {timeMin:new Date(from).toISOString(), timeMax:new Date(until).toISOString(), timeZone:madrid}
-    const intervals = [], entregas = []
+    const intervals = [], entregas = [], classBreaks = []
     function add(start, end) {
       if (end <= start) throw new RangeError('Evento con intervalo vacío o invertido')
       if (end > from && start < until) intervals.push([Math.max(start,from), Math.min(end,until)])
@@ -153,6 +153,15 @@ export function crearGoogleCalendarAdapter({userId, supabaseClient, accessToken,
           const date = start?.date ?? isoEnZona(instant(start?.dateTime,start?.timeZone ?? cal.timeZone)).slice(0,10)
           entregas.push({title:event.summary,date})
         }
+        if (start?.date && end?.date && !['outOfOffice','focusTime'].includes(event.eventType)) {
+          const label = normalizeLabel(event.summary)
+          const academic = /\b(?:academic[oa]|upv|clases|universidad)\b/.test(normalizeLabel(cal.summary))
+          if (/^(?:sin clases?|no (?:hay|tengo) clases?|(?:dia |periodo )?no lectivo|vacaciones (?:escolares|universitarias|academicas|upv))\b/.test(label) ||
+              (academic && /^vacaciones\b/.test(label))) {
+            classBreaks.push({from:start.date,until:end.date})
+            continue
+          }
+        }
         if (event.transparency === 'transparent') continue
         if (start?.date && !start.dateTime && !blocksAllDay(event, cal.summary)) continue
         add(instant(start?.dateTime ?? start?.date, start?.timeZone ?? cal.timeZone),
@@ -167,7 +176,7 @@ export function crearGoogleCalendarAdapter({userId, supabaseClient, accessToken,
       else merged.push(interval)
     }
     const busyBlocks = merged.map(([start,end]) => ({start:isoEnZona(start), end:isoEnZona(end)}))
-    return {busyBlocks,entregas}
+    return {busyBlocks,entregas,classBreaks}
   }
   return {leerCalendarioPlan,leerBloquesOcupados:async range => (await leerCalendarioPlan(range)).busyBlocks}
 }

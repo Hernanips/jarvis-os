@@ -33,7 +33,7 @@ export function fuentesConversacion(message) {
   const pendientes = personal && tasks.test(text)
   const calendario = priorities || deporte || (personal && agenda.test(text))
   const ambito = deporte && !pendientes ? ambitoAgenda('agenda de deporte') : ambitoAgenda('agenda ' + text)
-  return {deporte,comidas,pendientes,calendario,ambito,estaSemana:/\besta semana\b/.test(text)}
+  return {deporte,comidas,pendientes,calendario,ambito,priorities,estaSemana:/\besta semana\b/.test(text)}
 }
 
 // Selecciona hechos por tema y por línea. Nunca se envían filas completas de Supabase.
@@ -52,6 +52,7 @@ export function memoriaRelevante(rows, fuentes, sanitize) {
       for (const line of value.split(/[\n;|]/)) {
         const key = fold(line)
         if (proyecto && !(tema + ' ' + key).includes(proyecto)) continue
+        if (fuentes.priorities && /\b(?:tareas atomicas|tarea independiente|una tarea por|google tasks)\b/.test(key)) continue
         if (!temas.some(re => re.test(key)) && !(temas.some(re => re.test(tema)) &&
           /\b(?:objetivo|prefiero|preferencia|evitar|meta|disponibilidad|plazo|prioridad)\b/.test(key))) continue
         const fact = sanitize(line)
@@ -80,8 +81,15 @@ export function agendaRelevante(google, fuentes, hoy, sanitize) {
   eventos.sort((a,b) => a.fecha.localeCompare(b.fecha))
   if (fuentes.deporte) {
     // Un entreno recurrente no debe ocultar la carrera para la que se está preparando.
-    const carrera = e => /\b(?:carrera|maraton|competicion|trail|triatlon|\d+\s?km?)\b/.test(fold(e.nombre))
-    eventos.sort((a,b) => Number(carrera(b)) - Number(carrera(a)))
+    const importance = ({nombre}) => {
+      const name = fold(nombre)
+      if (/\b(?:carrera (?:larga|facil|suave)|rodaje|series|intervalos|entreno|tirada)\b/.test(name)) return 0
+      if (/\bdorsal(?:es)?\b/.test(name)) return 1
+      return /\b(?:carrera|maraton|competicion|trail|triatlon|\d+\s?k)\b/.test(name) ? 2 : 0
+    }
+    // Reservar hueco también para las sesiones más próximas.
+    const races = eventos.filter(e => importance(e)).sort((a,b) => importance(b)-importance(a)).slice(0,2)
+    eventos.splice(0,eventos.length,...races,...eventos.filter(e => !races.includes(e)))
   }
   const tareas = []
   for (const rows of Object.values(google?.tareas ?? {})) {
@@ -89,7 +97,8 @@ export function agendaRelevante(google, fuentes, hoy, sanitize) {
       if (row.estado !== 'PENDIENTE') continue
       if (fuentes.hasta && row.fecha?.slice(0,10) > fuentes.hasta) continue
       const nombre = sanitize(row.titulo)
-      if (nombre) tareas.push({nombre,fecha:row.fecha?.slice(0,10) || null})
+      const fecha = row.fecha?.slice(0,10) || null
+      if (nombre) tareas.push({nombre,fecha,...(fecha && fecha < hoy && {atrasada:true})})
     }
   }
   tareas.sort((a,b) => (a.fecha || '9999').localeCompare(b.fecha || '9999'))

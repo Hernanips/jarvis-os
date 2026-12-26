@@ -31,6 +31,23 @@ function segments(text) {
   return text.split(separator).map(s => s.trim()).filter(Boolean)
 }
 
+// Las fechas de fin dictadas son inclusivas. Calendar ya proporciona fin exclusivo.
+export function classBreak(text,anchor) {
+  const signal = /\b(?:vacaciones|sin clases?|no (?:hay|tengo|tenemos) clases?|no lectiv[oa]s?)\b/
+  const line = fold(text).split(/[.;!\n|]/).find(part => signal.test(part))
+  if (!line || /[?¿]|\b(?:si tengo|no estoy de vacaciones|no hay vacaciones|vacaciones (?:laborales|del trabajo|de la oficina))\b/.test(line)) return null
+  const [first,second] = line.trim().split(/\s+(?:al|hasta(?: el)?)\s+/)
+  let from = dated(first,anchor)
+  // «Sin clase del 27 al 31 de diciembre» comparte mes y año.
+  const startDay = /\bdel (\d{1,2})$/.exec(first)
+  const month = second && spanish.exec(second)
+  if (!from && startDay && month) from = dated(startDay[1]+' '+month[2]+' '+(month[3] || ''),anchor)
+  const last = second ? dated(second,from) : from
+  if (!from || !last || ![from,last].every(d => Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d)) ||
+      last < from || Date.parse(last)-Date.parse(from) > 120*86400000) return null
+  return {from,until:new Date(Date.parse(last)+86400000).toISOString().slice(0,10)}
+}
+
 // Relaciona solo entregables identificables dentro del mismo bloque. Nunca
 // deduce que se ha aprobado una asignatura porque haya pasado un examen.
 function assignments(text) {
@@ -85,10 +102,14 @@ export function memoryView(row, today = madrid(Date.now())) {
     const parts = segments(text).flatMap(part => part.split(/\s+y\s+(?=(?:el )?plan del sketchbook\b)/i))
     const current = parts.filter(part => {
       const date = school && dated(part,anchor)
-      const past = date && date < today && !/\b(?:cada|anual|desde|horario|hasta|semanal)\b/.test(fold(part))
+      const vacation = date && classBreak(part,anchor)
+      const past = vacation ? vacation.until <= today :
+        date && date < today && !/\b(?:cada|anual|desde|horario|hasta|semanal)\b/.test(fold(part))
       const warning = inconsistentTotal(part)
-      if (warning) review.add(warning)
-      if (!part.startsWith(completed) && !past && !warning && !(school && expiredLink(part))) return true
+      if (warning) review.add((/\bsketchbook\b/.test(fold(part)) ? 'Sketchbook. ' : '')+warning)
+      const stray = row.category?.startsWith('equipo-') && /\b(?:tengo que|quiero dedicar)\b/.test(fold(part))
+      if (stray) review.add('Este recuerdo de material parece una tarea puntual. Puedes revisarlo en el historial.')
+      if (!part.startsWith(completed) && !past && !warning && !stray && !(school && expiredLink(part))) return true
       history.push(part)
       return false
     })
@@ -103,8 +124,21 @@ export function academicDates(row,today) {
   const {summary,details} = memoryView(row,today)
   return [summary,...details].flatMap(segments).flatMap(text => {
     const date = dated(text,anchor)
-    return date && date >= today ? [{date,text}] : []
+    return date && date >= today && !classBreak(text,anchor) ? [{date,text}] : []
   })
+}
+
+// Solo se comparan recogidas con una fecha y una prueba identificables.
+export function bibDates(line,today) {
+  const text = fold(line)
+  const distance = text.match(/\b(\d+)\s?km?\b/g) ?? []
+  const note = text.match(/\b(?:recogida|recoger)\b[^.]*\bdorsal(?:es)?\b[^.]*/)?.[0]
+  if (!note || distance.length !== 1) return null
+  const end = dated(note,today)
+  if (!end || end < today || Date.parse(end)-Date.parse(today) > 90*86400000) return null
+  const first = /\b(\d{1,2})\s*(?:-|–|y|al)\s*\d{1,2}\b/.exec(note)?.[1]
+  const start = first && Number(first) <= Number(end.slice(-2)) ? end.slice(0,8)+first.padStart(2,'0') : end
+  return {start,end,km:parseInt(distance[0],10)}
 }
 
 // Only an explicit, affirmative report may retire a named assignment.

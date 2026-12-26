@@ -22,8 +22,8 @@ function dayText(day) {
 }
 
 function title(row) {
-  const label = row.title || row.titulo || row.id;
-  return row.unit && !label.endsWith(' (' + row.unit + ')') ? label + ' · ' + row.unit : label;
+  const label = row.title || row.titulo || 'Tarea sin título';
+  return row.unit && row.unit !== '1/1' && !label.endsWith(' (' + row.unit + ')') ? label + ' · ' + row.unit : label;
 }
 
 function changeText(entry) {
@@ -45,6 +45,21 @@ function conflictText(c,names) {
   if (c.reason === 'fragmentation') return 'Necesita un hueco continuo de ' + c.requiredMinutes + ' min.';
   const hours = Math.floor(c.missingMinutes / 60), minutes = c.missingMinutes % 60;
   return 'Faltan ' + [hours && hours + ' h', minutes && minutes + ' min'].filter(Boolean).join(' ') + '.';
+}
+
+function conflictLines(conflicts,names) {
+  const groups = new Map();
+  for (const c of conflicts) {
+    const label = names.get(c.id) || 'Tarea sin título';
+    const key = JSON.stringify([c.id?.replace(/\/\d+$/,''),label,c.reason,c.requiredMinutes,c.dependencies]);
+    const group = groups.get(key);
+    if (!group) groups.set(key,{...c,label,count:1});
+    else {
+      group.count++;
+      if (c.reason === 'capacity') group.missingMinutes += c.missingMinutes;
+    }
+  }
+  return [...groups.values()].map(c => [c.label,c.count > 1 && c.count+' unidades',conflictText(c,names)].filter(Boolean).join(' · '));
 }
 
 export function esPropuestaPlan(data) {
@@ -92,9 +107,10 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
     item.className = action === 'Crear' ? 'plan-create' : 'plan-move';
     if (task.previousTitle && task.previousTitle !== task.title) append(item,'small','\nAntes: ' + task.previousTitle);
     if (task.preferInClass) append(item,'small','\nEn clase si es posible. El horario indicado queda como alternativa.');
+    if (task.classWarning) append(item,'small','\nEsta franja coincide con tu horario habitual de clase. Comprueba que ese día estás libre antes de aplicar.').className = 'plan-warning';
     if (task.due_date) append(item, 'small', '\nEntrega el ' + dayText(task.due_date));
     if (task.lista_nombre || action === 'Crear') {
-      append(item, 'small', ' · Lista: ' + (task.lista_nombre || 'Predeterminada')).className = 'plan-list';
+      append(item, 'small', '\nLista: ' + (task.lista_nombre || 'Predeterminada')).className = 'plan-list';
     }
   }
   function section(label, lines, className = 'plan-changes') {
@@ -109,14 +125,14 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
   section('Marcar como hechas', diff.toComplete.map(t => [title(t),t.lista_nombre].filter(Boolean).join(' · ')));
   section('Por aclarar', questions, 'plan-questions');
   for (const c of conflicts) if (c.title) names.set(c.id,c.title);
-  section('Conflictos', conflicts.map(c => (names.get(c.id) || c.id) + ' · ' + conflictText(c,names)), 'plan-conflicts');
+  section('Conflictos', conflictLines(conflicts,names), 'plan-conflicts');
   const external = data.cambiosExternos?.cambios ?? [];
   if (external.length) {
     const details = append(card,'details','');
     append(details,'summary','Cambios en Google Tasks · ' + external.length);
     const list = append(details,'ul','');
     for (const e of external) {
-      append(list,'li',(e.title?.trim() || e.cambios?.titulo || names.get(e.id) || e.id) + ' · ' + changeText(e));
+      append(list,'li',(e.title?.trim() || e.cambios?.titulo || names.get(e.id) || 'Tarea sin título') + ' · ' + changeText(e));
     }
   }
 
@@ -169,8 +185,10 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
       if (!Array.isArray(receipts)) throw new Error('No se han recibido los recibos de Google Tasks.');
       actions.replaceChildren();
       status.textContent = 'Plan aplicado.';
+      const lists = new Map([...diff.toCreate,...diff.toMove,...diff.toUpdate,...diff.toComplete]
+        .filter(t => t.lista && t.lista_nombre).map(t => [t.lista,t.lista_nombre]));
       section('Recibos de Google Tasks', receipts.map(r =>
-        [r.titulo, r.estado === 'completed' ? 'Hecha' : r.fecha_planificada && dayText(r.fecha_planificada), r.google_task_id].filter(Boolean).join(' · ')));
+        [r.titulo, r.estado === 'completed' ? 'Hecha' : r.fecha_planificada && dayText(r.fecha_planificada), lists.get(r.lista)].filter(Boolean).join(' · ')));
     } catch (e) {
       if (e.status === 409 || Date.now() >= expires) { expire(); return; }
       if (e.status === 400) { blocked('La propuesta ya no es válida. Vuelve a pedir el plan.'); return; }

@@ -346,6 +346,40 @@ test('una extracción de 450 min en new_3 ocupa sábado, domingo y lunes y conse
   assert.deepEqual(saved.map(r => r.dependencias),[[],[saved[0].id],[saved[1].id]])
 })
 
+test('vacaciones con fechas solo suspenden clases de memoria, manteniendo citas y reservas personales',async () => {
+  const userId = randomUUID()
+  for (const source of ['calendario','memoria']) {
+    const details = ['Horario: Martes-jueves Color 08:30-11:30 + Programación 12:00-14:00',
+      'Los martes por la tarde entreno en pista y no quiero tareas ahí']
+    if (source === 'memoria') details.push('Vacaciones de Navidad del 23 de diciembre al 6 de enero')
+    const supabaseClient = database([],[{user_id:userId,title:'Académico UPV',updated_at:'2026-12-03T10:00:00Z',details}])
+    const dates = ['2026-12-29','2027-01-05','2027-01-12']
+    const result = await ejecutarModoPlan({mode:'plan_preview',message:'Organízame los tres repasos de Color'},{
+      userId,supabaseClient,now:new Date('2026-12-26T18:29:00Z'),accessToken:'test',
+      env:{...env,LLM_PRIMARY_PROVIDER:'gemini'},
+      fetch:async (url,init) => {
+        assert.equal(init.method === 'POST',url.includes('generativelanguage'))
+        if (url.includes('calendarList')) return response({items:[{id:'clases',summary:'Académico'}]})
+        if (url.includes('/clases/events')) return response({items:[
+          ...(source === 'calendario' ? [{summary:'Vacaciones de Navidad',transparency:'transparent',
+            start:{date:'2026-12-23'},end:{date:'2027-01-07'}}] : []),
+          {summary:'Tutoría',start:{dateTime:'2026-12-29T09:00:00+01:00'},end:{dateTime:'2026-12-29T10:00:00+01:00'}},
+        ]})
+        if (url.includes('users/@me/lists?')) return response({})
+        const newItems = dates.map((work_date,i) => ({title:'Repasar tema '+i,work_date,estimated_minutes_per_unit:60}))
+        const text = JSON.stringify({newItems})
+        return response({candidates:[{content:{parts:[{text}]}}]})
+      },
+    })
+    assert.deepEqual(result.body.conflicts,[],source)
+    assert.ok(result.body.planId)
+    assert.deepEqual(result.body.diff.toCreate.map(t => t.start),[
+      '2026-12-29T09:00:00.000Z','2027-01-05T08:00:00.000Z','2027-01-12T13:00:00.000Z',
+    ],source)
+    assert.ok(result.body.diff.toCreate.every(t => !t.classWarning))
+  }
+})
+
 test('plan_preview deja libres de tareas las clases del lunes 14 y martes 15 del horario UPV', async () => {
   const userId = randomUUID()
   const horario = 'Horario: Lunes-miércoles Dibujo 08:30-11:30 + Historia 12:00-14:00 | Martes-jueves Color 08:30-11:30 + Programación 12:00-14:00'

@@ -38,7 +38,7 @@ function workInDictation(message, now) {
   }
   const text = plain(message)
   const breakBeforeDay = /\s+(?=el (?:domingo|lunes|martes|miercoles|jueves|viernes|sabado) (?:por|de) la (?:manana|tarde|noche) (?:no quiero|no puedo|sin tareas|quiero (?:dejarlo|reservarlo|guardarlo))\b)/g
-  for (const clause of text.replace(breakBeforeDay,';').split(/[,.;!?\n]+|\s+(?:bueno|en realidad|perdon)\b/)) {
+  for (const clause of text.replace(breakBeforeDay,';').split(/[,.;!?\n]+|\s+(?:bueno|en realidad|perdon|ahi es verdad|(?:no )?espera(?:te)?|me corrijo)\b/)) {
     const ref = assignment(clause)
     const period = /\b(?:por|de) la (manana|tarde|noche)\b/.exec(clause)
     const timeText = period ? clause.replace(period[0],'') : clause
@@ -63,11 +63,13 @@ function workInDictation(message, now) {
     const target = /\b(?:dejarlo|reservarlo|guardarlo) para (.+)/.exec(clause)
     windows.push({ref,window,terms:new Set(topicWords(target?.[1] ?? clause)),target:Boolean(target)})
   }
-  const due = new RegExp('\\b(?:dibujos|laminas|paginas) [^,.;!?]{1,80}? para el ('+weekdays.join('|')+')\\b(?!\\s+\\d)','g')
+  const due = new RegExp('\\b(?:dibujos|laminas|paginas) [^.;!?]{1,80}? para el ('+weekdays.join('|')+')\\b(?!\\s+\\d)','g')
   const deadlines = [...text.matchAll(due)].map(([description,day]) => ({terms:topicWords(description),date:nextDay(day)}))
   const duration = new RegExp('\\bdedicar '+numero+' (horas?|minutos?) a (?:\\w+ )?(?:el |la |mi )?(\\w{4,})\\b','g')
   const durations = [...text.matchAll(duration)].map(([,value,unit,term]) => ({term,minutes:valor(value)*(unit.startsWith('hora') ? 60 : 1)}))
-  return {windows,reserved,deadlines,durations}
+  const tomorrow = /^(?:organizame|planifica(?:me)?|reparte(?:me)?) para manana\b/.test(text) &&
+    !/\b(?:entrega\w*|limite|vence|plazo|pasado manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b/.test(text)
+  return {windows,reserved,deadlines,durations,tomorrow:tomorrow && nextDay('manana')}
 }
 
 // Calendar titles stay on the server. Use the date only when the deliverable is identifiable.
@@ -93,6 +95,10 @@ function applyCalendarConstraints(input, message, entregas) {
       !w.ref && titleWords.length && (w.target ? w.terms.size && [...w.terms].every(word => terms.has(word)) : titleWords.every(word => w.terms.has(word))) &&
       (!input.replanDates[task.id] || !w.window.work_date || w.window.work_date === input.replanDates[task.id]))
     const result = {...task}
+    if (spoken.tomorrow && task.status !== 'pending') {
+      result.work_date = spoken.tomorrow
+      if (result.due_date === spoken.tomorrow) result.due_date = null
+    }
     const duration = spoken.durations.filter(d => d.minutes > 0 && d.minutes <= 1440 && titleWords.includes(d.term))
     if (duration.length === 1 && task.quantity === 1 &&
         input.newItems.filter(t => topicWords(plain(t.title)).includes(duration[0].term)).length === 1) {
@@ -100,7 +106,7 @@ function applyCalendarConstraints(input, message, entregas) {
       result.estimated = false
     }
     const due = spoken.deadlines.filter(d => titleWords.some(w => /^(?:dibujos?|laminas?|paginas?)$/.test(w)) &&
-      titleWords.filter(w => !['terminar','dibujar','sketchbook'].includes(w)).every(w => d.terms.includes(w)))
+      titleWords.filter(w => !['terminar','dibujar','sketchbook'].includes(w)).every(w => d.terms.some(term => term.replace(/s$/,'') === w.replace(/s$/,''))))
     if (due.length === 1) result.due_date = due[0].date
     if (dates.size === 1) result.due_date = candidates[0].date
     if (windowsForTask.length === 1) {
@@ -150,7 +156,11 @@ async function prepararOperacionesGoogle(diff, catalog, deps) {
     task.lista = destination?.id ?? null
     task.lista_nombre = destination?.title ?? byId.get(task.lista) ?? null
     const suffix = task.unit && !task.unit.endsWith('/1') ? ' (' + task.unit + ')' : ''
-    if (suffix && !task.title.endsWith(suffix)) task.title += suffix
+    if (suffix) {
+      const total = task.unit.split('/')[1]
+      task.title = task.title.replace(new RegExp('\\s*\\('+total+'(?: (?:paginas|páginas|dibujos|láminas|unidades))?\\)$','i'),'')
+      if (!task.title.endsWith(suffix)) task.title += suffix
+    }
   }
   for (const task of [...diff.toMove,...diff.toUpdate,...diff.toComplete]) task.lista_nombre = byId.get(task.lista) ?? null
 }

@@ -43,17 +43,18 @@ test('agrupa por día de Madrid, muestra entrega y cambios móviles y solo permi
   const taskText = card.nodes().find(n => n.tag === 'li' && n.textContent.includes('Historia'));
   assert.match(taskText.textContent,/~30 min est\./);
   assert.match(taskText.nodes().map(n => n.textContent).join(''),
-    /Historia \(1\/3\)\s+Entrega el lunes, 14 de diciembre de 2026 · Lista: UPV/);
+    /Historia \(1\/3\)\s+Entrega el lunes, 14 de diciembre de 2026\nLista: UPV/);
   assert.ok(card.nodes().some(n => n.textContent === 'Inglés · completada'));
   const apply = card.button('Aplicar plan');
   const pending = apply.click();
   assert.equal(apply.disabled,true);
   await apply.click();
   assert.equal(calls,1);
-  resolve({receipts:[{titulo:'Historia (1/3)',google_task_id:'google-id'}]});
+  resolve({receipts:[{titulo:'Historia (1/3)',google_task_id:'google-id',lista:'upv-id'}]});
   await pending;
   assert.equal(card.nodes().some(n => n.tag === 'button'),false);
-  assert.ok(card.nodes().some(n => n.textContent === 'Historia (1/3) · google-id'));
+  assert.ok(card.nodes().some(n => n.textContent === 'Historia (1/3) · UPV'));
+  assert.ok(!card.nodes().some(n => /google-id|upv-id/.test(n.textContent)));
 });
 
 test('distingue encargos y unidades y pliega el histórico de sincronización', t => {
@@ -76,9 +77,21 @@ test('los cambios muestran el título guardado de una tarea borrada y la lista q
   assert.ok(lines.some(n => n.textContent === 'Boceto de Color · eliminada'));
   assert.ok(!lines.some(n => n.textContent.includes(deleted.id)));
   const taskText = lines.find(n => n.textContent.includes(task.title));
-  assert.match(taskText.nodes().map(n => n.textContent).join(''), /Repasar Dibujo · Lista: UPV$/);
+  assert.match(taskText.nodes().map(n => n.textContent).join(''), /Repasar Dibujo\nLista: UPV$/);
 });
 
+test('una unidad no lleva fracción, avisa de las clases y suma conflictos del mismo encargo', t => {
+  const conflicts = [1,2,3,4].map(n => ({id:'dibujos/'+n,title:'Dibujos libres',reason:'capacity',requiredMinutes:30,missingMinutes:30}));
+  const task = {id:'p',title:'Porfolio',unit:'1/1',classWarning:true,start:'2026-12-29T08:00:00Z',end:'2026-12-29T10:00:00Z'};
+  const card = render(t,{diff:{toCreate:[task],conflicts},planId:null});
+  const text = card.nodes().map(n => n.textContent).join(' ');
+  assert.doesNotMatch(text,/1\/1|dibujos\//);
+  assert.match(text,/horario habitual de clase/);
+  assert.match(text,/Dibujos libres · 4 unidades · Faltan 2 h/);
+  assert.equal(text.match(/Faltan/g).length,1);
+  assert.equal(card.button('Aplicar plan'),undefined);
+  assert.equal(conflicts[0].missingMinutes,30);
+});
 test('la tarjeta distingue la preferencia de dibujar en clase de la franja libre reservada', t => {
   const task = {id:'p',title:'Sketchbook: 2 páginas perspectiva',preferInClass:true,
     start:'2026-12-16T13:00:00Z',end:'2026-12-16T14:00:00Z'};

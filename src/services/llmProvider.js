@@ -3,7 +3,8 @@ import { llamarOllamaLocal, transcribirAudioLocal } from './localLlm.js'
 import { contextoChatStrava, resumirConsultaStrava } from './stravaInsights.js'
 import { agendaRelevante, memoriaRelevante } from './conversation.js'
 import { pideRedistribucion } from './planningIntent.js'
-import { correctQuantities, inventory, inventoryIssues, uniformChecklist } from './planInventory.js'
+import { classBreak } from './memoryLifecycle.js'
+import { alignDictation, correctQuantities, inventory, inventoryIssues, uniformChecklist } from './planInventory.js'
 import { classifiedStatement, compactMemory as turnFacts, safeMemoryRows, withMemory, privateMessage, taskRestriction, upcomingSchoolDates } from './persistentMemory.js'
 
 const instruction = [
@@ -141,20 +142,37 @@ function memoryExcludedWeekdays(facts) {
   })
 }
 
-function memoryClassHours(facts) {
+function memoryClassHours(rows, configured) {
   const weekday = '(?:' + weekdayNames.join('|') + ')s?'
   const groups = new RegExp('\\b' + weekday + '(?:\\s*(?:[-–—]|,\\s*(?:y\\s+)?|\\by\\b)\\s*' + weekday + ')*\\b','g')
   const day = new RegExp('\\b(' + weekdayNames.join('|') + ')s?\\b','g')
   const times = /\b(\d{2}:\d{2})\s*(?:a|hasta|[-–—])\s*(\d{2}:\d{2})\b/g
   const minutes = time => Number(time.slice(0,2)) * 60 + Number(time.slice(3))
-  return facts.flatMap(fact => {
+  const classes = [], fixed = [...configured]
+  for (const row of rows) {
+    const academic = /\b(?:academico|academica|upv|universidad|clases?|estudios)\b/.test(fold([row.title,row.category].join(' ')))
+    for (const fact of row.details) {
+      const {reserva,hours} = readHours(fact)
+      const inferred = !reserva && (academic || /\b(?:clases?|dibujo|historia|programacion|asignaturas?)\b/.test(fold(fact))) &&
+        !/\b(?:laboral|trabajo|oficina|tienda)\b/.test(fold(fact))
+      if (inferred) classes.push(...hours)
+      else fixed.push(...hours)
+    }
+  }
+  // Si el mismo intervalo viene también de una reserva, siempre es obligatorio.
+  const key = b => [b.weekday,b.start,b.end].join('/')
+  const reserved = new Set(fixed.filter(Boolean).map(key))
+  const classHours = [...new Set(classes.map(key).filter(k => !reserved.has(k)))]
+  return {weeklyBusy:[...fixed,...classes],classHours}
+
+  function readHours(fact) {
     const text = fold(fact)
     // Las rutinas antiguas pueden conservar solo el nuevo horario tras un cambio de día.
     const training = /\blos (?:lunes|martes|miercoles|jueves|viernes|sabados|domingos) por la (?:manana|tarde) (?:entreno|salgo a entrenar)\b/.test(text) &&
       !/\b(?:antes|ya no|puedes poner|acepto tareas|si puedo)\b/.test(text)
     const reserva = training || taskRestriction.test(text) || /\b(?:reservad[ao]s?|ocupad[ao]s?)\b/.test(text)
-    if (!reserva && !/^(?:mi\s+)?horario\s*:|\bclases?\b/.test(text)) return []
-    return text.split('|').flatMap(part => {
+    if (!reserva && !/^(?:mi\s+)?horario\s*:|\bclases?\b/.test(text)) return {hours:[]}
+    const hours = text.split('|').flatMap(part => {
       const sections = [...part.matchAll(groups)]
       return sections.flatMap((section, index) => {
         const [days] = section
@@ -177,7 +195,8 @@ function memoryClassHours(facts) {
           [...blocks,...transitions].map(block => ({weekday:weekdayNames.indexOf(name),...block})))
       })
     })
-  })
+    return {hours,reserva}
+  }
 }
 
 function preparePlanContext(raw) {
@@ -205,7 +224,10 @@ function preparePlanContext(raw) {
   const memoriaPlanificacion = compactMemory(facts.filter(line =>
     !/\b(?:prefiero|mi rutina|no quiero tareas|me gusta|suelo|entreno en|a partir de ahora)\b/.test(fold(line))))
   const configuredHours = Array.isArray(config.weeklyBusy) ? config.weeklyBusy : []
-  const restrictions = normalizeSchedule({...config,weeklyBusy:[...configuredHours,...memoryClassHours(rows.flatMap(r => r.details))]})
+  const {weeklyBusy,classHours} = memoryClassHours(rows,configuredHours)
+  const restrictions = normalizeSchedule({...config,weeklyBusy})
+  const classBreaks = [...(raw.classBreaks ?? []),classBreak(mensaje,today),
+    ...rows.flatMap(row => row.details.map(line => classBreak(line,today)))].filter(Boolean)
   const excluded = [...new Set([...restrictions.excludedWeekdays,...memoryExcludedWeekdays(facts)])]
   if (excluded.length) limits.excludedWeekdays = excluded
   if (restrictions.weeklyBusy.length) limits.weeklyBusy = restrictions.weeklyBusy
@@ -253,7 +275,7 @@ function preparePlanContext(raw) {
     config: limits,
   }
   const pendingIds = new Map(visible.map((row,i) => ['p'+(i+1),row.id]))
-  return {context,pendingIds,source}
+  return {context,pendingIds,source,school:classHours.length ? {classHours,classBreaks} : {}}
 }
 
 /** Project only facts and task labels useful to the current plan. */
@@ -481,7 +503,7 @@ function workHours(item, path) {
   return hours
 }
 
-function normalize(parsed, existingTasks, mensaje, pendingIds) {
+function normalize(parsed, existingTasks, mensaje, pendingIds, source) {
   if (!Array.isArray(parsed?.newItems)) invalidPlan('newItems','se esperaba una lista')
   const questions = parsed.dudas_criticas ?? []
   if (!Array.isArray(questions) || !questions.every(q => typeof q === 'string' && q.trim())) {
@@ -522,7 +544,9 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
     if (item.allowExcludedDay === true && out.preferred_date) out.allowExcludedDay = true
     return out
   })
-  const requested = parsed.replanTaskIds ?? []
+  // «Teniendo en cuenta lo que ya tengo» aporta contexto, no permiso para
+  // mover otras tareas. Las órdenes explícitas de mover usan el flujo normal.
+  const requested = source.dictated ? [] : parsed.replanTaskIds ?? []
   if (!Array.isArray(requested)) invalidPlan('replanTaskIds','se esperaba una lista')
   const moves = new Map(), moveHours = new Map()
   for (const [index,move] of requested.entries()) {
@@ -546,7 +570,7 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
   const satisfechas = new Set()
   const duplicates = new Map()
   const revisarDuplicados = /\b(?:apuntad[oa]s?|ya (?:tengo|esta|estan)|que (?:me )?falta)\b/.test(fold(mensaje))
-  const newItems = proposed.filter(item => {
+  const newItems = alignDictation(source,proposed,mensaje,refs.allocate).filter(item => {
     const entrega = fold(item.title).replace(/^(?:(?:hacer|preparar|enviar|entregar|subir) )?(?:el |la )?/,'').trim()
     if (item.quantity === 1 && enviadas.has(entrega)) {
       if (item.id) satisfechas.add(item.id)
@@ -572,7 +596,7 @@ function normalize(parsed, existingTasks, mensaje, pendingIds) {
   })
   const corrections = correctQuantities(mensaje,newItems)
   return {existingTasks:tasks,newItems:groupSketchbookPages(newItems,refs.allocate),inventoryItems:newItems,corrections,replanTaskIds,replanDates,
-    dudas_criticas,schedule:normalizeSchedule(parsed.restricciones)}
+    dudas_criticas,schedule:normalizeSchedule(source.knownWindows ? {} : parsed.restricciones)}
 }
 
 function httpFault(status) {
@@ -669,6 +693,11 @@ function prepareGroq(config, context) {
       data[key] = data[key].slice(0,-1)
       payload = compactJson(data)
     }
+  }
+  // El mensaje original conserva el inventario completo si la copia de control no cabe.
+  if (data.encargos && room() < groqMinTokens) {
+    delete data.encargos
+    payload = compactJson(data)
   }
   if (room() < groqMinTokens) config.memory = []
   return {payload,format,visibleCount:data.tareasPendientes.length}
@@ -809,8 +838,8 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
   const existingTasks = contexto.existingTasks ?? []
   const checklist = uniformChecklist(minimal,existingTasks)
   if (checklist) {
-    const {schedule,inventoryItems,corrections,...extraction} = normalize(checklist,existingTasks,minimal.mensaje,pendingIds)
-    const plan = {now:minimal.now,busyBlocks,config:checklist.config,...extraction,providerUsed:'formateador'}
+    const {schedule,inventoryItems,corrections,...extraction} = normalize(checklist,existingTasks,minimal.mensaje,pendingIds,source)
+    const plan = {now:minimal.now,busyBlocks,config:{...checklist.config,...project.school},...extraction,providerUsed:'formateador'}
     const issues = inventoryIssues(source,plan,inventoryItems)
     if (!issues.length && !corrections.length) return plan
   }
@@ -827,6 +856,10 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
   if (source.expected || source.entries.length) {
     promptContext.control = 'Comprueba cada encargo y conserva sus unidades. No multipliques la cantidad también en el título. Omite campos opcionales vacíos.'
     if (source.expected) promptContext.tareasEsperadas = source.expected
+    if (source.dictated) {
+      promptContext.encargos = source.entries
+      promptContext.control += ' Un ítem independiente por encargo. Usa las cantidades corregidas. Las tareas previas quedan intactas. No fijes días ni franjas que no se hayan pedido.'
+    }
   }
   // Scheduling facts are already in the projected JSON. Share the remaining facts across retries.
   const today = new Date(minimal.now).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'})
@@ -853,8 +886,8 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     try {
       const deadline = deps.timeoutMs ?? (provider === 'gemini' ? (config.lite ? liteTimeout : geminiTimeout) : source.complex ? 45_000 : 30_000)
       const raw = await timedRequest(config,input,deps,deadline,remaining)
-      const {schedule,inventoryItems,corrections,...extraction} = normalize(parsePlan(raw,config.format === 'text'),existingTasks,minimal.mensaje,provider === 'groq' ? groqIds : pendingIds)
-      const planConfig = {...minimal.config}
+      const {schedule,inventoryItems,corrections,...extraction} = normalize(parsePlan(raw,config.format === 'text'),existingTasks,minimal.mensaje,provider === 'groq' ? groqIds : pendingIds,source)
+      const planConfig = {...minimal.config,...project.school}
       if (schedule.excludedWeekdays.length) {
         planConfig.excludedWeekdays = [...new Set([...(planConfig.excludedWeekdays ?? []),...schedule.excludedWeekdays])]
       }
@@ -1070,6 +1103,7 @@ export async function responderConversacion(message, {hoy,fuentes,memorias,googl
   const priority = memoriaRelevante(safeMemoryRows(memorias,hoy),fuentes,datoConversacion)
   const topical = fuentes.deporte || fuentes.comidas || fuentes.pendientes || fuentes.calendario
   const memory = turnFacts(memorias ?? [],message,{priority,topical,today:hoy})
+    .filter(line => !fuentes.priorities || !/\b(?:tareas atomicas|tarea independiente|una tarea por|google tasks)\b/.test(fold(line)))
   if (google?.ok) {
     const {agenda,pendientes} = agendaRelevante(google,fuentes,hoy,datoConversacion)
     if (agenda.length) contexto.proximosEventos = agenda
@@ -1079,7 +1113,13 @@ export async function responderConversacion(message, {hoy,fuentes,memorias,googl
     contexto.comidasDeHoy = comidas.comidas.map(row => datoConversacion(row.description)).filter(Boolean).slice(-4)
     contexto.totalesDeHoy = comidas.totales_del_dia
   }
+  const guidance = [
+    fuentes.priorities && 'Elige una o dos prioridades concretas y explica qué puede esperar. Comprueba los atrasos antes de recomendar descanso. Omite consejos genéricos de productividad.',
+    fuentes.deporte && 'Valora la preparación prevista. Sin resultados registrados evita afirmar que progresa, está en forma o recupera bien. No confundas una tirada con una competición.',
+    (fuentes.calendario || fuentes.pendientes) && 'Usa las fechas de la consulta. Una agenda parcial o un festivo no demuestran que no haya clase ni entregas. Si los nombres difieren, expresa la duda.',
+  ].filter(Boolean).join(' ')
   const system = 'Responde primero a la pregunta en español, con prosa natural, directa y cercana. Ajusta la extensión a la consulta. ' +
+    guidance + ' ' +
     'Explica el porqué y aporta matices o límites solo si ayudan. Si encaja, sugiere algo práctico que pueda probar. ' +
     'Evita las muletillas y los encabezados fijos. Nunca uses «Para valorar las alternativas», «Valoración de alternativas y límites» ni «Ajuste concreto para probar». ' +
     'Usa solo los datos pertinentes. No inventes pendientes, cantidades, progresos ni resultados. Una fecha pasada no confirma una entrega. ' +
@@ -1180,10 +1220,10 @@ function lecturaEnTexto(tool, result, question, today, visibles, ambito, memoria
         if (seenEvents.has(key)) continue
         seenEvents.add(key)
         const display = result.periodo && parts ? [
-          parts[1].replace(/(\b\d+(?:[.,]\d+)?)\s*km\s*[•·]\s*\1\s*km$/i,'$1 km'),
+          calendarLabel(parts[1]),
           parts[3] ? parts[3]+'–'+parts[4] : 'Todo el día',
           event.includes('🔄(Recurrente)') && 'Recurrente',
-        ].filter(Boolean).join(' · ') : event.replace(' -> ', ' · ')
+        ].filter(Boolean).join(' · ') : (parts ? calendarLabel(parts[1])+event.slice(parts[1].length) : event).replace(' -> ', ' · ')
         events.push({date:parts?.[2] ?? '',time:parts?.[3] ?? '',
           text:shortLabel(display) + ' · ' + shortLabel(calendar)})
       }
@@ -1240,6 +1280,14 @@ function conversationalText(value) {
   try { JSON.parse(text); return '' } catch { return text }
 }
 
+function calendarLabel(title) {
+  const label = title.replace(/\b(\d+(?:[.,]\d+)?)\s*km\b/gi,'$1 km')
+  const suffix = /\s*[•·]\s*(\d+(?:[.,]\d+)? km)$/.exec(label)
+  if (!suffix) return label
+  const main = label.slice(0,suffix.index)
+  return main.match(/\b\d+(?:[.,]\d+)? km\b/g)?.includes(suffix[1]) ? main : label
+}
+
 export async function redactarLecturaRapida(tool, result, question, today, deps = {}) {
   if (tool === 'consultar_entrenos_strava') return {reply:resumirConsultaStrava(result),provider:'formateador'}
   const env = deps.env ?? process.env
@@ -1248,7 +1296,8 @@ export async function redactarLecturaRapida(tool, result, question, today, deps 
   // Solo una lectura con un único resultado visible permite una orden como «bórralo».
   function respuesta(reply,provider) {
     const ref = visibles.length === 1 && visibles[0]
-    return ref?.titulo && reply.includes(ref.titulo) ? {reply,provider,referencia:ref} : {reply,provider}
+    const shown = ref?.titulo && (reply.includes(ref.titulo) || (ref.tipo === 'evento' && reply.includes(calendarLabel(ref.titulo))))
+    return shown ? {reply,provider,referencia:ref} : {reply,provider}
   }
   if ((deps.ambito && tool === 'consultar_estado_dia') || ['consultar_comidas','consultar_peso','consultar_calendario','leer_nota_drive'].includes(tool)) return respuesta(facts,'formateador')
   // Keep complete lines; only the cloud prompt needs to fit the shared budget.

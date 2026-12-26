@@ -24,7 +24,7 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     {id:'jarvis-list-fixture',title:'Project Jarvis'}, {id:'obscura-list-fixture',title:'Project OBSCURA'}]
   const backlog = Array.from({length:16}, (_, i) => ({
     id:randomUUID(), user_id:userId, google_task_id:'old-'+i, lista:'backlog', estado:'pending',
-    titulo:['Vender en Vinted/Wallapop','Organizar armario','Menús'][i] ?? 'Pendiente '+i,
+    titulo:['Vender en Vinted/Wallapop','Organizar armario','Menús','Limpiar el Arenero'][i] ?? 'Pendiente '+i,
     minutos_estimados:null, fecha_planificada:null, creacion_pendiente:false
   }))
   const db = database(backlog)
@@ -32,6 +32,8 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   const deadline = new Date(Date.now() + 3 * 86400000).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'})
   const dictadoCinco = 'Organízame tres TA de Programación de 45 minutos cada uno, un repaso de Color de 25 minutos y una lámina de Dibujo de una hora que entrego el ' + deadline + '.'
   const voz = 'Vale, a ver Esta semana tengo que hacer bastantes cosas Tengo que terminar 4 dibujos de perspectiva Y 3 dibujos libres para el viernes Además quiero dedicar 2 horas a revisar el porfolio Y también tengo que limpiar el acuario Comprar comida para los gatos Y revisar la bicicleta El lunes por la tarde no quiero hacer nada Y el martes por la mañana quiero dejarlo para el porfolio Bueno, en realidad los dibujos libres son cuatro, no tres Es verdad Organízalo teniendo en cuenta lo que ya tengo'
+  const vozReal = 'Vale, a ver, esta semana tengo que hacer bastantes cosas. Tengo que terminar cuatro dibujos de perspectiva, tres dibujos libres para el viernes. Además, quiero dedicar dos horas a revisar el porfolio y también tengo que limpiar el acuario, comprar comida para los gatos y revisar la bicicleta. Luego, el lunes por la tarde no quiero hacer nada y el martes por la mañana quiero dejarlo para el porfolio. ahí es verdad no espérate los dibujos libres son cuatro no tres por organizarlo teniendo en cuenta lo que ya tengo'
+  const horario = 'Horario: Lunes-miércoles Dibujo 08:30-11:30 + Historia 12:00-14:00 | Martes-jueves Color 08:30-11:30 + Programación 12:00-14:00'
   let omitBike = false
   t.mock.method(globalThis,'fetch',async (url,init) => {
     if (new URL(url).hostname.endsWith('googleapis.com') && !url.includes('generativelanguage')) googleMethods.push(init.method)
@@ -48,6 +50,18 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
       assert.equal(request.generationConfig.responseMimeType,'application/json')
       const input = request.contents[0].parts[0].text
       assert.doesNotMatch(input,/Vinted|Organizar armario|Menús/)
+      if (input.includes(vozReal)) {
+        assert.deepEqual(JSON.parse(input).encargos, ['cuatro dibujos de perspectiva','cuatro dibujos libres',
+          'revisar el porfolio','limpiar el acuario','comprar comida para los gatos','revisar la bicicleta'])
+        const newItems = [
+          {title:'Dibujos de perspectiva (4)',quantity:4,estimated_minutes_per_unit:60,lista:'UPV',work_date:'2026-12-30'},
+          {title:'Dibujos libres (4 páginas)',quantity:3,estimated_minutes_per_unit:30,lista:'UPV',due_date:'2026-12-25'},
+          {title:'Revisión del porfolio (2 h)',estimated_minutes_per_unit:120,due_date:'2026-12-27'},
+          {title:'Tareas del hogar: limpiar acuario, comprar comida para gatos, revisar bicicleta',estimated_minutes_per_unit:90,work_date:'2026-12-25'}]
+        const text = JSON.stringify({newItems,replanTaskIds:['p1'],restricciones:{
+          excludedWeekdays:[1,2],weeklyBusy:[{weekday:2,start:'06:00',end:'14:00'}]}})
+        return Response.json({candidates:[{content:{parts:[{text}]}}]})
+      }
       if (input.includes(voz)) {
         const newItems = [{title:'Dibujos de perspectiva',quantity:4},{title:'Dibujos libres',quantity:3},
           {title:'Revisar el portfolio',estimated_minutes_per_unit:45},{title:'Limpiar el acuario'},
@@ -145,6 +159,101 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     assert.equal(portfolio.estimated,false)
     assert.ok(toCreate.every(t => t === portfolio || t.end <= '2026-12-29T05:00:00.000Z' || t.start >= '2026-12-29T13:00'))
     assert.ok(toCreate.every(t => t.end <= '2026-12-28T14:00:00.000Z' || t.start >= '2026-12-28T20:00'))
+    assert.ok(googleMethods.every(m => m === 'GET'))
+  })
+  await t.test('transcripción real con «espérate» y «por organizarlo» conserva seis encargos independientes',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T18:29:00Z')})
+    const records = [{user_id:userId,title:'Académico y Proyectos UPV',details:[horario,
+      'Días libres para estudio: viernes, sábado, domingo, lunes y martes (evitar bloques de trabajo en jueves salvo petición expresa)']},
+      {user_id:userId,title:'Entrenamiento en pista',details:['Ahora los jueves por la tarde entreno en pista']}]
+    const originalFetch = globalThis.fetch
+    const allDay = (summary,date,end,transparency) => ({summary,start:{date},end:{date:end},transparency})
+    t.mock.method(globalThis,'fetch',async (url,init) => {
+      if (!/calendarList|\/calendars\/(sport|holidays)\/events/.test(url)) return originalFetch(url,init)
+      assert.equal(init.method,'GET')
+      if (url.includes('calendarList')) return Response.json({items:[
+        {id:'sport',summary:'Deporte'},{id:'holidays',summary:'Festivos en España'}]})
+      return Response.json({items:url.includes('/sport/') ? [
+        allDay('🏃 Carrera fácil: 7 km','2026-12-27','2026-12-28','opaque'),
+        allDay('🏃 Intervalos: 800-400-200 • 5km','2026-12-29','2026-12-30','opaque'),
+      ] : [
+        allDay('San Esteban','2026-12-26','2026-12-27','transparent'),
+        allDay('Día de la Sagrada Familia','2026-12-27','2026-12-28','transparent'),
+        allDay('Año Nuevo','2027-01-01','2027-01-02','transparent'),
+      ]})
+    })
+    const memory = database([],records)
+    const original = supabase.from
+    t.mock.method(supabase,'from',name => name === 'user_memories' ? memory.from(name) : original(name))
+    const {payload} = await post({message:vozReal})
+    assert.equal(payload.mode,'plan_preview')
+    assert.deepEqual(payload.questions,[])
+    assert.deepEqual(payload.conflicts,[])
+    assert.ok(payload.planId)
+    assert.equal(payload.memoryUpdated,undefined)
+    const {toCreate,unchanged,toMove} = payload.diff
+    assert.deepEqual(toMove,[])
+    assert.equal(unchanged.length,backlog.length)
+    assert.ok(unchanged.some(t => t.title === 'Limpiar el Arenero'))
+    assert.equal(toCreate.length,12)
+    assert.ok(toCreate.every(t => !t.start.startsWith('2026-12-31')))
+    assert.equal(new Set(toCreate.map(t => t.source_id)).size,6)
+    for (const kind of ['perspectiva','libres']) {
+      const tasks = toCreate.filter(t => t.title.includes(kind))
+      assert.deepEqual(tasks.map(t => t.unit),['1/4','2/4','3/4','4/4'])
+      assert.ok(new Set(tasks.map(t => t.start.slice(0,10))).size >= 2)
+      assert.ok(tasks.every(t => t.due_date === '2027-01-01' && !t.title.includes('(4)') && !t.title.includes('4 páginas')))
+    }
+    for (const title of ['Limpiar el acuario','Comprar comida para los gatos','Revisar la bicicleta']) {
+      assert.equal(toCreate.filter(t => t.title === title).length,1)
+    }
+    const portfolio = toCreate.find(t => t.title.includes('porfolio'))
+    assert.equal(portfolio.classWarning,true)
+    assert.equal(toCreate.filter(t => t.classWarning).length,1)
+    assert.ok(portfolio.start >= '2026-12-29T08:00' && portfolio.end <= '2026-12-29T13:00:00.000Z')
+    assert.equal(Date.parse(portfolio.end)-Date.parse(portfolio.start),7200000)
+    assert.ok(toCreate.every(t => t.end <= '2026-12-28T14:00:00.000Z' || t.start >= '2026-12-28T20:00'))
+    assert.ok(googleMethods.every(m => m === 'GET'))
+  })
+  await t.test('el mismo dictado en Preparar un plan con Groq respeta vacaciones y descarta bloqueos inventados',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T18:29:00Z')})
+    const memory = database([],[{user_id:userId,title:'Académico UPV',details:[horario,
+      'Vacaciones de Navidad del 23 de diciembre al 6 de enero']}])
+    const original = supabase.from, originalFetch = globalThis.fetch
+    t.mock.method(supabase,'from',name => name === 'user_memories' ? memory.from(name) : original(name))
+    t.mock.method(supabase,'rpc',async name => {
+      assert.equal(name,'reserve_groq_tokens')
+      return {data:true}
+    })
+    const previous = process.env.PLAN_EXTRACTION_PROVIDER
+    process.env.PLAN_EXTRACTION_PROVIDER = 'groq'
+    process.env.GROQ_MODEL = 'openai/gpt-oss-120b'
+    t.after(() => {
+      if (previous == null) delete process.env.PLAN_EXTRACTION_PROVIDER
+      else process.env.PLAN_EXTRACTION_PROVIDER = previous
+      process.env.GROQ_MODEL = settings.GROQ_MODEL
+    })
+    t.mock.method(globalThis,'fetch',async (url,init) => {
+      if (!url.endsWith('chat/completions')) return originalFetch(url,init)
+      const request = JSON.parse(init.body)
+      assert.ok(Buffer.byteLength(init.body)+256+request.max_completion_tokens < 8000)
+      assert.equal(JSON.parse(request.messages[1].content).mensaje,vozReal)
+      const newItems = ['Dibujos de perspectiva','Dibujos libres','Revisar el porfolio','Limpiar el acuario',
+        'Comprar comida para los gatos','Revisar la bicicleta'].map(title => ({
+          title,work_date:'2026-12-30',due_date:'2026-12-25',estimated_minutes_per_unit:30}))
+      return Response.json({choices:[{message:{content:JSON.stringify({newItems})}}]})
+    })
+    const {payload} = await post({message:vozReal,mode:'plan_preview'})
+    assert.equal(payload.providerUsed,'groq')
+    assert.ok(payload.planId)
+    assert.deepEqual(payload.conflicts,[])
+    assert.deepEqual(payload.questions,[])
+    assert.equal(payload.diff.toCreate.length,12)
+    const portfolio = payload.diff.toCreate.find(t => t.title.includes('porfolio'))
+    assert.equal(portfolio.start,'2026-12-29T08:00:00.000Z')
+    assert.equal(portfolio.end,'2026-12-29T10:00:00.000Z')
+    assert.ok(payload.diff.toCreate.every(t => !t.classWarning))
+    assert.equal(payload.memoryUpdated,undefined)
     assert.ok(googleMethods.every(m => m === 'GET'))
   })
   await t.test('si se omite la bicicleta del dictado, el plan incompleto no se firma', async t => {

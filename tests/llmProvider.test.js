@@ -34,6 +34,22 @@ test('proyecta únicamente los campos permitidos en todos los niveles', () => {
   assert.deepEqual(clean.config, {cutoff:'21:00'})
 })
 
+test('un dictado con hora precisa conserva la cita y no la convierte en trabajo flexible',async () => {
+  const frase = 'Revisar el contrato mañana a las 11:00, comprar fruta, limpiar el acuario, preparar tres láminas de Color el viernes. Organízalo.'
+  const newItems = [
+    {title:'Revisar el contrato',work_date:'2026-12-10',work_start:'11:00',work_end:'12:00',estimated_minutes_per_unit:60},
+    {title:'Comprar fruta'},{title:'Limpiar el acuario'},{title:'Láminas de Color',quantity:3,work_date:'2026-12-11'}]
+  const plan = await extraerPlanificacion(frase,{now},{env:{...env,PLAN_EXTRACTION_PROVIDER:'groq'},fetch:async url => {
+    assert.match(url,/api\.groq\.com/)
+    return answer('groq',{newItems})
+  }})
+  assert.equal(plan.providerUsed,'groq')
+  assert.deepEqual(plan.dudas_criticas,[])
+  assert.equal(plan.newItems[3].work_date,'2026-12-11')
+  const contract = planTasks(plan).toCreate.find(t => t.title === 'Revisar el contrato')
+  assert.equal(contract.start,'2026-12-10T10:00:00.000Z')
+})
+
 test('el horario asigna cada franja solo a los días enumerados con guion, coma o y', () => {
   for (const [first,second] of [
     ['Lunes-miércoles','Martes-jueves'],

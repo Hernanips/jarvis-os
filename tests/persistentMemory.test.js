@@ -4,7 +4,7 @@ import {fileURLToPath} from 'node:url'
 import {compactMemory, durableFacts, readTurnMemory, saveTurnMemory} from '../src/services/persistentMemory.js'
 import {extraerPlanificacion, minimizarContextoPlanificacion} from '../src/services/llmProvider.js'
 import {planTasks} from '../src/services/planner.js'
-import {memoryView, reportedCompletions} from '../src/services/memoryLifecycle.js'
+import {classBreak, memoryView, reportedCompletions} from '../src/services/memoryLifecycle.js'
 import {database as taskDatabase} from './helpers/tasksDatabase.js'
 
 const userId = 'usuario-prueba'
@@ -12,6 +12,17 @@ const routine = 'A partir de ahora los martes por la tarde salgo a entrenar en p
 const corrected = 'Ahora los jueves por la tarde entreno en pista y no quiero tareas ahí'
 const general = '¿Qué diferencia hay entre zona 2 y tempo?'
 const style = 'Prefiero respuestas cortas y directas'
+
+test('una excepción de clases necesita fechas válidas en la misma frase',() => {
+  const day = '2026-12-26'
+  assert.deepEqual(classBreak('Sin clase del 27 al 31 de diciembre',day),{from:'2026-12-27',until:'2027-01-01'})
+  assert.deepEqual(classBreak('Terminar el informe el 27 de diciembre. Vacaciones del 29 de diciembre al 5 de enero',day),
+    {from:'2026-12-29',until:'2027-01-06'})
+  assert.equal(classBreak('Estaré de vacaciones. Entrego el 29 de diciembre.',day),null)
+  assert.equal(classBreak('¿No hay clase el 29 de diciembre?',day),null)
+  assert.equal(classBreak('Vacaciones laborales del 27 al 31 de diciembre',day),null)
+  assert.equal(classBreak('Vacaciones del 2026-12-30 al 2027-01-32',day),null)
+})
 const now = '2026-12-13T10:00:00+01:00'
 
 function database(rows = []) {
@@ -69,9 +80,10 @@ test('memoria persistente en peticiones independientes del chat',async t => {
   const {default:handler} = await import('../api/index.js')
   t.mock.method(supabase.auth,'getUser',async () => ({data:{user:{id:userId}}}))
   t.mock.method(supabase,'rpc',async (_,{amount}) => {assert.ok(amount<8000); return {data:true}})
-  let db,requests,failGemini,modelReply
+  let db,requests,failGemini,modelReply,bib
   t.beforeEach(() => {
     db = database()
+    bib = null
     modelReply = 'Respuesta normal.'
     requests = []
     failGemini = false
@@ -79,7 +91,13 @@ test('memoria persistente en peticiones independientes del chat',async t => {
   const tasks = taskDatabase()
   t.mock.method(supabase,'from',name => name === 'tasks_state' ? tasks.from(name) : db.from(name))
   t.mock.method(globalThis,'fetch',async (url,init) => {
-    const {hostname,pathname} = new URL(url)
+    const {hostname,pathname,searchParams} = new URL(url)
+    if (bib && pathname.endsWith('/calendarList')) return Response.json({items:[
+      {id:'deporte',summary:'Deporte',accessRole:'reader'},{id:'otro',summary:'Personal',accessRole:'owner'}]})
+    if (bib && pathname.endsWith('/events')) {
+      bib.reads.push([pathname,searchParams.get('timeMin'),searchParams.get('timeMax')])
+      return Response.json({items:[{summary:bib.title,start:{date:'2027-01-08'},end:{date:'2027-01-09'}}]})
+    }
     if (pathname.endsWith('/calendarList') || pathname.endsWith('/users/@me/lists')) return Response.json({items:[]})
     const body = JSON.parse(init.body)
     requests.push(body)
@@ -175,7 +193,8 @@ test('memoria persistente en peticiones independientes del chat',async t => {
       {user_id:userId,title:'Deporte',details:['Objetivo: terminar el 10K','Mi diagnóstico es privado']},
       {user_id:userId,title:'Entrenamiento en pista',details:[corrected]})
     const {reply} = await send('¿Qué sabes de mí actualmente? Hazme un resumen de mis objetivos, proyectos y rutinas.')
-    assert.match(reply,/jueves por la tarde/)
+    assert.match(reply,/Entrenas en pista los jueves por la tarde/)
+    assert.doesNotMatch(reply,/•|Ahora los jueves/)
     assert.match(reply,/10K/)
     assert.match(reply,/Dibujo.*Historia/)
     assert.match(reply,/19 ene.*21 ene/)
@@ -188,6 +207,25 @@ test('memoria persistente en peticiones independientes del chat',async t => {
     const school = await send('¿Qué tienes apuntado sobre mis entregas pendientes de clase?')
     assert.match(school.reply,/19 ene.*Ficha 11[\s\S]+21 ene Defensa/)
     assert.doesNotMatch(school.reply,/Sketchbook|TA4|TE Diseño/)
+    assert.equal(db.writes.length,0)
+  })
+
+  await t.test('la revisión recupera el aviso del historial y contrasta el dorsal sin dar por obsoleta la memoria',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T14:00:00Z')})
+    db.rows.push({user_id:userId,title:'Académico y Proyectos UPV',updated_at:'2026-12-03T10:00:00Z',
+      details:['Sketchbook: 25 páginas totales = 6 anatomía (3 cabezas + 3 cuerpo entero) + 7 libres + 9 perspectiva',
+        '16 dic Entrega Sketchbook completo (25p) + TA4 + TE']},
+      {user_id:userId,title:'Objetivos Deporte',details:['Participar en la 5K Ibercaja en Valencia el 10 de enero de 2027. Objetivo de tiempo: 27:30 a 29:59. Recogida de dorsal 8-9 de enero en Feria Valencia.']})
+    bib = {reads:[],title:'Recogida dorsal 10K'}
+    const question = '¿Hay algo en mi memoria que esté desactualizado o sea contradictorio?'
+    const {reply} = await send(question)
+    assert.match(reply,/Sketchbook.*22 de 25 páginas/)
+    assert.match(reply,/5K.*10K.*Podrían compartir recogida/)
+    assert.doesNotMatch(reply,/No hay contradicciones|dato desactualizado/)
+    assert.deepEqual(bib.reads,[['/calendar/v3/calendars/deporte/events','2027-01-07T23:00:00.000Z','2027-01-09T23:00:00.000Z']])
+    bib.title = 'Recogida dorsal 5K y 10K'
+    assert.doesNotMatch((await send(question)).reply,/dorsal/)
+    assert.equal(requests.length,0)
     assert.equal(db.writes.length,0)
   })
 
@@ -305,6 +343,17 @@ test('filtra avances, citas, consultas, credenciales y peticiones de no guardar'
     'Voy a correr mañana','No quiero que lo guardes. Prefiero respuestas cortas']) assert.deepEqual(durableFacts(message),[],message)
   for (const message of [style,'Mi objetivo es correr la Media Maratón de Valencia','Mi proyecto OBSCURA está en pausa',
     'Estudio Bellas Artes en la UPV','Uso un Garmin Forerunner 255']) assert.equal(durableFacts(message).length,1,message)
+})
+
+test('una tarea sobre la bici no acredita equipo y el falso recuerdo anterior queda disponible para revisar',() => {
+  const task = 'Además, quiero dedicar dos horas a revisar el porfolio y también tengo que limpiar el acuario, comprar comida para los gatos y revisar la bicicleta'
+  assert.deepEqual(durableFacts(task),[])
+  assert.deepEqual(durableFacts('Tengo que revisar la bicicleta'),[])
+  assert.equal(durableFacts('Tengo una bicicleta Orbea').length,1)
+  const previous = {category:'equipo-bici',title:'Material · bicicleta',details:[task]}
+  assert.deepEqual(compactMemory([previous],'¿Qué sabes de mí?'),[])
+  assert.deepEqual(memoryView(previous).history,[task])
+  assert.match(memoryView(previous).review[0],/tarea puntual/)
 })
 
 test('fechas vencidas se excluyen sin modificar originales ni deducir entregas',() => {
