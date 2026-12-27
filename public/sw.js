@@ -1,4 +1,4 @@
-const CACHE_NAME = 'jarvis-shell-v23';
+const CACHE_NAME = 'jarvis-shell-v24';
 const SHELL = [
   '/', '/css/styles.css', '/manifest.json', '/favicon.svg', '/favicon.ico',
   '/favicon-16x16.png', '/favicon-32x32.png', '/apple-touch-icon.png',

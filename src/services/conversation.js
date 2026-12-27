@@ -81,12 +81,20 @@ export function memoriaRelevante(rows, fuentes, sanitize) {
 
 export function agendaRelevante(google, fuentes, hoy, sanitize) {
   const eventos = []
+  let proximoPlazo
   const seen = new Set()
   for (const rows of Object.values(google?.eventos_por_calendario ?? google?.eventos ?? {})) {
     for (const row of rows) {
       const [titulo,fecha] = row.split(' [Notas:')[0].split(' -> ')
       if (!/^\d{4}-\d\d-\d\d \([^)]+\) (?:\d\d:\d\d a \d\d:\d\d|\(Todo el día\))$/.test(fecha) || fecha.slice(0,10) < hoy) continue
       const nombre = sanitize(titulo)
+      // Solo un hito posterior puede orientar qué preparar con el rato libre.
+      // Se mantiene separado de las reservas que sí ocupan el día consultado.
+      const dia = fecha.slice(0,10)
+      if (fuentes.horizonte && dia > fuentes.hasta && dia <= fuentes.horizonte &&
+          (!proximoPlazo || dia < proximoPlazo.fecha) && /\b(?:entrega|examen|parcial|defensa|vencimiento|fecha limite)\b/.test(fold(nombre))) {
+        proximoPlazo = {nombre,fecha:dia}
+      }
       if (fuentes.desde && fecha.slice(0,10) < fuentes.desde || fuentes.hasta && fecha.slice(0,10) > fuentes.hasta) continue
       const key = JSON.stringify([nombre,fecha])
       if (nombre && !seen.has(key)) eventos.push({nombre,fecha})
@@ -119,5 +127,5 @@ export function agendaRelevante(google, fuentes, hoy, sanitize) {
   // Las tareas del día solicitado tienen prioridad frente al backlog.
   tareas.sort((a,b) => Number(b.fecha === fuentes.desde)-Number(a.fecha === fuentes.desde) ||
     (a.fecha || '9999').localeCompare(b.fecha || '9999'))
-  return {agenda:eventos.slice(0,5),pendientes:tareas.slice(0,5)}
+  return {agenda:eventos.slice(0,5),pendientes:tareas.slice(0,5),proximoPlazo}
 }

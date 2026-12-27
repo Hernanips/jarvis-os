@@ -66,19 +66,93 @@ export function esPropuestaPlan(data) {
   return data.mode === 'plan_preview' || Boolean(data.diff) || Object.hasOwn(data,'planId');
 }
 
+// Solo se recupera el encargo de la tarjeta pendiente inmediatamente anterior.
+// Una aclaración siempre vuelve a la vista previa, incluso si contiene verbos de acción.
+export function continuarPlan(history, text) {
+  const last = history.at(-1), original = history.at(-2);
+  if (!last?.aclaracionPlan || last.role !== 'model' || original?.role !== 'user') return null;
+  const request = original.parts?.[0]?.text;
+  if (!request || !text.trim()) return null;
+  const fold = s => s.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().trim();
+  const answer = fold(text);
+  if (/^(?:cancela|descarta|olvidalo|nada|dejalo|otra cosa|cambiando de tema)\b/.test(answer) ||
+      /^[¿?]|^(?:que |cuando |dime |muestr|consulta)/.test(answer)) return null;
+  if (last.aclaracionPlan !== 'responder') {
+    if (/^(?:borra|elimina|mueve|crea|abre |organiza|planifica|registra|anota)/.test(answer)) return null;
+    const terms = new Set(fold(last.parts[0].text).match(/[a-z]{4,}/g));
+    const related = (answer.match(/[a-z]{4,}/g) ?? []).some(word => terms.has(word) &&
+      !/^(?:para|hacer|necesit\w+|tengo|tareas?|quiero|puedes|concreto|sobre|antes|despues)$/.test(word));
+    if (!related && !/^(?:lo de |me refiero |seria |son |el primero |la primera |en concreto |a las |\d+\b)/.test(answer)) return null;
+  }
+  return request+'\nAclaración del usuario: '+text.trim();
+}
+
 export function mostrarSiEsPropuesta(data, crearTarjeta, handlers, manual = false) {
+  if (Array.isArray(data.interpretacion?.encargos) && data.interpretacion.encargos.length) {
+    mostrarBorrador(crearTarjeta(), data.interpretacion.encargos, handlers);
+    return true;
+  }
   if (!manual && !esPropuestaPlan(data)) return false;
   mostrarPropuesta(crearTarjeta(), data, handlers);
   return true;
 }
 
-export function mostrarPropuesta(card, data, { apply, revise }) {
+// Confirmar una interpretación solo la conserva en el chat. Este componente
+// no recibe planId ni una función que pueda aplicar cambios en Google.
+function mostrarBorrador(card, items, { acceptDraft, reviseDraft, discardDraft }) {
+  card.classList.add('plan-card','draft-card');
+  const heading = append(card,'h3','Revisar borrador');
+  const groups = new Map();
+  for (const item of items) {
+    const key = item.fecha || '';
+    if (!groups.has(key)) groups.set(key,[]);
+    groups.get(key).push(item);
+  }
+  for (const day of [...groups.keys()].sort((a,b) => (a || '9999').localeCompare(b || '9999'))) {
+    append(card,'h4',day ? dayText(day) : 'Sin fecha fija').className = 'plan-day';
+    const list = append(card,'ul','');
+    list.className = 'draft-items';
+    const ordered = groups.get(day).sort((a,b) => (a.hora || '24').localeCompare(b.hora || '24'));
+    for (const item of ordered) {
+      const row = append(list,'li','');
+      const time = item.hora || item.alternativas?.join(' o ') || (item.franja && 'Por la '+item.franja);
+      if (time) append(row,'span',time+' ').className = 'draft-time';
+      append(row,'strong',item.titulo);
+      for (const line of item.detalles ?? []) append(row,'small','\n'+line);
+    }
+  }
+  const status = append(card,'p','Al aceptar, el resumen queda en este chat. Google Calendar y Tasks seguirán sin cambios.');
+  status.setAttribute('role','status');
+  const actions = append(card,'div','');
+  actions.className = 'plan-actions';
+  let closed = false;
+  function finish(decision) {
+    if (closed) return;
+    closed = true;
+    if (decision === 'accept') {
+      heading.textContent = 'Borrador aceptado';
+      status.textContent = 'Confirmado en este chat. Sin cambios en Google.';
+      actions.replaceChildren();
+      acceptDraft?.(card);
+    } else {
+      card.replaceChildren();
+      append(card,'p',decision === 'revise' ? 'Borrador en edición.' : 'Borrador descartado.');
+      if (decision === 'revise') reviseDraft?.();
+      else discardDraft?.();
+    }
+  }
+  button(actions,'Aceptar borrador',() => finish('accept'));
+  button(actions,'Revisar',() => finish('revise'));
+  button(actions,'Descartar',() => finish('discard'));
+}
+
+export function mostrarPropuesta(card, data, { apply, revise, clarify, dismiss }) {
   card.classList.add('plan-card');
   const { planId } = data;
   const diff = {toCreate:[], toMove:[], toUpdate:[], toComplete:[], unchanged:[], ...data.diff};
   const questions = data.questions ?? diff.questions ?? [];
   const conflicts = data.conflicts ?? diff.conflicts ?? [];
-  append(card, 'h3', 'Propuesta de planificación');
+  append(card, 'h3', questions.length ? 'Completar el plan' : 'Propuesta de planificación');
   const counts = [diff.toCreate.length + ' por crear', diff.toMove.length + ' por mover'];
   const sources = new Set(diff.toCreate.map(t => t.source_id));
   if (!sources.has(undefined) && sources.size < diff.toCreate.length) {
@@ -86,7 +160,9 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
   }
   if (diff.toUpdate.length) counts.push(diff.toUpdate.length + ' por actualizar');
   if (diff.toComplete.length) counts.push(diff.toComplete.length + ' por completar');
-  append(card, 'p', counts.join(' · ')).className = 'plan-summary';
+  if (!questions.length || counts.some(s => !s.startsWith('0 '))) {
+    append(card, 'p', counts.join(' · ')).className = 'plan-summary';
+  }
   const names = new Map([...diff.unchanged, ...diff.toCreate, ...diff.toMove, ...diff.toUpdate, ...diff.toComplete].map(t => [t.id, title(t)]));
   const rows = [...diff.toCreate.map(task => ({ task, action: 'Crear' })), ...diff.toMove.map(task => ({ task, action: 'Mover' })),
     ...diff.toUpdate.filter(t => t.start && t.end).map(task => ({task,action:'Actualizar'}))];
@@ -143,6 +219,7 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
   let timer, applying = false;
   function discard() {
     clearTimeout(timer);
+    dismiss?.();
     const saved = card.querySelector?.('.action-receipts');
     card.replaceChildren();
     if (saved) card.appendChild(saved);
@@ -155,11 +232,13 @@ export function mostrarPropuesta(card, data, { apply, revise }) {
     clearTimeout(timer);
     actions.replaceChildren();
     status.textContent = message;
+    if (questions.length && clarify) button(actions,'Responder',clarify);
     reviseButton();
     button(actions, 'Descartar', discard);
   }
   if (questions.length || conflicts.length || !planId || !hasChanges) {
-    blocked(questions.length || conflicts.length ? 'Resuelve los puntos pendientes y vuelve a pedir el plan.' :
+    blocked(questions.length && clarify ? 'Puedes responder aquí mismo sin repetir la petición.' :
+      questions.length || conflicts.length ? 'Resuelve los puntos pendientes y vuelve a pedir el plan.' :
       !hasChanges ? 'No hay cambios que aplicar.' : 'Falta una propuesta aplicable. Vuelve a pedir el plan.');
     return;
   }

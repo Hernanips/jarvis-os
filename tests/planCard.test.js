@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { mostrarPropuesta, mostrarSiEsPropuesta } from '../public/js/planCard.js';
+import { continuarPlan, mostrarPropuesta, mostrarSiEsPropuesta } from '../public/js/planCard.js';
 import { reconciliarDesdeGoogle } from '../src/services/tasksSync.js';
 import { planTasks } from '../src/services/planner.js';
 import { database } from './helpers/tasksDatabase.js';
@@ -9,15 +9,86 @@ import { database } from './helpers/tasksDatabase.js';
 class Element {
   children = [];
   textContent = '';
-  classList = { add() {} };
+  classList = { add() {}, remove() {} };
+  dataset = {};
+  style = {};
+  attrs = {};
   constructor(tag) { this.tag = tag; }
   appendChild(node) { this.children.push(node); }
   replaceChildren() { this.children = []; this.textContent = ''; }
   addEventListener(type, fn) { this[type] = fn; }
-  setAttribute() {}
+  setAttribute(name,value) { this.attrs[name] = value; }
+  getAttribute(name) { return this.attrs[name]; }
+  focus() { this.focused = true; }
   nodes() { return [this,...this.children.flatMap(n => n.nodes())]; }
   button(text) { return this.nodes().find(n => n.tag === 'button' && n.textContent === text); }
 }
+
+test('el chat permite aceptar una sola vez, revisar o descartar un dictado mixto sin enviar órdenes a Google', async t => {
+  const requests = [];
+  const chat = new Element('section'), userInput = new Element('textarea'), planMode = new Element('button');
+  const location = new URL('https://jarvis-preview.vercel.app');
+  const dictado = 'Tengo cena con amigos el sábado a las 21:30. Antes tengo que comprar el regalo.';
+  const draft = {mode:'turn_preview',reply:'Cena y regalo',interpretacion:{encargos:[
+    {titulo:'Comprar el regalo',detalles:['Antes de «Cena con amigos»']},
+    {titulo:'Cena con amigos',fecha:'2027-01-02',hora:'21:30'}
+  ]}};
+  let response = draft;
+  const window = {location,fetch:async (url,init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json(response);
+  }};
+  const document = {getElementById:id => ({'chat-box':chat,userInput,planMode})[id],
+    createElement:tag => new Element(tag),querySelectorAll:() => []};
+  for (const [key,value] of Object.entries({window,location,document,localStorage:{getItem:() => null}})) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis,key);
+    Object.defineProperty(globalThis,key,{value,configurable:true});
+    t.after(() => previous ? Object.defineProperty(globalThis,key,previous) : delete globalThis[key]);
+  }
+  const {state} = await import('../public/js/state.js');
+  const {enviarMensaje} = await import('../public/js/chat.js');
+  t.after(() => { state.supabaseClient = null; state.historial = []; });
+  state.supabaseClient = {auth:{getSession:async () => ({data:{session:{access_token:'test'}}})}};
+  for (const [decision,expected] of [['Aceptar borrador','aceptado'],['Descartar','descartado'],['Revisar','en edición']]) {
+    await enviarMensaje(dictado);
+    const card = chat.children.at(-1);
+    const text = () => card.nodes().map(n => n.textContent).join(' ');
+    assert.match(text(),/2 de enero de 2027.*21:30.*Cena con amigos.*Sin fecha fija.*Comprar el regalo/);
+    assert.equal(card.button('Aplicar plan'),undefined);
+    const action = card.button(decision);
+    action.click();
+    action.click();
+    assert.ok(text().includes(expected));
+    assert.equal(card.button('Aceptar borrador'),undefined);
+    assert.ok(state.historial.at(-1).parts[0].text.includes(expected));
+    if (decision === 'Aceptar borrador') {
+      assert.equal(card.dataset.rawText,draft.reply);
+      assert.equal(card.nodes().filter(n => n.className === 'msg-tts-bar').length,1);
+    }
+    if (decision === 'Revisar') {
+      assert.equal(userInput.value,dictado);
+      assert.equal(planMode.getAttribute('aria-pressed'),'false');
+    }
+  }
+  assert.equal(requests.length,3);
+  assert.ok(requests.every(r => !r.mode));
+
+  const question = '¿Qué necesitas hacer exactamente con «secretaría» y «Color»?';
+  const original = 'Encájame lo de secretaría y lo de Color en los huecos que quedan.';
+  response = {mode:'plan_preview',planId:null,questions:[question]};
+  await enviarMensaje(original);
+  const blocked = chat.children.at(-1);
+  assert.equal(blocked.button('Aplicar plan'),undefined);
+  assert.match(continuarPlan(state.historial,'En secretaría tengo que entregar un papel.'),/Encájame/);
+  assert.equal(continuarPlan(state.historial,'¿Qué tengo en el calendario?'),null);
+  blocked.button('Responder').click();
+  assert.equal(continuarPlan(state.historial,'Olvídalo'),null);
+  response = {mode:'plan_preview',diff:{},questions:[]};
+  const answer = 'Recoger un certificado y acabar las láminas.';
+  await enviarMensaje(answer);
+  assert.deepEqual(requests.at(-1),{mode:'plan_preview',message:original+'\nAclaración del usuario: '+answer});
+  assert.equal(continuarPlan(state.historial,answer),null);
+});
 
 function render(t, overrides = {}, apply = assert.fail) {
   globalThis.document = {createElement:tag => new Element(tag)};

@@ -349,6 +349,11 @@ header { padding-top: env(safe-area-inset-top); border-bottom: var(--line); back
 .plan-actions, .modal-footer { display: flex; flex-wrap: wrap; gap: var(--sm); }
 .plan-actions:not(:empty) { margin-top: var(--lg); }
 .plan-actions button:disabled { cursor: progress; }
+.plan-card .draft-items { padding: 0; list-style: none; background: var(--bg-card); border: var(--line); border-radius: var(--radius); }
+.draft-items li { padding: var(--md) var(--lg); overflow-wrap: anywhere; }
+.plan-card ul.draft-items li + li { margin: 0; border-top: var(--line); }
+.draft-time { font: var(--label); padding-right: var(--sm); color: var(--text-strong); }
+.draft-items small { display: block; color: var(--text-muted); margin-top: var(--xs); font-size: 13px; }
 
 /* Entrada, grabación, carga y avisos */
 .input-wrapper {

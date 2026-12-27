@@ -16,7 +16,7 @@ import { crearGoogleTasksAdapter } from '../src/services/googleTasksAdapter.js';
 import { borradorEventoNuevo, consultaAgenda, ejecutarAccionGoogle, esAclaracionCrearEvento, esRespuestaEventoPendiente, pistasEdicionEvento } from '../src/services/googleApi.js';
 import { ambitoAgenda, entidadReciente, pideModificarEntidad, resolverContinuacion, ultimoTurno } from '../src/services/quickContext.js';
 import { interpretarTurno, confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, redactarLecturaRapida, responderConversacion, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
-import { condicionExplicita, resumenTurno, revisarDictado, variosDias } from '../src/services/semanticTurn.js';
+import { condicionExplicita, relacionExplicita, resumenTurno, revisarDictado, variosDias } from '../src/services/semanticTurn.js';
 
 const HERRAMIENTAS_SOLO_LECTURA = new Set([
   'consultar_estado_dia',
@@ -141,6 +141,7 @@ async function contestarPregunta({message,userId,googleToken,googleRefreshToken,
   const fecha = dias => addDays(hoy,dias);
   if (fuentes.estaSemana) fuentes.hasta = fecha(7 - (new Date(hoy).getUTCDay() || 7));
   if (fuentes.dia != null) fuentes.desde = fuentes.hasta = fecha(fuentes.dia);
+  if (fuentes.priorities && fuentes.dia != null) fuentes.horizonte = fecha(fuentes.dia+14);
   const opcional = async leer => {
     try { return await leer(); } catch { return null; }
   };
@@ -152,7 +153,7 @@ async function contestarPregunta({message,userId,googleToken,googleRefreshToken,
     memoria,
     (fuentes.calendario || fuentes.pendientes) && opcional(() => ejecutarAccionGoogle(
       fuentes.pendientes ? 'leer_tareas' : 'consultar_calendario',
-      {start_date:fuentes.desde ?? hoy,end_date:fuentes.hasta ?? fecha(fuentes.deporte ? 90 : 14)},googleToken,userId,googleRefreshToken,
+      {start_date:fuentes.desde ?? hoy,end_date:fuentes.horizonte ?? fuentes.hasta ?? fecha(fuentes.deporte ? 90 : 14)},googleToken,userId,googleRefreshToken,
       {ambito:fuentes.ambito,soloContexto:true,signal:AbortSignal.timeout(7000)})),
     fuentes.comidas && opcional(() => ejecutarHerramienta('consultar_comidas',{date:hoy},userId)),
   ]);
@@ -442,13 +443,14 @@ export default async function handler(req, res) {
           return res.status(200).json({reply,actions:[],docs:[]});
         }
         const reply = resumenTurno(intent);
-        const turnCreatedAt = await guardarTurnoRapido(userId,body.message,reply).catch(() => null);
-        return res.status(200).json({reply,actions:[],docs:[],provider:intent.provider,turnCreatedAt,
+        const turnCreatedAt = await guardarTurnoRapido(userId,body.message,'Borrador sin ejecutar.\n'+reply).catch(() => null);
+        return res.status(200).json({mode:'turn_preview',reply,actions:[],docs:[],provider:intent.provider,turnCreatedAt,
           interpretacion:{encargos:intent.encargos}});
       }
       // Una orden condicionada requiere comprobaciones que las acciones
       // directas no realizan. Protegerla antes de cualquier ruta de escritura.
-      if (chat && !abierta && !memoriaChat && condicionExplicita(body.message)) {
+      if (chat && !abierta && !memoriaChat && (condicionExplicita(body.message) ||
+          relacionExplicita(body.message) && !pidePlanificacion(body.message,{soloExplicita:true}))) {
         return mostrarBorrador(await interpretarMensaje());
       }
       const multiple = chat && variosDias(body.message,today);

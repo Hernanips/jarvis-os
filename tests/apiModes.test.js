@@ -279,6 +279,34 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   await t.test('una formulación sin imperativo de planificación llega al plan por decisión del selector',t =>
     checkSemanticPlan(t,'Tengo el trimestre patas arriba. ¿Me encajas lo de secretaría y lo de Color en los huecos que queden?',
       ['Secretaría','Color'],false))
+  await t.test('una aclaración concreta recupera los dos encargos sin exigir plazos ni aplicar cambios',async t => {
+    const message = 'Tengo el trimestre patas arriba, me encajan lo de secretaría y lo de color en los huecos que quedan.'
+    const answer = 'En secretaría voy a recoger el título y para Color debo terminar la lámina.'
+    const original = globalThis.fetch
+    const inputs = []
+    t.mock.method(globalThis,'fetch',async (url,init) => {
+      if (!url.includes('generativelanguage')) return original(url,init)
+      const request = JSON.parse(init.body)
+      const input = JSON.parse(request.contents[0].parts[0].text).mensaje
+      inputs.push(input)
+      const result = input.includes(answer) ? {newItems:[{title:'Recoger el título en secretaría'},{title:'Terminar la lámina de Color'}]} :
+        {newItems:[],dudas_criticas:["No se especifican las tareas exactas ni los plazos concretos de 'secretaría' y 'color' para poder agruparlas y asignarlas a los huecos disponibles."]}
+      return Response.json({candidates:[{content:{parts:[{text:JSON.stringify(result)}]}}]})
+    })
+    const {payload:first} = await post({message,mode:'plan_preview'})
+    assert.equal(first.planId,null)
+    assert.equal(first.questions.length,1)
+    assert.match(first.questions[0],/^¿Qué necesitas hacer exactamente con «secretaría» y «color»\?/)
+    const {continuarPlan} = await import('../public/js/planCard.js')
+    const history = [{role:'user',parts:[{text:message}]},{role:'model',aclaracionPlan:true,parts:[{text:first.questions[0]}]}]
+    const {payload:second} = await post({mode:'plan_preview',message:continuarPlan(history,answer)})
+    assert.ok(second.planId)
+    assert.deepEqual(second.questions,[])
+    assert.equal(second.diff.toCreate.length,2)
+    assert.equal(inputs.length,2)
+    assert.ok(inputs[1].includes(message) && inputs[1].includes(answer))
+    assert.ok(googleMethods.every(m => m === 'GET'))
+  })
   await t.test('el dictado de huecos sigue abriendo una propuesta si el selector devuelve una respuesta vacía',async t => {
     const message = 'Tengo el trimestre patas arriba, me encajan lo de secretaría y lo de color en los huecos que quedan'
     const original = globalThis.fetch

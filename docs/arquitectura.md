@@ -26,6 +26,14 @@ Para un desglose se muestra un borrador en el chat. La respuesta incluye `interp
 
 Las rutas simples y las peticiones explícitas de planificación conservan sus flujos. El intérprete no puede garantizar por sí solo que un título resuma todos los matices. Conviene medir la cobertura con el [evaluador de dictados](../scripts/evaluar-turnos.js) además de las pruebas automáticas.
 
+## Fase 2.1 · Revisión en el chat
+
+En un dictado mixto, el servidor devuelve `turn_preview` y la PWA agrupa los encargos por día. Las referencias de orden apuntan a fragmentos del dictado. Así, comprar un regalo antes de una cena conserva el límite de la cena y deja abierta la hora de compra. El servidor comprueba que las referencias existan y que no formen ciclos.
+
+**Aceptar borrador** confirma la interpretación en la sesión de chat y ofrece copiarla o escucharla. **Revisar** recupera el mensaje original y **Descartar** cierra la tarjeta. Ninguna de estas acciones consulta o modifica Google. El historial persistente identifica el texto como borrador sin ejecutar.
+
+En una propuesta de tareas con dudas, **Responder** permite completar la petición original. La PWA reenvía solo esa petición y la aclaración a `plan_preview`. Para ejecutar cambios sigue siendo necesario pulsar **Aplicar plan** con una propuesta firmada.
+
 ## Primer caso que debe resolver el nuevo flujo
 
 > Esta noche a las diez y cuarto voy al cine. Si no está en la agenda, apúntalo. Mañana tengo que quedar para entregar un regalo y el miércoles hemos quedado para comer e ir a dos museos.

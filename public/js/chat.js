@@ -11,7 +11,7 @@ import { estaGrabando, finalizarAudioYTranscribir } from './voice.js';
 import { abrirModalMemorias } from './memory.js';
 import { leerSiActivo, hablarTexto, detenerVoz } from './tts.js';
 import { adjuntarDocCards } from './docsViewer.js';
-import { esPropuestaPlan, mostrarSiEsPropuesta } from './planCard.js';
+import { continuarPlan, esPropuestaPlan, mostrarSiEsPropuesta } from './planCard.js';
 
 function headersApi(session) {
   return {
@@ -449,10 +449,13 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
   const text = (textoForzado !== null ? textoForzado : userInput.value).trim();
   if (!text) return;
   const planMode = document.getElementById('planMode');
-  const preview = planMode.getAttribute('aria-pressed') === 'true';
-  const revise = () => {
-    planMode.setAttribute('aria-pressed', 'true');
-    userInput.value = text;
+  const manual = planMode.getAttribute('aria-pressed') === 'true';
+  const continuation = !manual && continuarPlan(state.historial,text);
+  const preview = manual || Boolean(continuation);
+  const request = continuation || text;
+  const revise = (asPlan = true) => {
+    planMode.setAttribute('aria-pressed', String(asPlan));
+    userInput.value = request;
     ajustarAlturaInput();
     userInput.focus();
   };
@@ -462,7 +465,7 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
     retry.type = 'button';
     retry.className = 'msg-edit-save';
     retry.textContent = 'Volver a pedirla';
-    retry.addEventListener('click', revise);
+    retry.addEventListener('click', () => revise());
     el.appendChild(retry);
   };
 
@@ -504,7 +507,7 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
     chatBox.appendChild(loadingDiv);
     chatBox.scrollTop = chatBox.scrollHeight;
 
-    const payloadBody = preview ? {mode:'plan_preview', message:text} : { message: text, history: state.historial };
+    const payloadBody = preview ? {mode:'plan_preview', message:request} : { message: text, history: state.historial };
     if (opciones && opciones.truncateFromIso) {
       payloadBody.truncateFromIso = opciones.truncateFromIso;
     }
@@ -538,10 +541,47 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
     if (userMsgEl && data.turnCreatedAt) {
       userMsgEl.dataset.serverCreatedAt = data.turnCreatedAt;
     }
+    const previous = state.historial.at(-1);
+    if (previous?.aclaracionPlan) delete previous.aclaracionPlan;
 
     const aviso = data.memoryWarning ? '<p role="status">' + escapeHtml(data.memoryWarning) + '</p>' : '';
     const recibosHtml = aviso + renderizarRecibosHtml(data.actions);
-    if (mostrarSiEsPropuesta(data, () => agregarMensajeChat(recibosHtml), {apply:aplicarPlan, revise}, preview)) {
+    const model = {role:'model',parts:[{text:data.reply || ''}]};
+    function remember(input) {
+      state.historial.push({role:'user',parts:[{text:input}]},model);
+      if (state.historial.length > 10) state.historial = state.historial.slice(-10);
+    }
+    const questions = data.questions ?? data.diff?.questions ?? [];
+    const handlers = {
+      apply:aplicarPlan, revise,
+      acceptDraft(card) {
+        model.parts[0].text = 'Borrador aceptado en el chat, sin cambios en Google.\n'+data.reply;
+        card.dataset.rawText = data.reply;
+        habilitarCopiaAlMantener(card);
+        adjuntarPieMensaje(card,data.reply);
+      },
+      reviseDraft() {
+        model.parts[0].text = 'Borrador en edición.';
+        revise(false);
+      },
+      discardDraft() { model.parts[0].text = 'Borrador descartado.'; },
+      clarify() {
+        if (state.historial.at(-1) !== model) { revise(); return; }
+        model.aclaracionPlan = 'responder';
+        planMode.setAttribute('aria-pressed','false');
+        userInput.focus();
+      },
+      dismiss() { delete model.aclaracionPlan; }
+    };
+    if (mostrarSiEsPropuesta(data, () => agregarMensajeChat(recibosHtml), handlers, preview)) {
+      if (data.interpretacion) {
+        model.parts[0].text = 'Borrador por revisar.\n'+data.reply;
+        remember(text);
+      } else if (questions.length) {
+        model.parts[0].text = questions.join('\n');
+        model.aclaracionPlan = true;
+        remember(request);
+      }
       planMode.setAttribute('aria-pressed', 'false');
       return;
     }
@@ -557,16 +597,15 @@ export async function enviarMensaje(textoOEvento = null, opciones = {}) {
     const btnVoz = adjuntarPieMensaje(msgEl, reply);
     leerSiActivo(reply, btnVoz);
 
-    const turno = { role: 'model', parts: [{ text: reply }] };
+    model.parts[0].text = reply;
     // Una respuesta sobre una nota puede omitir su título. Nunca copiamos el cuerpo de la tarjeta.
     if (data.docs?.length === 1) {
       const { titulo, carpeta } = data.docs[0];
-      turno.referencia = { tipo: 'nota', titulo, carpeta };
+      model.referencia = { tipo: 'nota', titulo, carpeta };
     } else if (data.referencia) {
-      turno.referencia = data.referencia;
+      model.referencia = data.referencia;
     }
-    state.historial.push({ role: 'user', parts: [{ text }] }, turno);
-    if (state.historial.length > 10) state.historial = state.historial.slice(-10);
+    remember(text);
   } catch (err) {
     document.getElementById(loadingId)?.remove();
     if (preview) previewError();

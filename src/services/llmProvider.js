@@ -22,7 +22,7 @@ const instruction = [
   'splittable: false solo para citas o trabajo que exige una sesión continua; true para trabajo repartible. Si faltan minutos estima y marca estimated: true (entrega 15, página 30–45, repaso o presentación 60–90).',
   'Prioridad high/medium/low; si falta usa "medium". Lista real: universidad UPV, mascotas Mascotas; defecto Mis tareas o null.',
   'restricciones:{excludedWeekdays:[],weeklyBusy:[]}. Domingo=0; bloque {weekday,start,end} HH:MM. config ya está reservado.',
-  'allowExcludedDay solo por petición expresa. dudas_criticas: [] salvo contradicción o tarea indeterminada; en español.',
+  'allowExcludedDay solo por petición expresa. dudas_criticas: [] salvo contradicción o tarea indeterminada. Pregunta breve por la acción que falta, sin exigir plazos. Una aclaración completa la petición original.',
 ].join(' ')
 const providers = new Set(['gemini', 'groq'])
 // Groq strict outputs require all object properties to be required and closed.
@@ -294,16 +294,26 @@ const questionLabels = {
 }
 const schemaLabels = new RegExp('`?\\b(' + Object.keys(questionLabels).join('|') + ')\\b`?', 'gi')
 
-function normalizeQuestions(questions) {
+function normalizeQuestions(questions,mensaje) {
   const optional = /\b(?:prioridad|que urgencia|fecha|dia preferido|lista|asignatura|cuanto tiempo|cuantos minutos|cuantas horas|duracion|cuando|que dia)\b/
   const contradiction = /\b(?:contradic\w*|incompatib\w*|imposible|invalid[ao]s?|no (?:existen?|coinciden?|es valid[ao])|ya paso|o (?:el |la )?(?:\d+|hoy|manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo))\b/
   const required = /\b(?:cantidad|(?:que|cual es la) tarea|cuantas? (?:tareas?|paginas?|unidades?)|cuantos? (?:ejercicios?|temas?)|dependencias?)\b/
   const cleaned = questions.map(question => cleanText(question)
     .replace(schemaLabels, (_, field) => questionLabels[field.toLowerCase()]))
-  return cleaned.filter(question => {
+  const result = cleaned.map(question => {
     const plain = fold(question)
-    return !optional.test(plain) || required.test(plain) || contradiction.test(plain)
+    if (contradiction.test(plain)) return question
+    const vague = /\b(?:tareas?|acciones?|actividades?|gestiones?) (?:exactas?|concretas?|especificas?)\b/.test(plain)
+    if (vague && (!question.includes('¿') || /\b(?:plazos?|fecha|duracion)\b/.test(plain))) {
+      const topics = [...question.matchAll(/['"«“]([^'"»”\n]{2,50})['"»”]/g)]
+        .map(m => m[1]).filter(topic => fold(mensaje).includes(fold(topic)))
+      const labels = [...new Set(topics)].map(topic => '«'+topic+'»')
+      return '¿Qué necesitas hacer exactamente'+(labels.length ? ' con '+new Intl.ListFormat('es').format(labels) : ' para cada asunto')+
+        '? Puedo buscar huecos aunque no tengas una fecha límite.'
+    }
+    return vague || !optional.test(plain) || required.test(plain) ? question : ''
   })
+  return [...new Set(result.filter(Boolean))]
 }
 
 function estimateMinutes(title) {
@@ -582,7 +592,7 @@ function normalize(parsed, existingTasks, mensaje, pendingIds, source) {
     return !match
   })
   for (const item of newItems) item.dependencies = item.dependencies.filter(id => !satisfechas.has(id)).map(id => duplicates.get(id) ?? id)
-  const dudas_criticas = normalizeQuestions(questions)
+  const dudas_criticas = normalizeQuestions(questions,mensaje)
   if (!proposed.length && !replanTaskIds.length && questions.length && !dudas_criticas.length) {
     invalidPlan('newItems','extracción vacía con solo preguntas opcionales')
   }
@@ -1012,7 +1022,8 @@ export async function responderConversacion(message, {hoy = madridToday(),fuente
   const memory = turnFacts(memorias ?? [],message,{priority,topical,today:hoy})
     .filter(line => !fuentes.priorities || !/\b(?:tareas atomicas|tarea independiente|una tarea por|google tasks)\b/.test(fold(line)))
   if (google?.ok) {
-    const {agenda,pendientes} = agendaRelevante(google,fuentes,hoy,datoConversacion)
+    const {agenda,pendientes,proximoPlazo} = agendaRelevante(google,fuentes,hoy,datoConversacion)
+    if (proximoPlazo) contexto.hitoPosteriorParaPreparar = proximoPlazo
     if (agenda.length) contexto.proximosEventos = agenda
     if (pendientes.length) contexto.tareasPendientes = pendientes
   }
@@ -1024,7 +1035,7 @@ export async function responderConversacion(message, {hoy = madridToday(),fuente
     timeContext(hoy)+' Respeta estas fechas aunque no haya eventos. No deduzcas el día de la semana de una rutina.',
     pausa && 'En el periodo consultado no hay clases habituales según la memoria. Respeta las citas y exámenes del calendario.',
     fuentes.dia != null && 'Ciñe la propuesta al día y tiempo pedidos. Ten en cuenta las reservas de ese día y no traslades tareas a otro día.',
-    fuentes.priorities && 'Elige una o dos prioridades concretas y explica qué puede esperar. Comprueba los atrasos antes de recomendar descanso. Solo atrasada=true acredita retraso a fecha de hoy. Una fecha planificada no implica urgencia ni un plazo límite. No inventes consecuencias, duración o necesidad de atender algo de inmediato. Omite consejos genéricos de productividad.',
+    fuentes.priorities && 'Elige una o dos prioridades y explica por qué. Comprueba los atrasos antes de recomendar descanso. Una fecha prevista no implica urgencia. No verbalices etiquetas internas ni estados administrativos. Si prevés recados breves, sugiere agruparlos si siguen pendientes y reservar el resto para un objetivo concreto o descanso. No asumas que ocupan todo el hueco. Presenta tiempos sugeridos como opciones, nunca como duraciones conocidas.',
     fuentes.deporte && 'Valora la preparación prevista. Sin resultados registrados evita afirmar que progresa, está en forma o recupera bien. No confundas una tirada con una competición.',
     fuentes.deporte && 'El historial se presenta aparte. No afirmes que falten entrenamientos, registros o acceso. Distingue lo que permite concluir el plan de lo que requeriría comparar tiempos.',
     (fuentes.calendario || fuentes.pendientes) && 'Usa las fechas de la consulta. Una agenda parcial o un festivo no demuestran que no haya clase ni entregas. Si los nombres difieren, expresa la duda.',
@@ -1049,6 +1060,7 @@ export async function responderConversacion(message, {hoy = madridToday(),fuente
   }
   function accept(text) {
     if (!consistentDates(text,hoy)) return false
+    if (fuentes.priorities && /\b(?:atrasada\s*=|marcad\w* formalmente como|formalmente marcad\w* como)\b/.test(fold(text))) return false
     if (fuentes.priorities && !contexto.tareasPendientes?.some(t => t.atrasada) &&
         /\b(?:arrastr\w* (?:un )?(?:retraso|atraso)|ya (?:estan|van) (?:vencidas|atrasadas)|no admiten mas demora)\b/.test(fold(text))) return false
     // Esta comprobación es igual para todos los usuarios. No comunica al

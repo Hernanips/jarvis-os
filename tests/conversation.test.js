@@ -63,6 +63,35 @@ test('al pedir consejo para mañana, una tarea de hoy no acredita un atraso ni u
   assert.match(prompt,/Recoger encargo.*"atrasada":false.*\n.*Mantenimiento completo.*"atrasada":false/)
 })
 
+test('el consejo para un rato libre distingue los recados de un próximo examen y evita etiquetas internas',async () => {
+  const {responderConversacion} = await import('../src/services/llmProvider.js')
+  const message = 'Si solo tuviera dos horas libres mañana, ¿en qué crees que debería invertirlas y por qué?'
+  const fuentes = {...fuentesConversacion(message),desde:'2026-12-28',hasta:'2026-12-28',horizonte:'2027-01-11'}
+  const google = {ok:true,tareas:{casa:[{estado:'PENDIENTE',titulo:'Limpiar el arenero',fecha:'2026-12-27'}]},
+    eventos_por_calendario:{clase:['Entrega del informe -> 2027-01-08 (vie) (Todo el día)',
+      'Examen de Color -> 2027-01-07 (jue) (Todo el día) [Notas: información privada]'],
+      otros:['Comida familiar -> 2027-01-02 (sáb) (Todo el día)']}}
+  const env = {LLM_PRIMARY_PROVIDER:'gemini',GEMINI_API_KEY:'fake',GEMINI_LITE_MODEL:'lite',GROQ_MODEL:'test',GROQ_API_KEY:'fake'}
+  const prompts = []
+  const reply = 'Si sigue pendiente el arenero, resuélvelo primero y dedica el resto del rato a preparar el examen de Color.'
+  const result = await responderConversacion(message,{hoy:'2026-12-27',fuentes,google},{
+    env,fetch:async (url,{body}) => {
+      prompts.push(body)
+      if (url.includes('generativelanguage')) return Response.json({candidates:[{content:{parts:[
+        {text:'Las tareas no están marcadas formalmente como atrasadas. Dedica las dos horas al arenero.'}
+      ]}}]})
+      return Response.json({choices:[{message:{content:reply}}]})
+    }
+  })
+  assert.equal(result.reply,reply)
+  assert.equal(prompts.length,2)
+  for (const prompt of prompts) {
+    assert.match(prompt,/hitoPosteriorParaPreparar.*Examen de Color/)
+    assert.match(prompt,/Limpiar el arenero/)
+    assert.doesNotMatch(prompt,/Comida familiar|información privada|Entrega del informe/)
+  }
+})
+
 test('distingue decisiones y dudas generales de las lecturas deportivas', () => {
   for (const text of [question,general,'¿Qué opinas de mi carga de entrenos?',
     '¿Cómo ves mi calendario de entregas?', '¿Debería correr mañana?', '¿Me recomiendas entrenar fuerza?']) {
