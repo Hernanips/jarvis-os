@@ -1,3 +1,5 @@
+import {addDays,longDate} from './turnContext.js'
+
 // Keep the original text editable in the panel. Age is a read-time filter,
 // never evidence that a deadline was met.
 const fold = value => value.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
@@ -32,20 +34,44 @@ function segments(text) {
 }
 
 // Las fechas de fin dictadas son inclusivas. Calendar ya proporciona fin exclusivo.
-export function classBreak(text,anchor) {
-  const signal = /\b(?:vacaciones|sin clases?|no (?:hay|tengo|tenemos) clases?|no lectiv[oa]s?)\b/
-  const line = fold(text).split(/[.;!\n|]/).find(part => signal.test(part))
-  if (!line || /[?¿]|\b(?:si tengo|no estoy de vacaciones|no hay vacaciones|vacaciones (?:laborales|del trabajo|de la oficina))\b/.test(line)) return null
-  const [first,second] = line.trim().split(/\s+(?:al|hasta(?: el)?)\s+/)
+const schoolPause = /\b(?:vacaciones|sin clases?|no (?:hay|habra|tengo|tenemos|tendre|tendremos) clases?|no lectiv[oa]s?)\b/
+function period(line,anchor) {
+  const [first,second] = line.trim().split(/\s+(?:al|hasta(?: el)?|y el)\s+/)
   let from = dated(first,anchor)
   // «Sin clase del 27 al 31 de diciembre» comparte mes y año.
-  const startDay = /\bdel (\d{1,2})$/.exec(first)
+  const startDay = /\b(?:del|desde el|entre el) (\d{1,2})$/.exec(first)
   const month = second && spanish.exec(second)
   if (!from && startDay && month) from = dated(startDay[1]+' '+month[2]+' '+(month[3] || ''),anchor)
   const last = second ? dated(second,from) : from
   if (!from || !last || ![from,last].every(d => Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d)) ||
       last < from || Date.parse(last)-Date.parse(from) > 120*86400000) return null
-  return {from,until:new Date(Date.parse(last)+86400000).toISOString().slice(0,10)}
+  return {from,until:addDays(last,1)}
+}
+
+export function classBreak(text,anchor) {
+  const line = fold(text).split(/[.;!\n|]/).find(part => schoolPause.test(part))
+  if (!line || /[?¿]|\b(?:si tengo|no estoy de vacaciones|no hay vacaciones|vacaciones (?:laborales|del trabajo|de la oficina))\b/.test(line)) return null
+  return period(line,anchor)
+}
+
+// El modelo puede identificar la intención, pero nunca proporcionar por su
+// cuenta las fechas que se van a guardar. Solo se conserva el intervalo.
+export function academicPause(message,today,semantic = false) {
+  const text = fold(message)
+  if (text.length > 420 || /[¿?]|\b(?:si|quizas|puede que|creo que|posiblemente|no (?:quiero que )?(?:lo )?(?:guardes|recuerdes|memorices|apuntes)|no (?:lo )?guardar|en privado|no (?:hay|tengo) vacaciones|no estoy de vacaciones|laborales|trabajo|hotel|mi hijo|mi hija)\b/.test(text)) return null
+  if (/^(?:dime|consulta|cuando|muestra\w*|busca|borra|elimina|olvida|crea|pon|anota)\b/.test(text.trim())) return null
+  if (!/\b(?:universidad|uni|upv|facultad|campus|academi\w+|lectiv\w+|clases?|escolares?)\b/.test(text) ||
+      !/\b(?:al|hasta|entre)\b/.test(text)) return null
+  const span = classBreak(text,today) ?? (semantic && !/\b(?:tengo|hay|tenemos|habra|vuelvo a) clases?\b/.test(text) ? period(text,today) : null)
+  if (!span || span.until <= today || span.from > addDays(today,366)) return null
+  const end = addDays(span.until,-1)
+  const label = date => longDate(date)+' de '+date.slice(0,4)
+  return {
+    fact:{category:'pausa-clases-'+span.from,title:'Vacaciones universitarias',kind:'tema',
+      text:'Sin clases del '+label(span.from)+' al '+label(end)},
+    description:'del '+longDate(span.from)+' al '+longDate(end)+' incluido',
+    resume:longDate(span.until),
+  }
 }
 
 // Relaciona solo entregables identificables dentro del mismo bloque. Nunca
@@ -108,7 +134,7 @@ export function memoryView(row, today = madrid(Date.now())) {
       const warning = inconsistentTotal(part)
       if (warning) review.add((/\bsketchbook\b/.test(fold(part)) ? 'Sketchbook. ' : '')+warning)
       const stray = row.category?.startsWith('equipo-') && /\b(?:tengo que|quiero dedicar)\b/.test(fold(part))
-      if (stray) review.add('Este recuerdo de material parece una tarea puntual. Puedes revisarlo en el historial.')
+      if (stray) review.add('«'+(row.title || 'Material')+'» parece una tarea puntual. Puedes revisarlo en el historial.')
       if (!part.startsWith(completed) && !past && !warning && !stray && !(school && expiredLink(part))) return true
       history.push(part)
       return false

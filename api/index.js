@@ -1,19 +1,21 @@
 import { supabase } from '../src/config/clients.js';
-import { memoryView, reportedCompletions } from '../src/services/memoryLifecycle.js';
+import { academicPause, memoryView, reportedCompletions } from '../src/services/memoryLifecycle.js';
+import { addDays, madridToday } from '../src/services/turnContext.js';
 import { columnasMemoria, compactMemory, durableFacts, implicitStatement, memoryAnswer, memoryQuery, pendingBibDates, publicMemoryText, readTurnMemory, saveTurnMemory, withMemory } from '../src/services/persistentMemory.js';
 import { assistantTools } from '../src/tools/declarations.js';
 import { ejecutarHerramienta, mensajeErrorUsuario } from '../src/services/executor.js';
 import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/services/stravaApi.js';
 import { contextoChatStrava, detectarConsultaStrava, referenciaDeportiva } from '../src/services/stravaInsights.js';
-import { esPreguntaAbierta, fuentesConversacion } from '../src/services/conversation.js';
+import { esPreguntaAbierta, fuentesConversacion, lecturaAmbigua } from '../src/services/conversation.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
 import { pideAccionCalendario, pideCrearEvento, pideEditarEvento, pidePlanificacion, pideRedistribucion } from '../src/services/planningIntent.js';
 import { progresoDirecto } from '../src/services/taskProgress.js';
+import { taskInstructions, executeTaskInstructions } from '../src/services/taskActions.js';
 import { registrarProgreso } from '../src/services/planningWorkflow.js';
 import { crearGoogleTasksAdapter } from '../src/services/googleTasksAdapter.js';
 import { borradorEventoNuevo, consultaAgenda, ejecutarAccionGoogle, esAclaracionCrearEvento, esRespuestaEventoPendiente, pistasEdicionEvento } from '../src/services/googleApi.js';
 import { ambitoAgenda, entidadReciente, pideModificarEntidad, resolverContinuacion, ultimoTurno } from '../src/services/quickContext.js';
-import { confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, responderConversacion, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
+import { aclararLectura, confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, normalizarProveedor, redactarLecturaRapida, responderConversacion, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
 import {
   llamarOllamaLocal,
   clasificarPeticionConContexto,
@@ -139,23 +141,23 @@ async function reservarGroq(amount) {
   return !error && data === true;
 }
 
-async function contestarPregunta(message,userId,googleToken,googleRefreshToken,local,memoria,soloConversar,statement) {
-  const fuentes = soloConversar ? {} : fuentesConversacion(message);
-  const hoy = new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'});
-  const fecha = dias => new Date(Date.parse(hoy) + dias * 86400000).toISOString().slice(0,10);
+async function contestarPregunta({message,userId,googleToken,googleRefreshToken,local,memoria,soloConversar,statement,hoy,sources}) {
+  const fuentes = soloConversar ? {} : fuentesConversacion(message,sources);
+  const fecha = dias => addDays(hoy,dias);
   if (fuentes.estaSemana) fuentes.hasta = fecha(7 - (new Date(hoy).getUTCDay() || 7));
+  if (fuentes.dia != null) fuentes.desde = fuentes.hasta = fecha(fuentes.dia);
   const opcional = async leer => {
     try { return await leer(); } catch { return null; }
   };
   // Consulta independiente, exclusivamente para mostrar al usuario tras la redacción.
-  const actividad = fuentes.deporte && consultarEntrenosStrava(userId,{
+  const actividad = fuentes.deporte && opcional(() => consultarEntrenosStrava(userId,{
     modo:'periodo',periodo:{desde:fecha(-13),hasta:fecha(1)},soloRecuento:true
-  });
+  }));
   const [memorias,google,comidas] = await Promise.all([
     memoria,
     (fuentes.calendario || fuentes.pendientes) && opcional(() => ejecutarAccionGoogle(
       fuentes.pendientes ? 'leer_tareas' : 'consultar_calendario',
-      {start_date:hoy,end_date:fuentes.hasta ?? fecha(fuentes.deporte ? 90 : 14)},googleToken,userId,googleRefreshToken,
+      {start_date:fuentes.desde ?? hoy,end_date:fuentes.hasta ?? fecha(fuentes.deporte ? 90 : 14)},googleToken,userId,googleRefreshToken,
       {ambito:fuentes.ambito,soloContexto:true,signal:AbortSignal.timeout(7000)})),
     fuentes.comidas && opcional(() => ejecutarHerramienta('consultar_comidas',{date:hoy},userId)),
   ]);
@@ -507,7 +509,25 @@ export default async function handler(req, res) {
         return res.status(200).json(data);
       }
       const turno = chat ? ultimoTurno(body.history) : null;
-      const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Europe/Madrid'});
+      const today = madridToday();
+      const primaryProvider = normalizarProveedor(process.env.LLM_PRIMARY_PROVIDER);
+      const localChat = primaryProvider === 'local' || (!process.env.VERCEL && !primaryProvider);
+      const peticionPlan = chat && pidePlanificacion(body.message);
+      const peticionEvento = chat && pideAccionCalendario(body.message);
+      async function guardarPausa(pause) {
+        const rows = await memoria();
+        const {fact,description,resume} = pause;
+        const known = rows?.some(row => row.details?.includes(fact.text));
+        const actions = known ? [] : await saveTurnMemory(supabase,userId,rows,[fact]);
+        const reply = known || actions.length ?
+          (known ? 'Ya tenía anotadas tus vacaciones ' : 'He guardado tus vacaciones ')+description+
+          '. Durante esos días omitiré el horario habitual de clases. Volveré a aplicarlo el '+resume+'. Las citas del calendario siguen vigentes.' :
+          'No he podido guardar el periodo sin clases. Revisa el panel de memoria antes de planificar.';
+        const turnCreatedAt = await guardarTurnoRapido(userId,body.message,reply).catch(() => null);
+        return res.status(200).json({reply,actions,docs:[],turnCreatedAt,provider:'formateador',...(actions.length && {memoryUpdated:true})});
+      }
+      const pausa = chat && !memoriaChat && !abierta && !peticionEvento && !peticionPlan && academicPause(body.message,today);
+      if (pausa) return guardarPausa(pausa);
       const preguntaMemoria = chat && !memoriaChat && memoryQuery(body.message);
       if (preguntaMemoria) {
         const rows = await memoria();
@@ -524,6 +544,22 @@ export default async function handler(req, res) {
         return responder({reply,actions:[],docs:[],provider:'formateador',newGoogleToken:calendar?._newGoogleAccessToken ?? null},true);
       }
       const receta = chat && consultaReceta(body.message);
+      async function procesarTareas(orders) {
+        const deps = crearGoogleTasksAdapter({userId,supabaseClient:supabase,accessToken:googleToken,refreshToken:googleRefreshToken});
+        const result = await executeTaskInstructions(orders ?? [],userId,deps);
+        return responder({...result,docs:[],provider:'formateador'},true);
+      }
+      const orders = chat && !abierta && !memoriaChat && !receta && !peticionEvento && !peticionPlan && taskInstructions(body.message);
+      if (orders) {
+        if (orders.every(order => order.title)) return procesarTareas(orders);
+        if (localChat) return procesarTareas([]);
+        const tasks = assistantTools[0].functionDeclarations.filter(f => ['editar_tarea','borrar_tarea'].includes(f.name));
+        const {taskCalls} = await elegirAccionRapida(body.message,[{functionDeclarations:tasks}],today,{
+          multiple:true,memory:compactMemory(await memoria() ?? [],body.message),reserveGroq:reservarGroq,
+          instrucciones:'Devuelve una llamada por cada acción, indicando el título literal. Solo se admite completar o borrar una tarea concreta por frase. Ante dudas pide aclaración.'
+        }).catch(() => ({}));
+        return procesarTareas(taskCalls ? taskInstructions(body.message,taskCalls) : []);
+      }
       const avances = chat && !abierta && !memoriaChat && !receta && progresoDirecto(body.message);
       const redistribuir = chat && !abierta && !memoriaChat && !receta && pideRedistribucion(body.message);
       const tipoReferencia = chat && !receta && !abierta && tipoReferenciaRapida(body.message);
@@ -531,27 +567,28 @@ export default async function handler(req, res) {
       const continuacion = chat && !facts.length && !statement && !avances && !redistribuir && (!cancelaBorradorEvento(body.message) || entidad?.tipo === 'evento')
         ? resolverContinuacion(body.message,turno,entidad,pistasEdicionEvento) : null;
       if (continuacion?.pregunta) return res.status(200).json({reply:continuacion.pregunta,actions:[],docs:[]});
-      const accionCalendario = continuacion ? continuacion.referencia.tipo === 'evento' : !body.mode && pideAccionCalendario(body.message);
+      const accionCalendario = continuacion ? continuacion.referencia.tipo === 'evento' : peticionEvento;
       const crearEvento = accionCalendario && pideCrearEvento(body.message);
       const editarEvento = continuacion ? continuacion.call.name === 'editar_evento' : accionCalendario && pideEditarEvento(body.message);
       const analizarNota = !body.mode && pideSintesisNota(body.message);
-      const declaracion = chat && Boolean(facts.length || statement) && !redistribuir && !pidePlanificacion(body.message);
+      const declaracion = chat && Boolean(facts.length || statement) && !redistribuir && !peticionPlan;
       const conversacion = (abierta || declaracion) && !continuacion && !memoriaChat && !accionCalendario && !analizarNota && !receta;
       const ambito = chat && !continuacion && !conversacion && ambitoAgenda(body.message);
       const agendaDirecta = chat && !continuacion && consultaAgenda(body.message,today);
       const lecturaDirigida = continuacion || conversacion || agendaDirecta || ambito || analizarNota || receta || tipoReferencia;
-      const planSolicitado = chat && !avances && !memoriaChat && !lecturaDirigida && pidePlanificacion(body.message);
+      const planSolicitado = peticionPlan && !avances && !memoriaChat && !lecturaDirigida;
       const consultaStrava = !planSolicitado && !body.mode && !body.syncTokenOnly && !memoriaChat && !accionCalendario && !lecturaDirigida && detectarConsultaStrava(body.message);
       const directo = avances && !lecturaDirigida && !consultaStrava && !accionCalendario;
       const mode = (redistribuir && !accionCalendario) || planSolicitado
         ? 'plan_preview' : body.mode;
-      if (mode === 'plan_preview' || mode === 'plan_apply') {
+      async function procesarPlan(mode) {
         const result = await ejecutarModoPlan({...body, mode}, {userId, supabaseClient:supabase,
           memoria:mode === 'plan_preview' ? memoria() : undefined,
           accessToken:googleToken, refreshToken:googleRefreshToken});
         const payload = mode === 'plan_preview' ? {...result.body, mode} : result.body;
         return result.status === 200 ? responder(payload) : res.status(result.status).json(payload);
       }
+      if (mode === 'plan_preview' || mode === 'plan_apply') return procesarPlan(mode);
 
       if (body.syncTokenOnly) {
         const { data: st } = await supabase
@@ -631,6 +668,14 @@ export default async function handler(req, res) {
           ...(actions.length > 0 && {memoryUpdated:true})});
       }
 
+      if (chat && !localChat && !continuacion && !accionCalendario && !conversacion && !receta && !analizarNota &&
+          (consultaStrava || ambito || agendaDirecta) && lecturaAmbigua(body.message)) {
+        const intent = await aclararLectura(body.message,today,{
+          memory:compactMemory(await memoria() ?? [],body.message,{topical:true}),reserveGroq:reservarGroq
+        }).catch(() => null);
+        if (intent?.destino === 'plan_preview') return procesarPlan('plan_preview');
+        if (intent?.destino === 'consejo') return conversar(intent.fuentes);
+      }
       if (consultaStrava) {
         const result = await consultarEntrenosStrava(userId,consultaStrava);
         const reading = await redactarLecturaRapida('consultar_entrenos_strava',result,body.message);
@@ -638,14 +683,15 @@ export default async function handler(req, res) {
         return res.status(200).json({...reading,actions:[],docs:[]});
       }
 
-      const primaryProvider = normalizarProveedor(process.env.LLM_PRIMARY_PROVIDER);
-      const localChat = primaryProvider === 'local' || (!process.env.VERCEL && !primaryProvider);
-      if (conversacion) {
-        const {suggestion,referenciaStrava,...respuesta} = await contestarPregunta(body.message,userId,googleToken,googleRefreshToken,
-          localChat,memoria(),declaracion && !abierta,statement);
+      async function conversar(sources) {
+        const {suggestion,referenciaStrava,...respuesta} = await contestarPregunta({
+          message:body.message,userId,googleToken,googleRefreshToken,local:localChat,memoria:memoria(),
+          soloConversar:declaracion && !abierta,statement,hoy:today,sources:Array.isArray(sources) ? sources : []
+        });
         if (suggestion) facts.push(suggestion);
         return responder(respuesta,true,referenciaStrava);
       }
+      if (conversacion) return conversar();
       if (!localChat || continuacion || ambito || agendaDirecta) {
         const mensajeActual = body.message;
         if (typeof mensajeActual !== 'string' || !mensajeActual.trim()) return res.status(400).json({error:'Falta el mensaje.'});
@@ -700,9 +746,10 @@ export default async function handler(req, res) {
         }
         const directa = continuacion?.call ?? (agendaDirecta || (ambito ? {name:'consultar_estado_dia',args:{}} : null));
         const memory = compactMemory(memorias ?? [],mensajeActual);
-        const {call,text,provider} = directa ? {call:directa} : notaSeleccionada ? {call:{name:'leer_nota_drive',args:notaSeleccionada}} :
+        const {call,taskCalls,text,provider} = directa ? {call:directa} : notaSeleccionada ? {call:{name:'leer_nota_drive',args:notaSeleccionada}} :
           await elegirAccionRapida(message,[{functionDeclarations:declaraciones}],today,
-          {memory,listasGoogle:catalogo?.listas?.map(lista => lista.title),calendariosGoogle:catalogo?.nombresEditables,borradorEvento,referencia,reserveGroq:reservarGroq})
+          {memory,orientar:chat && !peticionCalendario && !analizarNota && !referencia,
+            listasGoogle:catalogo?.listas?.map(lista => lista.title),calendariosGoogle:catalogo?.nombresEditables,borradorEvento,referencia,reserveGroq:reservarGroq})
           .catch(error => {
             // Recover only an unambiguous, read-only daily status request.
             if (/^\s*¿?\s*(?:qu[eé] (?:tareas? )?tengo(?: pendientes?)?|cu[aá]les son mis tareas pendientes)(?: para)? hoy\s*[?!.]*\s*$/i.test(message)) {
@@ -710,6 +757,15 @@ export default async function handler(req, res) {
             }
             throw error;
           });
+        if (taskCalls) return procesarTareas(taskInstructions(mensajeActual,taskCalls));
+        if (call?.name === 'orientar_peticion') {
+          const {destino,fuentes} = call.args ?? {};
+          if (destino === 'plan_preview') return procesarPlan('plan_preview');
+          if (destino === 'consejo') return conversar(fuentes);
+          const pause = destino === 'pausa_academica' && academicPause(mensajeActual,today,true);
+          if (pause) return guardarPausa(pause);
+          return res.status(200).json({reply:'¿Qué días concretos estarás sin clase?',actions:[],docs:[]});
+        }
         if (['consultar_calendario','consultar_estado_dia'].includes(call?.name) && pideModificarEntidad(message)) {
           return res.status(200).json({reply:'¿Puedes confirmar el título exacto y el cambio que quieres hacer?',actions:[],docs:[]});
         }

@@ -4,7 +4,7 @@ import {fileURLToPath} from 'node:url'
 import {compactMemory, durableFacts, readTurnMemory, saveTurnMemory} from '../src/services/persistentMemory.js'
 import {extraerPlanificacion, minimizarContextoPlanificacion} from '../src/services/llmProvider.js'
 import {planTasks} from '../src/services/planner.js'
-import {classBreak, memoryView, reportedCompletions} from '../src/services/memoryLifecycle.js'
+import {academicPause, classBreak, memoryView, reportedCompletions} from '../src/services/memoryLifecycle.js'
 import {database as taskDatabase} from './helpers/tasksDatabase.js'
 
 const userId = 'usuario-prueba'
@@ -80,10 +80,11 @@ test('memoria persistente en peticiones independientes del chat',async t => {
   const {default:handler} = await import('../api/index.js')
   t.mock.method(supabase.auth,'getUser',async () => ({data:{user:{id:userId}}}))
   t.mock.method(supabase,'rpc',async (_,{amount}) => {assert.ok(amount<8000); return {data:true}})
-  let db,requests,failGemini,modelReply,bib
+  let db,requests,failGemini,modelReply,bib,selection
   t.beforeEach(() => {
     db = database()
     bib = null
+    selection = {name:'consultar_estado_dia',args:{}}
     modelReply = 'Respuesta normal.'
     requests = []
     failGemini = false
@@ -96,7 +97,7 @@ test('memoria persistente en peticiones independientes del chat',async t => {
       {id:'deporte',summary:'Deporte',accessRole:'reader'},{id:'otro',summary:'Personal',accessRole:'owner'}]})
     if (bib && pathname.endsWith('/events')) {
       bib.reads.push([pathname,searchParams.get('timeMin'),searchParams.get('timeMax')])
-      return Response.json({items:[{summary:bib.title,start:{date:'2027-01-08'},end:{date:'2027-01-09'}}]})
+      return Response.json({items:['08','09'].map(day => ({summary:bib.title,start:{date:'2027-01-'+day},end:{date:'2027-01-10'}}))})
     }
     if (pathname.endsWith('/calendarList') || pathname.endsWith('/users/@me/lists')) return Response.json({items:[]})
     const body = JSON.parse(init.body)
@@ -108,7 +109,7 @@ test('memoria persistente en peticiones independientes del chat',async t => {
     assert.equal(hostname,'generativelanguage.googleapis.com')
     if (failGemini) return new Response(null,{status:503})
     const part = body.generationConfig?.responseMimeType === 'application/json' ? {text:'{"newItems":[],"dudas_criticas":[]}'} :
-      body.tools ? {functionCall:{name:'consultar_estado_dia',args:{}}} : {text:modelReply}
+      body.tools ? {functionCall:selection} : {text:modelReply}
     return Response.json({candidates:[{content:{parts:[part]}}]})
   })
   async function send(message,extra = {}) {
@@ -196,7 +197,7 @@ test('memoria persistente en peticiones independientes del chat',async t => {
     assert.match(reply,/Entrenas en pista los jueves por la tarde/)
     assert.doesNotMatch(reply,/•|Ahora los jueves/)
     assert.match(reply,/10K/)
-    assert.match(reply,/Dibujo.*Historia/)
+    assert.match(reply,/Los lunes y miércoles tienes Dibujo de 08:30 a 11:30 y Historia de 12:00 a 14:00/)
     assert.match(reply,/19 ene.*21 ene/)
     assert.doesNotMatch(reply,/Sketchbook|TA4|TE Diseño|diagnóstico|16 dic/i)
     assert.equal(requests.length,0)
@@ -207,6 +208,57 @@ test('memoria persistente en peticiones independientes del chat',async t => {
     const school = await send('¿Qué tienes apuntado sobre mis entregas pendientes de clase?')
     assert.match(school.reply,/19 ene.*Ficha 11[\s\S]+21 ene Defensa/)
     assert.doesNotMatch(school.reply,/Sketchbook|TA4|TE Diseño/)
+    assert.equal(db.writes.length,0)
+  })
+
+  await t.test('las vacaciones se guardan desde el chat y el 7 vuelven las clases sin editar el horario',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T14:00:00Z')})
+    const timetable = {user_id:userId,title:'Académico UPV',details:['Horario: Martes-jueves Color 08:30-11:30 + Programación 12:00-14:00']}
+    db.rows.push(timetable)
+    const result = await send('Estoy de vacaciones de Navidad en la universidad desde el 23 de diciembre hasta el 6 de enero incluido. Durante esas fechas no tengo clases.')
+    assert.equal(result.memoryUpdated,true)
+    assert.equal(result.actions[0].type,'MEMORIA')
+    assert.match(result.reply,/23 de diciembre.*6 de enero incluido.*7 de enero/)
+    assert.doesNotMatch(result.reply,/En tu calendario|Tu agenda/)
+    const repeat = await send('Del 23 de diciembre al 6 de enero no tendré clase en la UPV.')
+    assert.match(repeat.reply,/Ya tenía/)
+    assert.equal(db.writes.length,1)
+    assert.equal(requests.length,0)
+    const snapshot = await readTurnMemory(db,userId)
+    const input = await extraerPlanificacion('Organiza los dos repasos',{now:'2026-12-26T14:00:00Z',memorias:snapshot},{
+      env:{...env,GEMINI_MODEL:'test'},fetch:async () => Response.json({candidates:[{content:{parts:[{text:JSON.stringify({
+        newItems:['2027-01-05','2027-01-07'].map(work_date => ({title:'Repasar '+work_date,work_date,estimated_minutes_per_unit:60}))
+      })}]}}]})})
+    assert.deepEqual(planTasks(input).toCreate.map(t => t.start),['2027-01-05T08:00:00.000Z','2027-01-07T13:00:00.000Z'])
+    assert.equal(memoryView(db.rows[1],'2027-01-06').details.length,1)
+    assert.equal(memoryView(db.rows[1],'2027-01-07').details.length,0)
+    assert.equal(db.rows[0],timetable)
+  })
+
+  await t.test('el selector puede interpretar un cierre lectivo pero solo se guardan las fechas del usuario',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T14:00:00Z')})
+    selection = {name:'orientar_peticion',args:{destino:'pausa_academica',hasta:'2027-01-30'}}
+    const unknown = await send('La facultad cierra unos días.')
+    assert.match(unknown.reply,/días concretos/)
+    assert.equal(db.writes.length,0)
+    const result = await send('La facultad cierra del 23 de diciembre al 6 de enero.')
+    assert.match(result.reply,/7 de enero/)
+    assert.equal(db.writes.length,1)
+    assert.deepEqual(db.rows[0].details,['Sin clases del 23 de diciembre de 2026 al 6 de enero de 2027'])
+  })
+
+  await t.test('no confirma vacaciones si Supabase falla y no guarda rumores ni preguntas',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T14:00:00Z')})
+    db.failure = 'write'
+    const result = await send('En la uni estamos sin clases del 26 al 31 de diciembre')
+    assert.match(result.reply,/No he podido guardar/)
+    assert.equal(result.memoryUpdated,undefined)
+    for (const text of ['¿Hay vacaciones en la universidad del 23 de diciembre al 6 de enero?',
+      'Si tengo vacaciones en la universidad del 23 de diciembre al 6 de enero, ¿qué haría?',
+      'Estoy de vacaciones del 20 de diciembre al 6 de enero en el trabajo.',
+      'No guardes esto. Sin clases del 27 de diciembre al 5 de enero']) {
+      assert.equal(academicPause(text,'2026-12-26'),null,text)
+    }
     assert.equal(db.writes.length,0)
   })
 
@@ -221,6 +273,8 @@ test('memoria persistente en peticiones independientes del chat',async t => {
     const {reply} = await send(question)
     assert.match(reply,/Sketchbook.*22 de 25 páginas/)
     assert.match(reply,/5K.*10K.*Podrían compartir recogida/)
+    assert.equal(reply.match(/Podrían compartir/g).length,1)
+    assert.match(reply,/8 de enero y 9 de enero/)
     assert.doesNotMatch(reply,/No hay contradicciones|dato desactualizado/)
     assert.deepEqual(bib.reads,[['/calendar/v3/calendars/deporte/events','2027-01-07T23:00:00.000Z','2027-01-09T23:00:00.000Z']])
     bib.title = 'Recogida dorsal 5K y 10K'
@@ -354,6 +408,7 @@ test('una tarea sobre la bici no acredita equipo y el falso recuerdo anterior qu
   assert.deepEqual(compactMemory([previous],'¿Qué sabes de mí?'),[])
   assert.deepEqual(memoryView(previous).history,[task])
   assert.match(memoryView(previous).review[0],/tarea puntual/)
+  assert.match(memoryView(previous).review[0],/Material · bicicleta/)
 })
 
 test('fechas vencidas se excluyen sin modificar originales ni deducir entregas',() => {

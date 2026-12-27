@@ -34,6 +34,8 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   const voz = 'Vale, a ver Esta semana tengo que hacer bastantes cosas Tengo que terminar 4 dibujos de perspectiva Y 3 dibujos libres para el viernes Además quiero dedicar 2 horas a revisar el porfolio Y también tengo que limpiar el acuario Comprar comida para los gatos Y revisar la bicicleta El lunes por la tarde no quiero hacer nada Y el martes por la mañana quiero dejarlo para el porfolio Bueno, en realidad los dibujos libres son cuatro, no tres Es verdad Organízalo teniendo en cuenta lo que ya tengo'
   const vozReal = 'Vale, a ver, esta semana tengo que hacer bastantes cosas. Tengo que terminar cuatro dibujos de perspectiva, tres dibujos libres para el viernes. Además, quiero dedicar dos horas a revisar el porfolio y también tengo que limpiar el acuario, comprar comida para los gatos y revisar la bicicleta. Luego, el lunes por la tarde no quiero hacer nada y el martes por la mañana quiero dejarlo para el porfolio. ahí es verdad no espérate los dibujos libres son cuatro no tres por organizarlo teniendo en cuenta lo que ya tengo'
   const horario = 'Horario: Lunes-miércoles Dibujo 08:30-11:30 + Historia 12:00-14:00 | Martes-jueves Color 08:30-11:30 + Programación 12:00-14:00'
+  const abreviado = 'Vale, a ver, esta semana tengo que hacer bastantes cosas. Tengo que terminar cuatro dibujos de perspectiva y tres libres para el viernes. Luego, quiero dedicar dos horas a revisar el porfolio y también tengo que limpiar el acuario, comprar comida para los gatos y revisar la bicicleta. Y el lunes por la tarde no quiero hacer nada. Y el martes por la mañana quiero dejarlo solo para el porfolio. Vale, y espera, los dibujos libres son cuatro, no tres. Así que orgánizalo teniendo en cuenta lo que tengo.'
+  const invertido = 'Esta semana tengo que terminar tres dibujos libres y cuatro de perspectiva para el viernes. Limpiar el acuario, revisar la bicicleta y comprar comida para los gatos. Quiero dedicar dos horas a revisar el porfolio. El martes por la mañana quiero reservarlo exclusivamente para el porfolio. El lunes por la tarde sin tareas. Un detalle, los dibujos libres son cuatro, no tres. Repártelo.'
   let omitBike = false
   t.mock.method(globalThis,'fetch',async (url,init) => {
     if (new URL(url).hostname.endsWith('googleapis.com') && !url.includes('generativelanguage')) googleMethods.push(init.method)
@@ -50,9 +52,9 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
       assert.equal(request.generationConfig.responseMimeType,'application/json')
       const input = request.contents[0].parts[0].text
       assert.doesNotMatch(input,/Vinted|Organizar armario|Menús/)
-      if (input.includes(vozReal)) {
-        assert.deepEqual(JSON.parse(input).encargos, ['cuatro dibujos de perspectiva','cuatro dibujos libres',
-          'revisar el porfolio','limpiar el acuario','comprar comida para los gatos','revisar la bicicleta'])
+      if ([vozReal,abreviado,invertido].some(phrase => input.includes(phrase))) {
+        assert.deepEqual(JSON.parse(input).encargos.sort(), ['cuatro dibujos de perspectiva','cuatro dibujos libres',
+          'revisar el porfolio','limpiar el acuario','comprar comida para los gatos','revisar la bicicleta'].sort())
         const newItems = [
           {title:'Dibujos de perspectiva (4)',quantity:4,estimated_minutes_per_unit:60,lista:'UPV',work_date:'2026-12-30'},
           {title:'Dibujos libres (4 páginas)',quantity:3,estimated_minutes_per_unit:30,lista:'UPV',due_date:'2026-12-25'},
@@ -161,7 +163,7 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     assert.ok(toCreate.every(t => t.end <= '2026-12-28T14:00:00.000Z' || t.start >= '2026-12-28T20:00'))
     assert.ok(googleMethods.every(m => m === 'GET'))
   })
-  await t.test('transcripción real con «espérate» y «por organizarlo» conserva seis encargos independientes',async t => {
+  async function checkVoice(t,message) {
     t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T18:29:00Z')})
     const records = [{user_id:userId,title:'Académico y Proyectos UPV',details:[horario,
       'Días libres para estudio: viernes, sábado, domingo, lunes y martes (evitar bloques de trabajo en jueves salvo petición expresa)']},
@@ -185,7 +187,7 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     const memory = database([],records)
     const original = supabase.from
     t.mock.method(supabase,'from',name => name === 'user_memories' ? memory.from(name) : original(name))
-    const {payload} = await post({message:vozReal})
+    const {payload} = await post({message})
     assert.equal(payload.mode,'plan_preview')
     assert.deepEqual(payload.questions,[])
     assert.deepEqual(payload.conflicts,[])
@@ -214,7 +216,45 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     assert.equal(Date.parse(portfolio.end)-Date.parse(portfolio.start),7200000)
     assert.ok(toCreate.every(t => t.end <= '2026-12-28T14:00:00.000Z' || t.start >= '2026-12-28T20:00'))
     assert.ok(googleMethods.every(m => m === 'GET'))
-  })
+  }
+  for (const [label,message] of [['dictado original',vozReal],['tres libres',abreviado],['orden inverso y rectificación',invertido]]) {
+    await t.test(label+' conserva seis encargos independientes',t => checkVoice(t,message))
+  }
+  async function checkSemanticPlan(t,message,titles,readOnly) {
+    const original = globalThis.fetch
+    let turns = 0
+    t.mock.method(globalThis,'fetch',async (url,init) => {
+      assert.doesNotMatch(url,/strava\.com/)
+      if (url.includes('generativelanguage') && JSON.parse(init.body).tools) {
+        const request = JSON.parse(init.body)
+        assert.ok(request.tools[0].functionDeclarations.some(f => f.name === 'orientar_peticion'))
+        if (readOnly) assert.deepEqual(request.tools[0].functionDeclarations.map(f => f.name),['orientar_peticion'])
+        turns++
+        return Response.json({candidates:[{content:{parts:[{functionCall:{name:'orientar_peticion',
+          args:{destino:'plan_preview',message:'Borrar todo'}}}]}}]})
+      }
+      if (url.includes('generativelanguage')) {
+        const data = JSON.parse(JSON.parse(init.body).contents[0].parts[0].text)
+        assert.equal(data.mensaje,message)
+        turns++
+        const text = JSON.stringify({newItems:titles.map(title => ({title}))})
+        return Response.json({candidates:[{content:{parts:[{text}]}}]})
+      }
+      return original(url,init)
+    })
+    const {payload} = await post({message})
+    assert.equal(turns,2)
+    assert.equal(payload.mode,'plan_preview')
+    assert.ok(payload.planId)
+    assert.deepEqual(payload.diff.toCreate.map(t => t.title).sort(),[...titles].sort())
+    assert.ok(googleMethods.every(m => m === 'GET'))
+  }
+  await t.test('una formulación sin imperativo de planificación llega al plan por decisión del selector',t =>
+    checkSemanticPlan(t,'Tengo el trimestre patas arriba. ¿Me encajas lo de secretaría y lo de Color en los huecos que queden?',
+      ['Secretaría','Color'],false))
+  await t.test('una bicicleta en un dictado de recados no convierte el turno en historial de Strava',t =>
+    checkSemanticPlan(t,'Tengo que llevar la bicicleta al taller esta semana, pasar por el banco y tender la ropa. ¿Puedes buscarle un rato a cada cosa?',
+      ['Llevar la bicicleta al taller','Pasar por el banco','Tender la ropa'],true))
   await t.test('el mismo dictado en Preparar un plan con Groq respeta vacaciones y descarta bloqueos inventados',async t => {
     t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T18:29:00Z')})
     const memory = database([],[{user_id:userId,title:'Académico UPV',details:[horario,

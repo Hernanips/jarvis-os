@@ -3,11 +3,41 @@ import assert from 'node:assert/strict'
 import {fileURLToPath} from 'node:url'
 import {detectarConsultaStrava} from '../src/services/stravaInsights.js'
 import {esPreguntaAbierta,fuentesConversacion} from '../src/services/conversation.js'
+import {consistentDates, madridToday, timeContext} from '../src/services/turnContext.js'
 
 const question = 'Lo de combinar bici una vez a la semana con salir a correr de 2 a 3 me va bien para las preparaciones de las carreras que tengo?'
 const general = '¿Qué diferencia hay entre entrenar en zona 2 y tempo?'
 const answer = 'Sí, puedes combinar las dos disciplinas. Para tu 10K, mantén la salida de bici suave y prioriza los rodajes.'
 const userId = 'usuario-prueba'
+
+test('el día de Madrid cambia a medianoche, también en verano y al pasar de año',() => {
+  assert.equal(madridToday(Date.parse('2026-07-12T22:05:00Z')),'2026-07-13')
+  assert.equal(madridToday(Date.parse('2026-12-26T23:05:00Z')),'2026-12-27')
+  assert.match(timeContext('2026-12-31'),/mañana viernes 2027-01-01/)
+  assert.equal(consistentDates('Mañana puedes estudiar para el jueves.','2026-12-26'),true)
+  assert.equal(consistentDates('Pasado mañana será martes.','2026-12-26'),false)
+  assert.equal(consistentDates('Mañana, que es **sábado**, tienes dos horas.','2026-12-26'),false)
+  assert.equal(consistentDates('Mañana, que es **domingo**, toca descansar.','2026-12-26'),true)
+})
+
+test('el consejo tiene en cuenta las vacaciones hasta el último día, aunque haya un horario habitual',async () => {
+  const {responderConversacion} = await import('../src/services/llmProvider.js')
+  const message = 'Tengo un rato libre mañana, ¿cómo lo aprovecho?'
+  const memorias = [{title:'Clases',details:['Horario: Martes-jueves Color 08:30-11:30',
+    'Sin clases del 23 de diciembre de 2026 al 6 de enero de 2027']}]
+  for (const [hoy,tomorrow,vacation] of [['2027-01-05','2027-01-06',true],['2027-01-06','2027-01-07',false]]) {
+    const fuentes = {...fuentesConversacion(message),desde:tomorrow,hasta:tomorrow}
+    let prompt
+    await responderConversacion(message,{hoy,fuentes,memorias},{
+      env:{LLM_PRIMARY_PROVIDER:'gemini',GEMINI_API_KEY:'fake',GEMINI_LITE_MODEL:'test'},
+      fetch:async (_,init) => {
+        prompt = JSON.parse(init.body).systemInstruction.parts[0].text
+        return Response.json({candidates:[{content:{parts:[{text:'Mira tu próxima entrega.'}]}}]})
+      },
+    })
+    assert.equal(prompt.includes('no hay clases habituales'),vacation)
+  }
+})
 
 test('distingue decisiones y dudas generales de las lecturas deportivas', () => {
   for (const text of [question,general,'¿Qué opinas de mi carga de entrenos?',
@@ -39,7 +69,7 @@ test('las preguntas abiertas se redactan sin selector de acciones ni historial e
   const {supabase} = await import('../src/config/clients.js')
   const {default:handler} = await import('../api/index.js')
   t.mock.method(supabase.auth,'getUser',async () => ({data:{user:{id:userId}}}))
-  let reads,stored,models,reserved,rejectFirst,unavailable
+  let reads,stored,models,reserved,rejectFirst,unavailable,primary,backup
   t.beforeEach(() => {
     reads = []
     stored = []
@@ -47,6 +77,8 @@ test('las preguntas abiertas se redactan sin selector de acciones ni historial e
     reserved = []
     rejectFirst = false
     unavailable = false
+    primary = 'Respuesta conversacional.'
+    backup = answer
   })
   t.mock.method(supabase,'rpc',async (name,{amount}) => {
     assert.equal(name,'reserve_groq_tokens')
@@ -72,9 +104,14 @@ test('las preguntas abiertas se redactan sin selector de acciones ni historial e
     if (hostname === 'generativelanguage.googleapis.com' || hostname === 'api.groq.com') {
       const body = JSON.parse(options.body)
       models.push({hostname,body})
+      if (body.tools) {
+        assert.ok(body.tools[0].functionDeclarations.some(tool => tool.name === 'orientar_peticion'))
+        return Response.json({candidates:[{content:{parts:[{functionCall:{name:'orientar_peticion',
+          args:{destino:'consejo',fuentes:['agenda','tareas']}}}]}}]})
+      }
       if (rejectFirst && models.length === 1) return new Response(null,{status:503})
-      if (hostname === 'api.groq.com') return Response.json({choices:[{message:{content:answer}}]})
-      return Response.json({candidates:[{content:{parts:[{text:'Respuesta conversacional.'}]}}]})
+      if (hostname === 'api.groq.com') return Response.json({choices:[{message:{content:backup}}]})
+      return Response.json({candidates:[{content:{parts:[{text:primary}]}}]})
     }
     reads.push(pathname)
     assert.equal(options.method ?? 'GET','GET')
@@ -100,6 +137,7 @@ test('las preguntas abiertas se redactan sin selector de acciones ni historial e
       assert.doesNotMatch(searchParams.get('fields'),/description|attendees|location/)
       return Response.json({items:[
         event('Carrera 10K del Río','2027-01-17'),event('Series en pista','2026-12-18'),event('Carrera pasada','2026-12-01'),
+        event('Carrera fácil domingo','2026-12-27'),
         ...Array.from({length:50},(_,i) => event('Entreno repetido ' + i,'2026-12-20'))
       ]})
     }
@@ -137,6 +175,47 @@ test('las preguntas abiertas se redactan sin selector de acciones ni historial e
       assert.doesNotMatch(raw,/Strava|token-atleta|Vueltote|Rodaje privado|173|Carrera pasada|confidenciales|Historial privado|diagnóstico|example\.com|Dibujo|vegetariana/i)
     }
     assert.equal(stored.at(-1).content,answer)
+  })
+
+  await t.test('el selector puede pedir contexto para un consejo sin una palabra clave de agenda o tareas',async () => {
+    const question = 'Voy un poco a la deriva con lo mío. Échame un cable para decidir por dónde empezar.'
+    const data = await send(question)
+    assert.equal(data.reply,primary)
+    assert.equal(models.length,2)
+    assert.equal(models[1].body.tools,undefined)
+    const prompt = models[1].body.contents[0].parts[0].text
+    assert.ok(prompt.includes(question))
+    assert.match(prompt,/Trabajo de Color/)
+    assert.match(prompt,/Entrega de Color/)
+    assert.ok(!reads.some(r => /strava|meals/.test(r)))
+  })
+
+  await t.test('un consejo sobre dos horas libres usa la agenda del domingo y rechaza el jueves inventado',async () => {
+    t.mock.timers.setTime(Date.parse('2026-12-26T18:25:00Z'))
+    try {
+      primary = 'Mañana es jueves, así que no estudies.'
+      backup = 'Mañana es domingo. Reserva tiempo para tu carrera fácil.'
+      const {reply} = await send('Si solo tuviera dos horas libres mañana, ¿en qué crees que debería invertirlas y por qué?')
+      assert.equal(reply,backup)
+      assert.equal(models.length,2)
+      assert.ok(reads.some(r => r.includes('lists/home/tasks')))
+      assert.ok(!reads.some(r => r.includes('strava')))
+      for (const {body} of models) {
+        assert.match(JSON.stringify(body),/mañana domingo 2026-12-27/)
+        assert.match(JSON.stringify(body),/Carrera fácil domingo/)
+        assert.doesNotMatch(JSON.stringify(body),/10K del Río|Series en pista/)
+      }
+    } finally { t.mock.timers.setTime(Date.parse('2026-12-12T11:00:00Z')) }
+  })
+
+  await t.test('el consejo deportivo evita negar registros y el recuento se añade solo en Node',async () => {
+    primary = 'Al no contar con registros de tus tiempos anteriores ni de entrenamientos pasados, no puedo valorarlo.'
+    backup = 'La agenda permite valorar tu preparación prevista, no tu progreso real.'
+    const data = await send('¿Cómo ves mi preparación para las próximas carreras teniendo en cuenta mis objetivos y mi rutina?')
+    assert.ok(data.reply.startsWith(backup))
+    assert.match(data.reply,/En los últimos 14 días registraste en Strava/)
+    assert.equal(stored.at(-1).content,backup)
+    assert.doesNotMatch(JSON.stringify(models),/Strava|Rodaje privado|1 sesión de bici|Vueltote/i)
   })
 
   await t.test('sin Strava vinculado ni calendario de deporte sigue respondiendo con la memoria disponible',async () => {

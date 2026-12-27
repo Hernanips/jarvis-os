@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { academicDates, bibDates, completionChanges, memoryView } from './memoryLifecycle.js'
+import {longDate} from './turnContext.js'
 
 export const columnasMemoria = 'id, category, kind, title, summary, details, fact, updated_at'
 const fold = value => String(value ?? '').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().trim()
@@ -165,15 +166,22 @@ function reviewMemory(rows,today,calendar) {
     for (const issue of memoryView(row,today).review) notes.add(issue)
   }
   const events = Object.values(calendar?.eventos_por_calendario ?? {}).flat()
+  const differences = new Map()
   for (const {start,end,km} of pendingBibDates(rows,today)) {
     for (const event of events) {
       const [title,date] = event.split(' -> ')
       if (!date || date.slice(0,10) < start || date.slice(0,10) > end || !/\bdorsal(?:es)?\b/i.test(title)) continue
       const distances = [...title.matchAll(/\b(\d+)\s?km?\b/gi)].map(m => Number(m[1]))
       if (distances.length !== 1 || distances[0] === km) continue
-      notes.add('En memoria, la recogida de dorsal es para el '+km+'K. En el calendario figura como '+distances[0]+
-        'K el '+date.slice(0,10)+'. Podrían compartir recogida o ser pruebas distintas. Conviene verificarlo antes de cambiar la memoria.')
+      const key = [start,end,km,distances[0]].join('/')
+      if (!differences.has(key)) differences.set(key,{km,other:distances[0],dates:new Set()})
+      differences.get(key).dates.add(date.slice(0,10))
     }
+  }
+  for (const {km,other,dates} of differences.values()) {
+    const days = new Intl.ListFormat('es').format([...dates].sort().map(longDate))
+    notes.add('La recogida de dorsal del '+days+' figura en memoria para la '+km+'K y en el calendario para la '+other+
+      'K. Podrían compartir recogida o ser pruebas distintas. Conviene verificarlo antes de cambiar la memoria.')
   }
   if (calendar && !calendar.ok) notes.add('No pude contrastar la recogida de dorsales con el calendario.')
   return notes.size ? [...notes].join('\n\n') : 'No he detectado discrepancias en los datos que he podido comprobar. Las fechas académicas pasadas se conservan en el historial.'
@@ -194,8 +202,12 @@ function profileSummary(active) {
       if (row.details.length > 1 && /^(?:horario de clases,|objetivos y plan de carreras|preferencia: tareas atomicas)/.test(fold(detail))) continue
       const line = detail.replace(/^(?:ahora |a partir de ahora )?los (.+?) entreno en (.+?)(?: y no quiero.*)?$/i,'Entrenas en $2 los $1')
         .replace(/^participar en /i,'Quieres participar en ').replace(/^mi objetivo es /i,'Tu objetivo es ')
-        .replace(/^prefiero /i,'Prefieres ').replace(/^horario:\s*/i,'Tu horario habitual es ')
+        .replace(/^prefiero /i,'Prefieres ').replace(/^horario:\s*/i,'')
         .replace(/\b(lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)[-–](lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)\b/gi,'$1 y $2')
+        .replace(/(^|[|]\s*)(lunes|martes|mi[eé]rcoles|jueves|viernes)( y \p{L}+)?\s+(?=[^\d|]+\d\d?:)/giu,
+          (_,start,day,other) => start+'Los '+day.toLowerCase()+(other || '')+' tienes ')
+        .replace(/(\d\d?:\d\d)[–-](\d\d?:\d\d)/g,'de $1 a $2')
+        .replace(/objetivo de tiempo:\s*/gi,'Tu objetivo es ').replace(/recogida de dorsal\s+(\d+)[-–](\d+)/gi,'Puedes recoger el dorsal el $1 o el $2')
         .replace(/\s*\|\s*/g,'. ').replace(/\s*\+\s*(?=[A-Za-zÁÉÍÓÚ])/g,' y ')
       lines.push(line.replace(/\.?$/,'.'))
     }
@@ -203,7 +215,7 @@ function profileSummary(active) {
   }
   const main = ['Tu rutina','Tus objetivos deportivos','En clase']
   return [...new Set([...main,...groups.keys()])].filter(label => groups.has(label)).slice(0,8)
-    .map(label => '**'+label+'**\n'+groups.get(label).slice(0,4).join(' ')).join('\n\n') || 'No tengo datos vigentes para resumir.'
+    .map(label => '**'+label+'**\n'+groups.get(label).slice(0,4).join('\n')).join('\n\n') || 'No tengo datos vigentes para resumir.'
 }
 
 // Lecturas locales. Un día reservado es una preferencia, no una actividad registrada.

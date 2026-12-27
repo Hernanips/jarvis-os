@@ -50,6 +50,30 @@ test('un dictado con hora precisa conserva la cita y no la convierte en trabajo 
   assert.equal(contract.start,'2026-12-10T10:00:00.000Z')
 })
 
+test('una paráfrasis completa del modelo se vincula a los encargos originales aunque estén reordenados',async () => {
+  const frase = 'Esta semana necesito terminar dos láminas grandes y tres pequeñas para el viernes. Luego, revisar la factura y recoger el paquete. Al contar bien, las pequeñas son cinco y no tres. Ponlo en orden.'
+  const newItems = [
+    {id:'e3',title:'Comprobar el recibo'},
+    {id:'e2',title:'Ilustraciones de tamaño reducido',quantity:3,estimated_minutes_per_unit:20},
+    {id:'e1',title:'Ilustraciones de gran formato',quantity:2,estimated_minutes_per_unit:45},
+    {id:'e4',title:'Pasar por Correos'},
+  ]
+  const result = await extraerPlanificacion(frase,{now},{env,fetch:async () => answer('gemini',{newItems})})
+  assert.deepEqual(result.dudas_criticas,[])
+  assert.deepEqual(result.newItems.map(t => [t.title,t.quantity]),[
+    ['Revisar la factura',1],['Láminas pequeñas',5],['Láminas grandes',2],['Recoger el paquete',1]])
+  assert.equal(result.newItems[1].estimated_minutes_per_unit,20)
+  assert.equal(result.newItems[2].estimated_minutes_per_unit,45)
+})
+
+test('la última corrección de unidades funciona con sustantivos nuevos y no cambia otras cantidades',async () => {
+  const frase = 'Reparte tres maquetas y dos pósteres. Lo he mirado bien, las maquetas son cinco. Las maquetas son seis al final.'
+  const newItems = [{title:'Montar maquetas',quantity:3},{title:'Imprimir pósteres',quantity:2}]
+  const result = await extraerPlanificacion(frase,{now},{env,fetch:async () => answer('gemini',{newItems})})
+  assert.deepEqual(result.dudas_criticas,[])
+  assert.deepEqual(result.newItems.map(t => t.quantity),[6,2])
+})
+
 test('el horario asigna cada franja solo a los días enumerados con guion, coma o y', () => {
   for (const [first,second] of [
     ['Lunes-miércoles','Martes-jueves'],

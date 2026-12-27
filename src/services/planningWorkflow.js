@@ -60,7 +60,7 @@ function workInDictation(message, now) {
         /\bpara el (?:domingo|lunes|martes|miercoles|jueves|viernes|sabado)\b/.test(clause) && !period) continue
     // Let the extractor keep a more precise spoken clock time.
     if (period && !/\b(?:a las?|\d{1,2}:\d{2})\b/.test(clause)) [window.work_start,window.work_end] = periods[period[1]]
-    const target = /\b(?:dejarlo|reservarlo|guardarlo) para (.+)/.exec(clause)
+    const target = /\b(?:dejarlo|reservarlo|guardarlo) (?:solo |exclusivamente )?para (.+)/.exec(clause)
     windows.push({ref,window,terms:new Set(topicWords(target?.[1] ?? clause)),target:Boolean(target)})
   }
   const due = new RegExp('\\b(?:dibujos|laminas|paginas) [^.;!?]{1,80}? para el ('+weekdays.join('|')+')\\b(?!\\s+\\d)','g')

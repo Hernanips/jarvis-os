@@ -3,11 +3,20 @@ import { ambitoAgenda } from './quickContext.js'
 const fold = text => text.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().trim()
   .replace(/^[¿¡\s]+/,'').replace(/^(?:jarvis[ ,]+)?(?:por favor[ ,]+)?/,'')
 
+// Una coincidencia de tema en un dictado largo no basta para decidir qué
+// quiere el usuario. Separar también dictados sin puntuación.
+export function lecturaAmbigua(message) {
+  const text = fold(message)
+  const clauses = text.split(/[.,;:!?\n]+|\s+(?:y|e)\s+/).filter(part => part.trim().split(/\s+/).length >= 3)
+  return clauses.length >= 3 || text.split(/\s+/).length >= 24
+}
+
 // Una pregunta sobre cómo decidir no es una orden de escritura ni una lectura de registros.
 export function esPreguntaAbierta(message) {
   if (typeof message !== 'string') return false
   const text = fold(message)
   if (/^(?:crea|pon|anota|registra|borra|mueve|edita|marca|tacha|reprograma|(?:re)?planifica\w*|organiza\w*|recuerda|guarda)\b/.test(text)) return false
+  if (disponibilidad.test(text) && (/^si .+[,?]/.test(text) || /\b(?:en que|como|que har|que me)\b/.test(text))) return true
   const consejo = /\b(?:me (?:va|viene|iria|vendria) bien|me conviene|me recomendarias|me recomiendas|me aconsejas|que (?:me )?(?:recomiendas|aconsejas|opinas|piensas|harias|priorizarias)|deberia\w*|como (?:lo |la |los |las )?ves|te parece|crees que|que tal si|que priorizo)\b/
   const estrategia = /\b(?:es (?:buena idea|mejor|recomendable|suficiente)|tiene sentido|merece la pena|que (?:es|seria) mejor|como (?:puedo|podria|me organizo|mejorar|combinar|organizar|preparar|equilibrar|repartir|encajar)|que (?:puedo|podria) (?:hacer|comer|cenar|entrenar|mejorar))\b/
   const explicacion = /^(?:explica\w*|aconseja\w*|recomienda\w*|dame (?:un consejo|ideas|consejos)|que (?:diferencias?|significa|son|ventajas|beneficios|es\b(?! lo que))|cual es la diferencia|en que se diferenci\w*|por que|como (?:se|funciona)|se puede)\b/
@@ -24,16 +33,22 @@ const food = /\b(?:comer|comi|comidas?|comido|desayun\w*|cenar|cene|cenado|cenas
 const tasks = /\b(?:tareas?|pendientes?|proyectos?|project|upv|entregas?|examenes|examen|clases?|estudios?|prioriz\w*)\b/
 const agenda = /\b(?:calendarios?|agenda|horarios?|huecos?|citas?|reuniones|eventos?)\b/
 
-export function fuentesConversacion(message) {
+// Una decisión sobre un tiempo disponible necesita las obligaciones de ese
+// día incluso si el usuario no nombra sus herramientas.
+const disponibilidad = /\b(?:tiempo libre|hueco|rato libre|libres?|dispongo de|aprovecha\w*|invertir\w*)\b/
+export function fuentesConversacion(message, sources = []) {
   const text = fold(message)
-  const priorities = /\bprioriz\w*\b/.test(text)
+  const priorities = /\bprioriz\w*\b/.test(text) || (disponibilidad.test(text) &&
+    /\b(?:horas?|minutos?|hoy|manana|tiempo|rato|hueco)\b/.test(text))
+  const day = /\b(pasado manana|manana|hoy)\b/.exec(text.replace(/\b(?:por|de) la manana\b/g,''))?.[1]
   const personal = priorities || /\b(?:mis?|tengo|llevo|he (?:comido|entrenado|hecho|cenado|desayunado)|comi|que me quedan|me va bien|me viene bien|estoy|pendientes?|project|upv|lo (?:comido|entrenado) hoy)\b/.test(text)
-  const deporte = personal && (sports.test(text) || (/\bmi carga\b/.test(text) && !/\b(?:trabajo|tareas?|clase)\b/.test(text)))
-  const comidas = personal && food.test(text)
-  const pendientes = personal && tasks.test(text)
-  const calendario = priorities || deporte || (personal && agenda.test(text))
+  const deporte = sources.includes('deporte') || personal && (sports.test(text) || (/\bmi carga\b/.test(text) && !/\b(?:trabajo|tareas?|clase)\b/.test(text)))
+  const comidas = sources.includes('comidas') || personal && food.test(text)
+  const pendientes = sources.includes('tareas') || priorities || personal && tasks.test(text)
+  const calendario = sources.includes('agenda') || priorities || deporte || (personal && agenda.test(text))
   const ambito = deporte && !pendientes ? ambitoAgenda('agenda de deporte') : ambitoAgenda('agenda ' + text)
-  return {deporte,comidas,pendientes,calendario,ambito,priorities,estaSemana:/\besta semana\b/.test(text)}
+  return {deporte,comidas,pendientes,calendario,ambito,priorities,estaSemana:/\besta semana\b/.test(text),
+    dia:day && (priorities || calendario || pendientes) ? ['hoy','manana','pasado manana'].indexOf(day) : null}
 }
 
 // Selecciona hechos por tema y por línea. Nunca se envían filas completas de Supabase.
@@ -72,7 +87,7 @@ export function agendaRelevante(google, fuentes, hoy, sanitize) {
       const [titulo,fecha] = row.split(' [Notas:')[0].split(' -> ')
       if (!/^\d{4}-\d\d-\d\d \([^)]+\) (?:\d\d:\d\d a \d\d:\d\d|\(Todo el día\))$/.test(fecha) || fecha.slice(0,10) < hoy) continue
       const nombre = sanitize(titulo)
-      if (fuentes.hasta && fecha.slice(0,10) > fuentes.hasta) continue
+      if (fuentes.desde && fecha.slice(0,10) < fuentes.desde || fuentes.hasta && fecha.slice(0,10) > fuentes.hasta) continue
       const key = JSON.stringify([nombre,fecha])
       if (nombre && !seen.has(key)) eventos.push({nombre,fecha})
       seen.add(key)

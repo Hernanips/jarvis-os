@@ -142,5 +142,9 @@ export function crearGoogleTasksAdapter({userId, supabaseClient, accessToken, re
     return {ok:true, id:resultId, google_task_id:resultId, list_id:listId}
   }
 
-  return {supabaseClient, llm, leerTareasGoogle, leerListaPredeterminada, ejecutarAccionGoogleFn}
+  async function borrarTareaPorId({list_id,google_task_id}) {
+    await request(collection(list_id)+'/'+encodeURIComponent(id(google_task_id)),'DELETE')
+  }
+
+  return {supabaseClient, llm, leerTareasGoogle, leerListaPredeterminada, ejecutarAccionGoogleFn,borrarTareaPorId}
 }

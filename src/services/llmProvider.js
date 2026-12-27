@@ -4,6 +4,7 @@ import { contextoChatStrava, resumirConsultaStrava } from './stravaInsights.js'
 import { agendaRelevante, memoriaRelevante } from './conversation.js'
 import { pideRedistribucion } from './planningIntent.js'
 import { classBreak } from './memoryLifecycle.js'
+import { consistentDates, madridToday, timeContext } from './turnContext.js'
 import { alignDictation, correctQuantities, inventory, inventoryIssues, uniformChecklist } from './planInventory.js'
 import { classifiedStatement, compactMemory as turnFacts, safeMemoryRows, withMemory, privateMessage, taskRestriction, upcomingSchoolDates } from './persistentMemory.js'
 
@@ -850,6 +851,7 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     return {error:{code:'INVALID_CONFIGURATION', attempts, detail:issues.join('. ') + '.'}}
   }
   const promptContext = extractionContext(minimal)
+  promptContext.referenciaTemporal = timeContext(madridToday(Date.parse(minimal.now)))
   const geminiTimeout = configuredTimeout(env.GEMINI_PLAN_TIMEOUT_MS,source.complex ? 55_000 : 20_000,60_000)
   const liteTimeout = configuredTimeout(env.GEMINI_LITE_PLAN_TIMEOUT_MS,source.complex ? 40_000 : 15_000,60_000)
   configs.groq.outputTokens = source.large ? 3584 : groqMaxTokens
@@ -858,7 +860,7 @@ export async function extraerPlanificacion(mensaje, contexto = {}, deps = {}) {
     if (source.expected) promptContext.tareasEsperadas = source.expected
     if (source.dictated) {
       promptContext.encargos = source.entries
-      promptContext.control += ' Un ítem independiente por encargo. Usa las cantidades corregidas. Las tareas previas quedan intactas. No fijes días ni franjas que no se hayan pedido.'
+      promptContext.control += ' Un ítem por encargo con id e1, e2… según su posición en encargos. Recupera el sustantivo omitido, distingue cada variante y usa la última cantidad corregida. Conserva el tema de cada título. No muevas pendientes ni inventes franjas.'
     }
   }
   // Scheduling facts are already in the projected JSON. Share the remaining facts across retries.
@@ -967,12 +969,21 @@ async function consultaRapida(instrucciones, mensaje, deps, tools) {
     const headers = gemini ? {'x-goog-api-key':key} : {Authorization:'Bearer ' + key}
     const body = gemini ? {systemInstruction:{parts:[{text:instrucciones}]},contents:[{role:'user',parts:[{text:mensaje}]}]}
       : {model,messages:[{role:'system',content:instrucciones},{role:'user',content:mensaje}],max_completion_tokens:1000}
+    if (!gemini && usesReasoning(config)) body.reasoning_effort = 'low'
     if (tools) {
       body.tools = gemini ? tools : tools[0].functionDeclarations.map(({name,description,parameters}) => ({
         type:'function',function:{name,description:description?.slice(0,120),parameters:esquemaOpenAI(parameters)},
       }))
+      if (!gemini && Buffer.byteLength(JSON.stringify(body)) > 5750) {
+        // Conservar nombres, parámetros, mensaje y margen de memoria incluso
+        // cuando se ofrecen herramientas de más de un módulo.
+        for (const {function:fn} of body.tools) {
+          if (fn.name !== 'orientar_peticion') delete fn.description
+        }
+        const remaining = 7999 - Buffer.byteLength(JSON.stringify(body)) - 256
+        if (remaining >= 400) body.max_completion_tokens = Math.min(remaining,body.max_completion_tokens)
+      }
     }
-    if (!gemini && usesReasoning(config)) body.reasoning_effort = 'low'
     try {
       const serialized = serializeWithMemory(body,deps.memory)
       if (!gemini) {
@@ -988,7 +999,7 @@ async function consultaRapida(instrucciones, mensaje, deps, tools) {
         const parts = data.candidates?.[0]?.content?.parts ?? []
         if (!tools && deps.conversacion) {
           const text = conversationalText(parts.filter(p => !p.thought).map(p => p.text).join(''))
-          if (!text) throw fault('INVALID_RESPONSE',true)
+          if (!text || deps.accept && !deps.accept(text)) throw fault('INVALID_RESPONSE',true)
           return {provider,text}
         }
         if (!parts.some(p => p.functionCall || (!p.thought && p.text?.trim()))) throw fault('INVALID_RESPONSE',true)
@@ -996,7 +1007,7 @@ async function consultaRapida(instrucciones, mensaje, deps, tools) {
           text:parts.filter(p => !p.thought).map(p => p.text).join('')}
       }
       const answer = data.choices?.[0]?.message
-      if (!tools && deps.conversacion && !conversationalText(answer?.content)) throw fault('INVALID_RESPONSE',true)
+      if (!tools && deps.conversacion && (!conversationalText(answer?.content) || deps.accept && !deps.accept(answer.content))) throw fault('INVALID_RESPONSE',true)
       if (!answer?.tool_calls?.length && !answer?.content?.trim()) throw fault('INVALID_RESPONSE',true)
       return {provider,text:answer?.content ?? '',calls:(answer?.tool_calls ?? []).map(({function:fn}) => ({
         name:fn?.name,args:JSON.parse(fn?.arguments ?? '{}'),
@@ -1010,7 +1021,30 @@ async function consultaRapida(instrucciones, mensaje, deps, tools) {
   throw failure
 }
 
+// Una intención abierta se delega a un flujo acotado del servidor. El modelo
+// no redacta la entrada de ese flujo ni puede concederse permisos de escritura.
+const orientation = (readOnly = false) => ({
+  name:'orientar_peticion',
+  description:'Identifica el propósito del mensaje completo. Conserva el mensaje original.',
+  parameters:{type:'OBJECT',required:['destino'],properties:{
+    destino:{type:'STRING',enum:['plan_preview','consejo',readOnly ? 'lectura' : 'pausa_academica']},
+    fuentes:{type:'ARRAY',items:{type:'STRING',enum:['agenda','tareas','deporte','comidas']}},
+  }},
+})
+
+// Solo se ofrece una decisión de lectura, consejo o propuesta revisable.
+// No se envían resultados de servicios ni se exponen herramientas de escritura.
+export async function aclararLectura(message,today,deps) {
+  const prompt = timeContext(today)+' Clasifica el propósito global con orientar_peticion. '+
+    'lectura si pide consultar datos registrados, consejo si busca una recomendación, plan_preview si quiere encajar o repartir trabajo en el tiempo. '+
+    'Una mención incidental a un deporte u objeto no es una consulta de historial. Para consejo, selecciona solo las fuentes necesarias.'
+  const {calls} = await consultaRapida(prompt,privateMessage(contextoPrivadoMinimo(message)),{...deps,timeoutMs:8000},
+    [{functionDeclarations:[orientation(true)]}])
+  if (calls.length === 1 && calls[0].name === 'orientar_peticion') return calls[0].args
+}
+
 export async function elegirAccionRapida(message, tools, now, deps = {}) {
+  if (deps.orientar) tools = [{functionDeclarations:[...tools[0].functionDeclarations,orientation()]}]
   const listas = [...new Set((deps.listasGoogle ?? []).map(cleanText).filter(Boolean))]
   const listFields = {borrar_tarea:['lista'],crear_tarea:['category'],editar_tarea:['category','new_category']}
   const calendarios = [...new Set((deps.calendariosGoogle ?? []).map(cleanText).filter(Boolean))]
@@ -1052,11 +1086,16 @@ export async function elegirAccionRapida(message, tools, now, deps = {}) {
     tipo:reference.tipo,titulo:contextoPrivadoMinimo(reference.titulo).slice(0,160),
     lista:contextoPrivadoMinimo(reference.lista ?? reference.carpeta).slice(0,100),
   }) + '. Resuelve «esa tarea», «esa nota» o «la última» con este título. Conserva aparte el nuevo destino pedido.' : ''
-  const prompt = 'Fecha de Madrid: ' + now +
-    '. Usa una única herramienta para la petición actual. Pide aclaración si falta un dato. Nunca confirmes una acción antes de ejecutarla.' +
+  const prompt = 'Fecha de Madrid: ' + now + '. ' + timeContext(now) +
+    ' Interpreta el propósito del turno completo. Pide aclaración si falta un dato. Nunca confirmes una acción antes de ejecutarla.' +
+    (deps.orientar ? ' Para distribuir trabajo o varias obligaciones usa orientar_peticion con plan_preview. Para decidir o pedir opinión, consejo con solo las fuentes pertinentes. Una ausencia de clases declarada con fechas es pausa_academica. No listes la agenda en esos casos. Si hay varias órdenes sobre tareas, indica una llamada por orden.' : '') +
     ' Usa YYYY-MM-DD para fechas y YYYY-MM-DDTHH:mm en hora de Madrid para eventos con hora.' +
     taskRules + listContext + calendarContext + calendarDraft + calendarEdit + driveRules + referenceContext + ' ' + contextoChatStrava + (deps.instrucciones ? '\n' + deps.instrucciones : '')
   const {calls,text,provider} = await consultaRapida(prompt,privateMessage(cleanText(message)),deps,toolOptions)
+  if ((deps.multiple || deps.orientar && calls.length > 1) &&
+      calls.every(c => ['editar_tarea','borrar_tarea'].includes(c.name) && tools[0].functionDeclarations.some(f => f.name === c.name))) {
+    return {taskCalls:calls,provider}
+  }
   if (calls.length > 1 || calls.some(c => !tools[0].functionDeclarations.some(f => f.name === c.name))) {
     return {text:'Indica una sola acción para ejecutarla.',provider}
   }
@@ -1098,9 +1137,16 @@ function datoConversacion(value) {
   return text.slice(0,120)
 }
 
-export async function responderConversacion(message, {hoy,fuentes,memorias,google,comidas}, deps = {}) {
-  const contexto = fuentes.hasta ? {finDeEstaSemana:fuentes.hasta} : {}
-  const priority = memoriaRelevante(safeMemoryRows(memorias,hoy),fuentes,datoConversacion)
+export async function responderConversacion(message, {hoy = madridToday(),fuentes,memorias,google,comidas}, deps = {}) {
+  const contexto = fuentes.desde ? {diaSolicitado:fuentes.desde} : fuentes.hasta ? {finDeEstaSemana:fuentes.hasta} : {}
+  const rows = safeMemoryRows(memorias,hoy)
+  const priority = memoriaRelevante(rows,fuentes,datoConversacion)
+  // La excepción tiene prioridad sobre el horario recurrente incluso si el
+  // presupuesto de memoria solo permite pasar una parte de los recuerdos.
+  const pausa = fuentes.hasta && (fuentes.priorities || fuentes.pendientes) && rows.some(row => row.details.some(line => {
+    const span = classBreak(line,hoy)
+    return span && span.from <= (fuentes.desde ?? hoy) && fuentes.hasta < span.until
+  }))
   const topical = fuentes.deporte || fuentes.comidas || fuentes.pendientes || fuentes.calendario
   const memory = turnFacts(memorias ?? [],message,{priority,topical,today:hoy})
     .filter(line => !fuentes.priorities || !/\b(?:tareas atomicas|tarea independiente|una tarea por|google tasks)\b/.test(fold(line)))
@@ -1114,8 +1160,12 @@ export async function responderConversacion(message, {hoy,fuentes,memorias,googl
     contexto.totalesDeHoy = comidas.totales_del_dia
   }
   const guidance = [
+    timeContext(hoy)+' Respeta estas fechas aunque no haya eventos. No deduzcas el día de la semana de una rutina.',
+    pausa && 'En el periodo consultado no hay clases habituales según la memoria. Respeta las citas y exámenes del calendario.',
+    fuentes.dia != null && 'Ciñe la propuesta al día y tiempo pedidos. Ten en cuenta las reservas de ese día y no traslades tareas a otro día.',
     fuentes.priorities && 'Elige una o dos prioridades concretas y explica qué puede esperar. Comprueba los atrasos antes de recomendar descanso. Omite consejos genéricos de productividad.',
     fuentes.deporte && 'Valora la preparación prevista. Sin resultados registrados evita afirmar que progresa, está en forma o recupera bien. No confundas una tirada con una competición.',
+    fuentes.deporte && 'El historial se presenta aparte. No afirmes que falten entrenamientos, registros o acceso. Distingue lo que permite concluir el plan de lo que requeriría comparar tiempos.',
     (fuentes.calendario || fuentes.pendientes) && 'Usa las fechas de la consulta. Una agenda parcial o un festivo no demuestran que no haya clase ni entregas. Si los nombres difieren, expresa la duda.',
   ].filter(Boolean).join(' ')
   const system = 'Responde primero a la pregunta en español, con prosa natural, directa y cercana. Ajusta la extensión a la consulta. ' +
@@ -1135,6 +1185,12 @@ export async function responderConversacion(message, {hoy,fuentes,memorias,googl
     const suggestion = tag && classifiedStatement(deps.statement,tag.trim())
     return {reply:main.trim() || 'Entendido.',provider,...(suggestion && {suggestion})}
   }
+  function accept(text) {
+    if (!consistentDates(text,hoy)) return false
+    // Esta comprobación es igual para todos los usuarios. No comunica al
+    // proveedor si existe una cuenta vinculada ni el resultado de su lectura.
+    return !fuentes.deporte || !/\b(?:no (?:hay|tengo|cuento|dispongo|constan|tienes|has registrado)|al no contar|sin acceso)\b[^.!?\n]{0,55}\b(?:registros?|historial|entrenamientos? (?:pasados|anteriores)|actividades? anteriores)\b/.test(fold(text))
+  }
   const pregunta = privateMessage(contextoPrivadoMinimo(message))
   let prompt = pregunta
   if (Object.keys(contexto).length) {
@@ -1151,9 +1207,9 @@ export async function responderConversacion(message, {hoy,fuentes,memorias,googl
     if (deps.local) {
       const {text} = await llamarOllamaLocal({contents:[{role:'user',parts:[{text:prompt}]}],config:{systemInstruction:withMemory(system,memory)}})
       const reply = conversationalText(text)
-      if (reply) return answer(reply,'local')
+      if (reply && accept(reply)) return answer(reply,'local')
     } else {
-      const {text,provider} = await consultaRapida(system,prompt,{timeoutMs:pregunta.length >= 900 ? 45000 : 15000,...deps,conversacion:true,memory})
+      const {text,provider} = await consultaRapida(system,prompt,{timeoutMs:pregunta.length >= 900 ? 45000 : 15000,...deps,conversacion:true,memory,accept})
       return answer(text,provider)
     }
   } catch { /* No se muestran errores de proveedores ni resultados de herramientas. */ }

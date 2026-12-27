@@ -2,7 +2,8 @@ import {numero, valor} from './taskProgress.js'
 
 const fold = text => text.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
 const count = new RegExp('\\b'+numero+' (?:tareas|cosas|encargos)(?: nuevas?| distintos?| distintas?)?\\b')
-const units = new RegExp('\\b'+numero+' (laminas?|ejercicios?|modelos?|bocetos?|dibujos?|paginas?|temas?|fichas?|tas?)\\b')
+const unitNames = 'laminas?|ejercicios?|modelos?|bocetos?|dibujos?|paginas?|temas?|fichas?|tas?'
+const units = new RegExp('\\b'+numero+' ('+unitNames+')\\b')
 const pages = new RegExp('\\b'+numero+' paginas?\\b','g')
 const actions = /\b(?:preparar|comprar|estudiar|repasar|leer|hacer|terminar|escribir|llamar|entregar|revisar|limpiar|enviar|recoger|reservar|dibujar)\b/g
 const stop = /^(?:del|las|los|con|para|una|unos|unas|por|que|hoy|manana|minutos?|horas?|cada|tengo|luego|tambien|necesito|quiero|primero|despues)$/
@@ -53,11 +54,24 @@ export function uniformChecklist({mensaje,now,config,listasGoogle}, existingTask
 
 // Reconoce rectificaciones habladas aun sin puntuación. Solo corrige una
 // coincidencia inequívoca, antes de que el planificador expanda las unidades.
-const correction = new RegExp('\\b(?:en realidad|perdon|mejor dicho|rectifico|espera(?:te)?|me corrijo)[, ]+(?:los |las )?'+
-  '((?:dibujos|paginas|laminas|ejercicios|bocetos|fichas)(?: [a-z]+){0,4}?) son '+numero+'\\b','g')
+const correction = new RegExp('\\b(?:(?:los|las) |(?=(?:'+unitNames+')\\b))'+
+  '([a-z]+(?: (?!los |las )[a-z]+){0,4}?) son '+numero+'\\b(?! (?:horas?|minutos?|dias?)\\b)','g')
+function corrections(text) {
+  const changes = new Map()
+  for (const match of text.matchAll(correction)) {
+    const [,name,n] = match
+    // También admite objetos ajenos al vocabulario de la universidad. Exigir
+    // una cantidad anterior vinculada al mismo grupo evita confundir medidas
+    // y fechas con encargos. El nombre solo contiene letras y espacios.
+    const before = text.slice(0,match.index)
+    if (/^(?:minutos|horas|dias|semanas|meses|anos|veces|tareas|cosas|encargos)\b/.test(name)) continue
+    if (new RegExp('\\b'+numero+' '+name+'\\b').test(before) || units.test(n+' '+name)) changes.set(name,n)
+  }
+  return changes
+}
 export function correctQuantities(message,items) {
   const issues = []
-  for (const [,subject,value] of fold(message).matchAll(correction)) {
+  for (const [subject,value] of corrections(fold(message))) {
     const terms = words(subject)
     const matches = items.filter(item => {
       const title = words(fold(item.title))
@@ -70,7 +84,7 @@ export function correctQuantities(message,items) {
       continue
     }
     const [item] = matches
-    const count = units.exec(fold(item.title))
+    const count = new RegExp('\\b'+numero+' '+subject+'\\b').exec(fold(item.title)) ?? units.exec(fold(item.title))
     if (count && item.quantity === 1) {
       // Si el proveedor agrupó todo en un bloque, conservar el tiempo por unidad.
       const previous = valor(count[1])
@@ -85,23 +99,52 @@ export function correctQuantities(message,items) {
   return issues
 }
 
-// Cuando el dictado termina en «organízalo» puede no haber comas ni saltos
-// de línea. Conserva los objetos de los verbos y las cantidades rectificadas.
+// En una enumeración puede omitirse la unidad del segundo grupo. Heredarla
+// solo de su vecino inmediato y nunca de una duración, una fecha u otra acción.
+const counted = new RegExp('^'+numero+' (.+)$')
+function coordinatedUnit(line,previous) {
+  if (!previous?.endsWith('s') || units.test(line)) return line
+  const short = counted.exec(line)
+  if (!short || /\b(?:horas?|minutos?|dias?|semanas?|meses?|veces|mas|menos|no|para|de (?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre))\b/.test(short[2]) ||
+      short[2].search(actions) !== -1 || short[2].split(' ').length > 4) return line
+  return short[1]+' '+previous+' '+short[2]
+}
+
 function spokenList(text) {
-  if (!/\b(?:organiza|planifica|distribuye|reparte)r?lo\b/.test(text) ||
-      /\b(?:mueve|mover|cambia|pasa|adelanta|aplaza|pospon|reprograma\w*|replanifica\w*|reordena\w*|redistribu\w*|ya he|me he quitado|he terminado|en vez de|sustituye)\b/.test(text)) return []
-  const corrected = new Map([...text.matchAll(correction)].map(([,name,n]) => [name,n]))
+  if (/\b(?:mueve|mover|cambia|pasa|adelanta|aplaza|pospon|reprograma\w*|replanifica\w*|reordena\w*|redistribu\w*|ya he|me he quitado|he terminado|en vez de|sustituye)\b/.test(text)) return []
+  const corrected = corrections(text)
   const parts = text.split(/[,;.!?\n]|\b(?:ademas|tambien|bueno|entonces|para el|el (?:lunes|martes|miercoles|jueves|viernes|sabado|domingo))\b|\s+y\s+|\s+(?=(?:comprar|limpiar|revisar|preparar|terminar|estudiar|llamar)\b)/)
   const entries = []
+  let previous
   for (const part of parts) {
-    const line = part.trim().replace(/^(?:y |tengo que |necesito )+/,'')
+    const raw = part.trim().replace(/^(?:y |luego |tengo que |necesito )+/,'')
+    if (!raw) continue
+    const line = coordinatedUnit(raw,previous)
     const amount = units.exec(line)
+    previous = amount?.[2]
     if (amount) {
       const subject = line.slice(amount.index+amount[1].length+1)
-      entries.push((corrected.get(subject) ?? amount[1])+' '+subject)
+      entries.push(amount[1]+' '+subject)
     } else if (line.search(actions) === 0 && words(line).length) entries.push(line)
   }
-  return entries.length >= 4 ? entries : []
+  // Un total seguido de su desglose son dos niveles, no tres encargos.
+  const amounts = entries.map(line => units.exec(line))
+  // «Las pequeñas son cinco» corrige solo el grupo que tiene ese
+  // calificativo. No es necesario reconocer la frase introductoria.
+  for (const [subject,value] of [...corrected]) {
+    const matches = entries.filter((entry,i) => amounts[i] && entry.endsWith(' '+subject))
+    if (matches.length === 1) corrected.set(matches[0].split(' ').slice(1).join(' '),value)
+  }
+  for (const [i,amount] of amounts.entries()) {
+    if (!amount) continue
+    const subject = entries[i].slice(amount[1].length+1)
+    if (corrected.has(subject)) entries[i] = corrected.get(subject)+' '+subject
+  }
+  if (amounts.some((amount,i) => amount && amounts[i+2] &&
+    [amounts[i+1],amounts[i+2]].every(a => a?.[2] === amount[2]) &&
+    valor(amount[1]) === valor(amounts[i+1][1]) + valor(amounts[i+2][1]))) return []
+  return entries.length >= 4 && (corrected.size ||
+    /\b(?:organiza|planifica|distribuye|reparte)r?lo\b/.test(text)) ? entries : []
 }
 
 // Solo se descartan las fechas propuestas por el modelo si todas las
@@ -109,7 +152,7 @@ function spokenList(text) {
 // fechas, horas concretas y restricciones que necesiten el extractor.
 function knownWindows(text) {
   const remaining = text
-    .replace(/\bel (?:lunes|martes|miercoles|jueves|viernes|sabado|domingo) (?:por|de) la (?:manana|tarde|noche) (?:no quiero (?:hacer nada|tareas)|no puedo trabajar|sin tareas|quiero (?:dejarlo|reservarlo|guardarlo) para)\b/g,' ')
+    .replace(/\bel (?:lunes|martes|miercoles|jueves|viernes|sabado|domingo) (?:por|de) la (?:manana|tarde|noche) (?:no quiero (?:hacer nada|tareas)|no puedo trabajar|sin tareas|quiero (?:dejarlo|reservarlo|guardarlo) (?:solo |exclusivamente )?para)\b/g,' ')
     .replace(/\b((?:dibujos|laminas|paginas) [^.;!?]{1,80}?) para el (?:lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b(?!\s+\d)/g,'$1')
   const day = /\b(?:lunes|martes|miercoles|jueves|viernes|sabados?|domingos?|manana|hoy|tarde|noche|finde|fin de semana|que viene|proxim[oa]s?|entrega\w*|plazo|vence|fecha|antes|despues|desde|hasta|dias?)\b/
   const time = /\b(?:a las|a la una|el \d+|de \d+ a \d+|\d+ de [a-z]+|\d{1,2}[:/]\d{1,2}|\d{1,2}(?:h|am|pm)|20\d\d)\b/
@@ -125,13 +168,22 @@ export function alignDictation(source,items,message,allocate) {
     const amount = units.exec(line)
     const name = amount ? line.slice(amount.index+amount[1].length+1) : line
     const index = text.indexOf(name)
-    const literal = index < 0 ? name : message.slice(index,index+name.length)
+    // Recuperar también la ortografía de las palabras que no estaban juntas
+    // en el dictado («láminas grandes y tres pequeñas»).
+    const literal = index >= 0 ? message.slice(index,index+name.length) : name.split(' ').map(word => {
+      const start = text.indexOf(word)
+      return start < 0 ? word : message.slice(start,start+word.length)
+    }).join(' ')
     return {title:literal[0].toUpperCase()+literal.slice(1),terms:words(name),quantity:amount && valor(amount[1])}
   })
   const terms = lines.flatMap(line => line.terms)
+  // Una permutación completa vincula cada estimación del modelo a un
+  // encargo dictado sin depender del vocabulario elegido para parafrasearlo.
+  const bySource = items.length === lines.length && lines.every((_,i) => items.some(item => item.id === 'e'+(i+1)))
   const mappings = items.map(item => {
     const labels = words(fold(item.title))
-    return lines.filter(line => line.terms.some(term => labels.includes(term) && terms.indexOf(term) === terms.lastIndexOf(term)))
+    const found = lines.filter(line => line.terms.some(term => labels.includes(term) && terms.indexOf(term) === terms.lastIndexOf(term)))
+    return bySource && !found.length ? [lines[Number(item.id.slice(1))-1]] : found
   })
   const linked = new Set(items.flatMap(item => item.dependencies))
   return items.flatMap((item,i) => {
@@ -141,6 +193,7 @@ export function alignDictation(source,items,message,allocate) {
         matches.some(m => m.quantity || !/^(?:limpiar|comprar|revisar|llamar|recoger|reservar)\b/i.test(m.title)))) return [item]
     return matches.map(({title,quantity},index) => {
       const task = {...item}
+      if (bySource && source.knownWindows) task.title = title
       // «Esta semana» es un horizonte, no una orden de fijar cada unidad
       // el mismo día. El flujo aplica después las franjas explícitas.
       if (source.knownWindows) {
