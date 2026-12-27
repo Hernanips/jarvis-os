@@ -1,4 +1,4 @@
-import {inventory} from './planInventory.js'
+import {inventory,listaDictada} from './planInventory.js'
 
 function normalizarPeticion(message) {
   return message.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
@@ -46,6 +46,16 @@ export function pideRedistribucion(message) {
       /\b(?:tareas|entregas|clase|sketchbook|pendientes|trabajos|dias)\b/.test(text))
 }
 
+// Si falla la clasificación, limitar la recuperación a un reparto revisable
+// de asuntos flexibles. Una pregunta de disponibilidad no basta.
+export function pideHuecosParaVarios(message) {
+  const text = normalizarPeticion(message)
+  if (!/\b(?:huecos?|ratos?|tiempo libre|espacios? libres?)\b/.test(text) ||
+      /\b(?:borr\w*|elimin\w*|cancel\w*|citas?|reunion\w*|eventos?|calendario|agenda|cuando|cuantos?|cuales)\b/.test(text)) return false
+  const trabajos = text.match(/\blo de\b|\b[a-z]{3,}(?:ar|er|ir)\b/g) ?? []
+  return trabajos.length >= 2 && /\b(?:y|e)\b/.test(text)
+}
+
 // Decide only whether to prepare a read-only preview. Explicit API modes bypass this check.
 export function pidePlanificacion(message, {soloExplicita = false} = {}) {
   if (typeof message !== 'string' || pideAccionCalendario(message)) return false
@@ -73,5 +83,6 @@ export function pidePlanificacion(message, {soloExplicita = false} = {}) {
     /\b(?:tema|trabajo|lamina|ejercicio|examen|practica|entrega)\b/.test(c))
   const durations = request.match(/\b(?:\d+|una?|dos|tres|media)\s*(?:h(?:oras?)?|min(?:utos?)?)\b/g) ?? []
   const temporal = /\b(?:hoy|manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|semana|entregas?|antes del?)\b/.test(request)
-  return temporal && (jobs.length >= 2 || (durations.length >= 2 && /\b(?:tareas|entregas|tengo que|necesito)\b/.test(request)))
+  return temporal && (Boolean(listaDictada(request)) || jobs.length >= 2 ||
+    (durations.length >= 2 && /\b(?:tareas|entregas|tengo que|necesito)\b/.test(request)))
 }

@@ -30,20 +30,33 @@ export function variosDias(text,today) {
 // Una condición obliga a conservar su alcance. Esta señal gramatical puede
 // vetar una lectura simple, pero nunca decide qué hacer ni autoriza acciones.
 export function condicionExplicita(text) {
-  return /\b(?:si\s+no|solo si|únicamente si|en caso de|a menos que|salvo que|de no|sin duplicar)\b/iu.test(text)
+  const plain = fold(text).replace(/\s+/g,' ')
+  return /\b(?:si (?:aun |todavia )?no|si falta|solo si|unicamente si|en caso de|a menos que|salvo que|de no|sin duplicar)\b/.test(plain) ||
+    (/\buna sola vez\b/.test(plain) && /\b(?:figure|aparezca|agenda|calendario)\b/.test(plain))
 }
 
+// Una referencia por enunciado o cambio de día. Las comas del dictado, el
+// preámbulo y las enumeraciones dentro de una salida no son encargos.
 export function fragmentos(text) {
-  const breaks = new Set([0,text.length])
-  for (const match of text.matchAll(datePattern)) {
-    const prefix = text.slice(0,match.index).match(/\b(?:(?:y|e|pero)\s+)?(?:(?:el|este|para el)\s+)?$/iu)
-    breaks.add(prefix?.index ?? match.index)
+  const parts = []
+  for (const sentence of text.split(/(?<=[.!?;])\s+|\n+|\s+(?=(?:y|pero) a las? \S+ (?:tengo|voy|hay|quedo)\b)/iu)) {
+    let start = 0
+    for (const marker of [...sentence.matchAll(datePattern)].slice(1)) {
+      const before = sentence.slice(start,marker.index)
+      const link = before.match(/\b(?:(?:y|e|pero)\s+)?(?:(?:el|este|para el)\s+)?$/iu)
+      parts.push(before.slice(0,link?.index).trim())
+      start += link?.index ?? before.length
+    }
+    const tail = sentence.slice(start).trim()
+    // «Si no está, añádelo» modifica la cita anterior. Mantener el texto
+    // completo y su condición bajo una sola referencia para el modelo.
+    const continuation = /^(?:ahi|alli) en\b/.test(fold(tail)) ||
+      condicionExplicita(tail) && /\b[a-z]+[aei]l[oa]s?\b/.test(fold(tail))
+    if (parts.length && !tail.match(datePattern) && continuation) {
+      parts[parts.length-1] += ' '+tail
+    } else if (tail) parts.push(tail)
   }
-  for (const match of text.matchAll(/(?:[.!?,;]\s+|\n+|\s+(?=(?:y|e)\s+(?!cuarto\b|media\b)))/giu)) {
-    breaks.add(match.index + match[0].length)
-  }
-  const indexes = [...breaks].sort((a,b) => a-b)
-  return indexes.slice(1).map((end,i) => text.slice(indexes[i],end).trim()).filter(Boolean)
+  return parts.filter(Boolean)
 }
 
 const choice = values => ({type:'STRING',enum:values})
@@ -81,68 +94,117 @@ export function instruccionesTurno(today,tool) {
       'lectura si solo consulta datos existentes. consejo si pide orientación, con fuentes pertinentes. '+
       'plan_preview si busca huecos o pide distribuir trabajo flexible. Una mención incidental no es una consulta. ' : '')+
     'desglose para compromisos, acciones condicionadas o intenciones mezcladas, aunque empiece preguntando por su agenda. '+
-    'En desglose devuelve encargos. Asigna cada número exactamente una vez, incluso introducciones y correcciones. '+
-    'Agrupa por significado, no por frase. Separa compromisos independientes. evento es cita acordada, gestion si falta concertarla. '+
-    'Distingue operacion de mera mención. Mantén juntas las etapas de una salida. titulo fiel con nombres, lugares y cantidades finales. '+
-    'condicion si_falta si pide comprobar antes de añadir, otra para otras condiciones, ninguna en el resto. '+
-    'Copia las restricciones literales si existen, incluida otra condición. No inventes fechas, duración, destinos ni acciones. No ejecutes nada.'+
+    'En desglose agrupa por compromiso. Usa cada número una vez. Une preámbulo, etapas y condición a su cita. '+
+    'Evento acordado: evento. Pendiente de acordar: gestion. Conserva nombres, lugares y cantidades. Tolera errores de dictado sin adivinar datos. '+
+    'Comprobar y añadir si falta o evitar duplicados es UN encargo con condicion si_falta y operacion anotar. Otras condiciones: otra. Resto: ninguna. '+
+    'Restricciones solo literales. No inventes fechas, horas ni acciones. No ejecutes nada.'+
     (tool.parameters.required.includes('encargos') ?
-      ' Aquí encargos es obligatorio para todos los destinos. Distingue los días y conserva el alcance de cada condición.' : '')
+      ' Devuelve encargos para todos los destinos.' : ' Fuera de desglose omite encargos.')
 }
 
-function encargo(raw,parts,used,today) {
-  if (!types.includes(raw?.tipo) || !conditions.includes(raw.condicion) ||
-      typeof raw.titulo !== 'string' || !raw.titulo.trim() || raw.titulo.length > 180 ||
-      !Array.isArray(raw.partes) || !raw.partes.length) return null
-  for (const n of raw.partes) {
-    if (!Number.isInteger(n) || n < 1 || n > parts.length || used.has(n)) return null
-    used.add(n)
-  }
-  const source = raw.partes.toSorted((a,b) => a-b).map(n => parts[n-1]).join(' ')
-  const terms = new Set(words(source))
-  const restricciones = raw.restricciones ?? []
-  if (!words(raw.titulo).some(w => w.length >= 3 && terms.has(w)) || /[\r\n<>]/.test(raw.titulo) ||
-      !Array.isArray(restricciones) || restricciones.some(r => typeof r !== 'string' || !r.trim() || !fold(source).includes(fold(r)))) return null
+function momento(source,today) {
   const days = datesIn(source,today)
-  // Dos fechas distintas en una misma acción pueden ser un rango o una
-  // rectificación. Conservar ambas sin elegir una por aproximación.
   const fecha = days.size === 1 ? [...days][0] : null
   const text = fold(source)
   const slot = /\b(?:por la|esta|de la) (manana|tarde|noche)\b/.exec(text)?.[1]
   const hora = horarioEvento(text,slot)?.inicio ?? null
-  const operacion = raw.operacion ?? (raw.condicion === 'si_falta' ? 'anotar' :
-    raw.tipo === 'consulta' ? 'consultar' : 'mencionar')
-  if (!operations.includes(operacion) || raw.tipo === 'cambio' && operacion === 'mencionar') return null
-  if (raw.condicion === 'si_falta' && operacion !== 'anotar') return null
-  const faltan = []
-  if (raw.tipo === 'evento') {
-    if (!fecha) faltan.push('fecha')
-    if (!hora) faltan.push('hora')
+  const franja = slot === 'manana' ? 'mañana' : slot
+  // En voz, «a las diez y cuarto» sin franja admite dos lecturas. Una
+  // expresión de 24 horas o con AM/PM sí determina la hora.
+  if (!slot && hora && Number(hora.slice(0,2)) < 12 &&
+      /\b(?:y (?:cuarto|media)|menos cuarto)\b/.test(text) && !/\b[ap]\.?\s?m\b/.test(text)) {
+    return {fecha,hora:null,alternativas:[hora,(Number(hora.slice(0,2))+12)+hora.slice(2)]}
   }
-  return {tipo:raw.tipo,operacion,titulo:raw.titulo.trim(),origen:source,fecha,hora,condicion:raw.condicion,restricciones,faltan}
+  return {fecha,hora,franja}
+}
+
+function mismaCita(prev,extra,parts) {
+  if (prev?.tipo !== 'evento' || prev.condicion !== 'ninguna' || (prev.operacion ?? 'mencionar') !== 'mencionar') return false
+  if (extra?.condicion !== 'si_falta' || (extra.operacion ?? 'anotar') !== 'anotar' || extra.restricciones?.length) return false
+  if (![prev,extra].every(e => Array.isArray(e.partes) && e.partes.length === 1 && typeof e.titulo === 'string')) return false
+  const [index] = prev.partes
+  if (!Number.isInteger(index) || index !== extra.partes[0]) return false
+  const source = parts[index-1] ?? ''
+  if (!condicionExplicita(source)) return false
+  const terms = new Set(words(source.replace(datePattern,'')))
+  const subject = title => words(title).filter(w => w.length >= 4 && terms.has(w) &&
+    !/^(?:esta|este|falta|todavia|agenda|calendario|evento|cita|noche|tarde|manana|hora|para|desde)$/.test(w))
+  const original = subject(prev.titulo)
+  const reference = subject(extra.titulo)
+  return reference.length > 0 && reference.every(w => original.includes(w))
+}
+
+// Solo se puede incorporar una condición a una mención del mismo evento.
+function agruparCondicion(encargos,parts) {
+  const items = []
+  for (const raw of encargos) {
+    const prev = items.at(-1)
+    if (mismaCita(prev,raw,parts)) items[items.length-1] = {...prev,condicion:'si_falta',operacion:'anotar'}
+    else items.push(raw)
+  }
+  return items
+}
+
+function encargo(raw,parts,used,today) {
+  if (!types.includes(raw?.tipo) ||
+      typeof raw.titulo !== 'string' || !raw.titulo.trim() || raw.titulo.length > 180 ||
+      !Array.isArray(raw.partes) || !raw.partes.length) return {error:'campos'}
+  const indices = raw.partes.map(n => typeof n === 'string' && /^\d+$/.test(n) ? Number(n) : n)
+  for (const n of indices) {
+    if (!Number.isInteger(n) || n < 1 || n > parts.length || used.has(n)) return {error:'referencias'}
+    used.add(n)
+  }
+  const source = indices.sort((a,b) => a-b).map(n => parts[n-1]).join(' ')
+  const terms = new Set(words(source))
+  const restricciones = raw.restricciones ?? []
+  if (!words(raw.titulo).some(w => w.length >= 3 && terms.has(w)) || /[\r\n<>]/.test(raw.titulo)) return {error:'titulo'}
+  if (!Array.isArray(restricciones) || restricciones.some(r => typeof r !== 'string' ||
+      !r.trim() || !fold(source).includes(fold(r)))) return {error:'restricciones'}
+  const condicion = raw.condicion ?? 'ninguna'
+  if (!conditions.includes(condicion) || condicion === 'ninguna' && condicionExplicita(source)) return {error:'condicion'}
+  const tiempo = momento(source,today)
+  const operacion = raw.operacion ?? (condicion === 'si_falta' ? 'anotar' :
+    raw.tipo === 'consulta' ? 'consultar' : 'mencionar')
+  if (!operations.includes(operacion) || raw.tipo === 'cambio' && operacion === 'mencionar' ||
+      condicion === 'si_falta' && operacion !== 'anotar') return {error:'operacion'}
+  const faltan = []
+  if (!tiempo.fecha && tiempo.franja && raw.tipo === 'gestion') faltan.push('fecha')
+  if (raw.tipo === 'evento') {
+    if (!tiempo.fecha) faltan.push('fecha')
+    if (!tiempo.hora) faltan.push('hora')
+  }
+  return {tipo:raw.tipo,operacion,titulo:raw.titulo.trim(),origen:source,...tiempo,condicion,restricciones,faltan}
 }
 
 // Ningún nombre de herramienta, ID, argumento de escritura ni texto alternativo
 // procede de esta respuesta. Solo se admiten las decisiones declaradas arriba.
 export function validarTurno(calls,parts,today,tool) {
-  if (calls.length !== 1 || calls[0].name !== interpretTool.name) return null
+  if (calls.length !== 1 || calls[0].name !== interpretTool.name) return {error:'llamada'}
   const args = calls[0].args
-  if (!tool.parameters.properties.destino.enum.includes(args?.destino)) return null
-  const {destino,fuentes = [],encargos = []} = args
-  if (!Array.isArray(fuentes) || fuentes.some(s => !sources.includes(s)) || !Array.isArray(encargos)) return null
-  if (destino !== 'desglose' && !encargos.length && !tool.parameters.required.includes('encargos')) return {destino,fuentes}
-  if (!encargos.length || encargos.length > parts.length) return null
+  if (!tool.parameters.properties.destino.enum.includes(args?.destino)) return {error:'destino'}
+  const {destino,encargos} = args
+  const fuentes = args.fuentes ?? []
+  if (!Array.isArray(fuentes) || fuentes.some(s => !sources.includes(s))) return {error:'fuentes'}
+  // El planificador extrae de nuevo el mensaje original. Nunca usa los
+  // argumentos del selector para escribir ni para construir un plan.
+  if (destino !== 'desglose' && !tool.parameters.required.includes('encargos') &&
+      (destino === 'plan_preview' || !encargos?.length)) return {destino,fuentes}
+  if (!Array.isArray(encargos) || !encargos.length || encargos.length > 2*parts.length) return {error:'cantidad'}
   const used = new Set()
-  const items = encargos.map(item => encargo(item,parts,used,today))
-  if (items.includes(null) || used.size !== parts.length) return null
+  const items = []
+  for (const raw of agruparCondicion(encargos,parts)) {
+    const item = encargo(raw,parts,used,today)
+    if (item.error) return item
+    items.push(item)
+  }
+  if (used.size !== parts.length) return {error:'cobertura'}
   const days = datesIn(parts.join(' '),today)
   if (destino === 'desglose' && days.size > 1 && !items.some(i => i.tipo === 'cambio') &&
-      [...days].some(day => !items.some(i => i.fecha === day))) return null
-  if (items.some(i => condicionExplicita(i.origen) && i.condicion === 'ninguna')) return null
+      [...days].some(day => !items.some(i => i.fecha === day))) return {error:'fechas'}
   if (destino !== 'desglose') {
     if (items.some(i => i.condicion !== 'ninguna' || !['consulta','tarea','gestion'].includes(i.tipo) ||
-        !['consultar','mencionar','concertar'].includes(i.operacion))) return null
-    if (destino === 'lectura' && !items.every(i => i.tipo === 'consulta')) return null
+        !['consultar','mencionar','concertar'].includes(i.operacion))) return {error:'intencion'}
+    if (destino === 'lectura' && !items.every(i => i.tipo === 'consulta')) return {error:'intencion'}
     return {destino,fuentes}
   }
   return {destino,encargos:items}
@@ -150,9 +212,27 @@ export function validarTurno(calls,parts,today,tool) {
 
 const label = {evento:'Cita',gestion:'Por concretar',tarea:'Tarea',consulta:'Consulta',cambio:'Cambio',dato:'Dato'}
 const dateLabel = new Intl.DateTimeFormat('es-ES',{weekday:'long',day:'numeric',month:'long',timeZone:'UTC'})
+function cuando(item) {
+  const clock = item.hora ?? item.alternativas?.join(' o ') ?? (item.franja && 'por la '+item.franja)
+  return [item.fecha && dateLabel.format(Date.parse(item.fecha)),clock].filter(Boolean).join(' · ')
+}
+
+// Si fallan las dos interpretaciones, mostrar únicamente la evidencia del
+// dictado. Estos fragmentos nunca producen acciones ni encargos validados.
+export function revisarDictado(text,today) {
+  const parts = fragmentos(text)
+  if (!parts.length || parts.length > 10 || text.length > 1100) return ''
+  const lines = parts.map(source => {
+    const when = cuando(momento(source,today))
+    return '• '+(when ? when+' · ' : '')+source
+  })
+  return 'No he podido verificar cómo se relacionan estos fragmentos. No he hecho cambios.\n\n'+
+    lines.join('\n')+'\n\nRevisa la transcripción antes de reenviarla.'
+}
+
 export function resumenTurno({encargos}) {
   const lines = encargos.map(item => {
-    const when = [item.fecha && dateLabel.format(Date.parse(item.fecha)),item.hora].filter(Boolean).join(' · ')
+    const when = cuando(item)
     const note = item.condicion === 'si_falta' ? 'Comprobar primero y añadir solo si falta.' :
       item.condicion === 'otra' && !item.restricciones.length ? item.origen : ''
     const pending = item.faltan.length ? item.faltan.join(' y ')+' por concretar' : ''

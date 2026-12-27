@@ -113,9 +113,11 @@ export function agendaRelevante(google, fuentes, hoy, sanitize) {
       if (fuentes.hasta && row.fecha?.slice(0,10) > fuentes.hasta) continue
       const nombre = sanitize(row.titulo)
       const fecha = row.fecha?.slice(0,10) || null
-      if (nombre) tareas.push({nombre,fecha,...(fecha && fecha < hoy && {atrasada:true})})
+      if (nombre) tareas.push({nombre,fecha,atrasada:Boolean(fecha && fecha < hoy)})
     }
   }
-  tareas.sort((a,b) => (a.fecha || '9999').localeCompare(b.fecha || '9999'))
+  // Las tareas del día solicitado tienen prioridad frente al backlog.
+  tareas.sort((a,b) => Number(b.fecha === fuentes.desde)-Number(a.fecha === fuentes.desde) ||
+    (a.fecha || '9999').localeCompare(b.fecha || '9999'))
   return {agenda:eventos.slice(0,5),pendientes:tareas.slice(0,5)}
 }

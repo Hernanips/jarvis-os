@@ -38,6 +38,31 @@ test('el consejo tiene en cuenta las vacaciones hasta el último día, aunque ha
   }
 })
 
+test('al pedir consejo para mañana, una tarea de hoy no acredita un atraso ni una urgencia', async () => {
+  const {responderConversacion} = await import('../src/services/llmProvider.js')
+  const message = 'Si solo tuviera dos horas libres mañana, ¿en qué crees que debería invertirlas y por qué?'
+  const fuentes = {...fuentesConversacion(message),desde:'2026-12-28',hasta:'2026-12-28'}
+  const google = {ok:true,tareas:{casa:[
+    {estado:'PENDIENTE',titulo:'Mantenimiento completo',fecha:'2026-12-27'},
+    {estado:'PENDIENTE',titulo:'Recoger encargo',fecha:'2026-12-28'},
+  ]}}
+  const env = {LLM_PRIMARY_PROVIDER:'gemini',GEMINI_API_KEY:'fake',GEMINI_LITE_MODEL:'lite',GROQ_MODEL:'test',GROQ_API_KEY:'fake'}
+  const prompts = []
+  const result = await responderConversacion(message,{hoy:'2026-12-27',fuentes,google},{
+    env,fetch:async (url,{body}) => {
+      prompts.push(JSON.parse(body))
+      if (url.includes('gemini') || url.includes('generativelanguage')) return Response.json({candidates:[{content:{parts:[
+        {text:'Son tareas que ya arrastran un atraso desde ayer domingo. Estas labores no admiten más demora.'}
+      ]}}]})
+      return Response.json({choices:[{message:{content:'Mañana puedes recoger el encargo.'}}]})
+    }
+  })
+  assert.equal(result.reply,'Mañana puedes recoger el encargo.')
+  assert.equal(prompts.length,2)
+  const prompt = prompts[0].contents[0].parts[0].text
+  assert.match(prompt,/Recoger encargo.*"atrasada":false.*\n.*Mantenimiento completo.*"atrasada":false/)
+})
+
 test('distingue decisiones y dudas generales de las lecturas deportivas', () => {
   for (const text of [question,general,'¿Qué opinas de mi carga de entrenos?',
     '¿Cómo ves mi calendario de entregas?', '¿Debería correr mañana?', '¿Me recomiendas entrenar fuerza?']) {

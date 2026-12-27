@@ -894,11 +894,13 @@ export async function interpretarTurno(message,today,deps = {}) {
   let result
   const acceptCalls = calls => {
     result = validarTurno(calls,parts,today,tool)
-    return Boolean(result)
+    if (result.error) throw fault('INVALID_RESPONSE',true,result.error)
+    return true
   }
   const input = parts.map((text,i) => '['+(i+1)+'] '+text).join('\n')
   const {provider} = await consultaRapida(instruccionesTurno(today,tool),input,
-    {...deps,interpretacion:true,timeoutMs:12000,maxTokens:input.length < 650 ? 1100 : 1800,acceptCalls},
+    {...deps,interpretacion:true,timeoutMs:12000,maxTokens:input.length < 650 ? 1100 : 1800,acceptCalls,
+      onAttempt:attempt => deps.onAttempt?.({...attempt,fragmentos:parts.length})},
     [{functionDeclarations:[tool]}])
   return {...result,provider}
 }
@@ -1022,7 +1024,7 @@ export async function responderConversacion(message, {hoy = madridToday(),fuente
     timeContext(hoy)+' Respeta estas fechas aunque no haya eventos. No deduzcas el día de la semana de una rutina.',
     pausa && 'En el periodo consultado no hay clases habituales según la memoria. Respeta las citas y exámenes del calendario.',
     fuentes.dia != null && 'Ciñe la propuesta al día y tiempo pedidos. Ten en cuenta las reservas de ese día y no traslades tareas a otro día.',
-    fuentes.priorities && 'Elige una o dos prioridades concretas y explica qué puede esperar. Comprueba los atrasos antes de recomendar descanso. Omite consejos genéricos de productividad.',
+    fuentes.priorities && 'Elige una o dos prioridades concretas y explica qué puede esperar. Comprueba los atrasos antes de recomendar descanso. Solo atrasada=true acredita retraso a fecha de hoy. Una fecha planificada no implica urgencia ni un plazo límite. No inventes consecuencias, duración o necesidad de atender algo de inmediato. Omite consejos genéricos de productividad.',
     fuentes.deporte && 'Valora la preparación prevista. Sin resultados registrados evita afirmar que progresa, está en forma o recupera bien. No confundas una tirada con una competición.',
     fuentes.deporte && 'El historial se presenta aparte. No afirmes que falten entrenamientos, registros o acceso. Distingue lo que permite concluir el plan de lo que requeriría comparar tiempos.',
     (fuentes.calendario || fuentes.pendientes) && 'Usa las fechas de la consulta. Una agenda parcial o un festivo no demuestran que no haya clase ni entregas. Si los nombres difieren, expresa la duda.',
@@ -1047,6 +1049,8 @@ export async function responderConversacion(message, {hoy = madridToday(),fuente
   }
   function accept(text) {
     if (!consistentDates(text,hoy)) return false
+    if (fuentes.priorities && !contexto.tareasPendientes?.some(t => t.atrasada) &&
+        /\b(?:arrastr\w* (?:un )?(?:retraso|atraso)|ya (?:estan|van) (?:vencidas|atrasadas)|no admiten mas demora)\b/.test(fold(text))) return false
     // Esta comprobación es igual para todos los usuarios. No comunica al
     // proveedor si existe una cuenta vinculada ni el resultado de su lectura.
     return !fuentes.deporte || !/\b(?:no (?:hay|tengo|cuento|dispongo|constan|tienes|has registrado)|al no contar|sin acceso)\b[^.!?\n]{0,55}\b(?:registros?|historial|entrenamientos? (?:pasados|anteriores)|actividades? anteriores)\b/.test(fold(text))

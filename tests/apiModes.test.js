@@ -120,6 +120,33 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     return handler({method:'POST',headers,body},res)
   }
   assert.equal((await post({mode:'plan_apply'},false)).code,401)
+  await t.test('un reparto dictado con duración común se previsualiza aun si falla la transcripción del verbo',async t => {
+    t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-27T14:00:00Z')})
+    const original = globalThis.fetch
+    const urls = []
+    t.mock.method(globalThis,'fetch',async (url,init) => {
+      urls.push(url)
+      return original(url,init)
+    })
+    for (const [message,titles,minutes] of [
+      ['Organízales para mañana dos tareas de prueba de diez minutos cada una, ordenar el escritorio y revisar los cables.',
+        ['Ordenar el escritorio','Revisar los cables'],10],
+      ['Distribuye mañana tres encargos de 15 minutos por tarea: tender la ropa, regar las plantas y recoger el paquete.',
+        ['Tender la ropa','Regar las plantas','Recoger el paquete'],15],
+    ]) {
+      const {payload} = await post({message})
+      assert.equal(payload.mode,'plan_preview')
+      assert.ok(payload.planId)
+      assert.deepEqual(payload.diff.toCreate.map(t => t.title).sort(),titles.sort())
+      for (const task of payload.diff.toCreate) {
+        assert.ok(task.start.startsWith('2026-12-28'))
+        assert.equal(Date.parse(task.end)-Date.parse(task.start),minutes*60000)
+        assert.equal(task.estimated,false)
+      }
+    }
+    assert.ok(googleMethods.every(m => m === 'GET'))
+    assert.ok(!urls.some(url => /generativelanguage|api\.groq/.test(url)))
+  })
   await t.test('una lista explícita de 20 encargos y 22 unidades respeta siete días, sin reinterpretar las líneas', async t => {
     t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-26T14:00:00Z')})
     const titles = ['Preparar 3 láminas de Color','Revisar el contrato','Enviar el presupuesto','Limpiar la bicicleta',
@@ -252,6 +279,28 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   await t.test('una formulación sin imperativo de planificación llega al plan por decisión del selector',t =>
     checkSemanticPlan(t,'Tengo el trimestre patas arriba. ¿Me encajas lo de secretaría y lo de Color en los huecos que queden?',
       ['Secretaría','Color'],false))
+  await t.test('el dictado de huecos sigue abriendo una propuesta si el selector devuelve una respuesta vacía',async t => {
+    const message = 'Tengo el trimestre patas arriba, me encajan lo de secretaría y lo de color en los huecos que quedan'
+    const original = globalThis.fetch
+    process.env.GEMINI_LITE_MODEL = 'lite'
+    t.after(() => {process.env.GEMINI_LITE_MODEL = settings.GEMINI_LITE_MODEL})
+    const steps = []
+    t.mock.method(globalThis,'fetch',async (url,init) => {
+      if (!url.includes('generativelanguage')) return original(url,init)
+      const request = JSON.parse(init.body)
+      steps.push(request.tools ? 'selector' : 'plan')
+      if (request.tools) return Response.json({candidates:[]})
+      assert.equal(JSON.parse(request.contents[0].parts[0].text).mensaje,message)
+      const text = JSON.stringify({newItems:[{title:'Secretaría'},{title:'Color'}]})
+      return Response.json({candidates:[{content:{parts:[{text}]}}]})
+    })
+    const {payload} = await post({message})
+    assert.deepEqual(steps,['selector','plan'])
+    assert.equal(payload.mode,'plan_preview')
+    assert.ok(payload.planId)
+    assert.deepEqual(payload.diff.toCreate.map(t => t.title).sort(),['Color','Secretaría'])
+    assert.ok(googleMethods.every(m => m === 'GET'))
+  })
   await t.test('una bicicleta en un dictado de recados no convierte el turno en historial de Strava',t =>
     checkSemanticPlan(t,'Tengo que llevar la bicicleta al taller esta semana, pasar por el banco y tender la ropa. ¿Puedes buscarle un rato a cada cosa?',
       ['Llevar la bicicleta al taller','Pasar por el banco','Tender la ropa'],true))

@@ -1,4 +1,5 @@
 import {numero, valor} from './taskProgress.js'
+import {addDays,madridToday} from './turnContext.js'
 
 const fold = text => text.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
 const count = new RegExp('\\b'+numero+' (?:tareas|cosas|encargos)(?: nuevas?| distintos?| distintas?)?\\b')
@@ -10,9 +11,23 @@ const stop = /^(?:del|las|los|con|para|una|unos|unas|por|que|hoy|manana|minutos?
 const words = text => (text.replace(/\bportfolio\b/g,'porfolio').replace(actions,' ').replace(/\b\d+\s*(?:min(?:utos?)?|h(?:oras?)?)\b/g,' ').match(/[a-z0-9]+/g) ?? [])
   .filter(w => (w.length > 2 || /\d/.test(w)) && !stop.test(w)).map(w => w.replace(/s$/,''))
 
-// Con una lista numerada y minutos uniformes, cada línea ya es una fuente
-// verificable. Si hay fechas, excepciones o ediciones, se usa el extractor.
-export function uniformChecklist({mensaje,now,config,listasGoogle}, existingTasks) {
+// El mismo inventario puede llegar dictado. Solo convertirlo en líneas si
+// hay un día, un tiempo común y tantos infinitivos como encargos declarados.
+const repartoOral = new RegExp('^(?:organiza|planifica|distribuye|reparte)\\w* (?:para )?(hoy|manana|pasado manana) '+
+  numero+' (?:tareas|cosas|encargos)(?: de prueba)? de '+numero+
+  ' (?:minutos|min) (?:por (?:unidad|tarea|encargo)|cada un[ao])\\s*[:,]?\\s+')
+export function listaDictada(message) {
+  const clean = message.trim().normalize('NFC').replace(/\s+/g,' ')
+  const header = repartoOral.exec(fold(clean))
+  if (!header) return null
+  const titles = clean.slice(header[0].length).replace(/\.$/,'').split(/\s*[,;]\s*|\s+(?:y|e)\s+/i)
+  if (titles.length < 2 || titles.length !== valor(header[2]) ||
+      titles.some(title => !/^[a-z]+(?:ar|er|ir) .+/.test(fold(title)))) return null
+  return {offset:['hoy','manana','pasado manana'].indexOf(header[1]),minutes:valor(header[3]),
+    titles:titles.map(title => title[0].toLocaleUpperCase('es')+title.slice(1))}
+}
+
+function listaNumerada(mensaje) {
   const lines = mensaje.replace(/\\(?=[.)]|\r?\n)/g,'').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
   const start = lines.findIndex(line => /^1[.)]\s/.test(line))
   if (start < 1 || lines.length - start < 3) return null
@@ -23,14 +38,26 @@ export function uniformChecklist({mensaje,now,config,listasGoogle}, existingTask
   const match = form.exec(header)
   if (!match) return null
   const count = valor(match[1]), days = valor(match[2]), minutes = valor(match[3])
-  if (count !== lines.length-start || count > 80 || !(minutes > 0 && minutes <= 180) ||
-      (match[2] && !(days > 0 && days <= 21))) return null
-  const seen = new Set(existingTasks.filter(t => t.status === 'pending').map(t => fold(t.title ?? t.titulo ?? '').replace(/ \(\d+\/\d+\)$/,'')))
-  const newItems = []
+  if (count !== lines.length-start || (match[2] && !(days > 0 && days <= 21))) return null
+  const titles = []
   for (const [index,line] of lines.slice(start).entries()) {
     const item = /^(\d+)[.)]\s+(.+)$/.exec(line)
     if (!item || Number(item[1]) !== index+1) return null
-    const raw = item[2].replace(/\.$/,'')
+    titles.push(item[2].replace(/\.$/,''))
+  }
+  return {titles,days,minutes}
+}
+
+// Con minutos uniformes, cada elemento ya es una fuente verificable.
+// Si hay excepciones o ediciones, se usa el extractor.
+export function uniformChecklist({mensaje,now,config,listasGoogle}, existingTasks) {
+  const list = listaDictada(mensaje) ?? listaNumerada(mensaje)
+  if (!list || list.titles.length > 80 || !(list.minutes > 0 && list.minutes <= 180)) return null
+  const {titles,minutes,days,offset} = list
+  const today = madridToday(Date.parse(now))
+  const seen = new Set(existingTasks.filter(t => t.status === 'pending').map(t => fold(t.title ?? t.titulo ?? '').replace(/ \(\d+\/\d+\)$/,'')))
+  const newItems = []
+  for (const raw of titles) {
     const text = fold(raw)
     if (text.length > 150 || /[;:?]|\b(?:para|antes|despues|excepto|salvo|lunes|martes|miercoles|jueves|viernes|sabado|domingo|hoy|manana|minutos?|horas?|lista|mueve|borra|actualiza|marca|reprograma)\b/.test(text)) return null
     const amount = units.exec(text)
@@ -41,12 +68,12 @@ export function uniformChecklist({mensaje,now,config,listasGoogle}, existingTask
     const list = /\b(?:color|historia|laminas?|universidad|upv|asignatura|examen)\b/.test(text) ? 'upv' :
       /\b(?:pienso|gatos?|perros?|acuario|peces|mascotas?)\b/.test(text) ? 'mascotas' : 'mis tareas'
     newItems.push({title,quantity,estimated_minutes_per_unit:minutes,estimated:false,
+      ...(offset != null && {work_date:addDays(today,offset)}),
       lista:listasGoogle.find(name => fold(name) === list) ?? null})
   }
   const limits = {...config}
   if (days) {
-    const today = new Date(now).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'})
-    const last = new Date(Date.parse(today)+(days-1)*86400000).toISOString().slice(0,10)
+    const last = addDays(today,days-1)
     if (!limits.endDate || last < limits.endDate) limits.endDate = last
   }
   return {newItems,config:limits}

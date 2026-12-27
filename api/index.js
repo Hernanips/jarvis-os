@@ -8,7 +8,7 @@ import { consultarEntrenosStrava, intercambiarCodigoStrava } from '../src/servic
 import { detectarConsultaStrava, referenciaDeportiva } from '../src/services/stravaInsights.js';
 import { esPreguntaAbierta, fuentesConversacion, lecturaAmbigua } from '../src/services/conversation.js';
 import { ejecutarModoPlan } from '../src/services/planningApi.js';
-import { pideAccionCalendario, pideCrearEvento, pideEditarEvento, pidePlanificacion, pideRedistribucion } from '../src/services/planningIntent.js';
+import { pideAccionCalendario, pideCrearEvento, pideEditarEvento, pideHuecosParaVarios, pidePlanificacion, pideRedistribucion } from '../src/services/planningIntent.js';
 import { progresoDirecto } from '../src/services/taskProgress.js';
 import { taskInstructions, executeTaskInstructions } from '../src/services/taskActions.js';
 import { registrarProgreso } from '../src/services/planningWorkflow.js';
@@ -16,7 +16,7 @@ import { crearGoogleTasksAdapter } from '../src/services/googleTasksAdapter.js';
 import { borradorEventoNuevo, consultaAgenda, ejecutarAccionGoogle, esAclaracionCrearEvento, esRespuestaEventoPendiente, pistasEdicionEvento } from '../src/services/googleApi.js';
 import { ambitoAgenda, entidadReciente, pideModificarEntidad, resolverContinuacion, ultimoTurno } from '../src/services/quickContext.js';
 import { interpretarTurno, confirmarNotaDrive, contextoPrivadoMinimo, elegirAccionRapida, redactarLecturaRapida, responderConversacion, sintetizarNotaSolicitada, transcribirAudio } from '../src/services/llmProvider.js';
-import { condicionExplicita, resumenTurno, variosDias } from '../src/services/semanticTurn.js';
+import { condicionExplicita, resumenTurno, revisarDictado, variosDias } from '../src/services/semanticTurn.js';
 
 const HERRAMIENTAS_SOLO_LECTURA = new Set([
   'consultar_estado_dia',
@@ -424,7 +424,8 @@ export default async function handler(req, res) {
       const today = madridToday();
       async function interpretarMensaje() {
         return interpretarTurno(body.message,today,{
-          memory:compactMemory(await memoria() ?? [],body.message,{topical:true,bytes:400,today}),reserveGroq:reservarGroq
+          memory:compactMemory(await memoria() ?? [],body.message,{topical:true,bytes:400,today}),reserveGroq:reservarGroq,
+          onAttempt:metricas => console.info('[interpretacion]',metricas)
         }).catch(error => ({error:error.code}));
       }
       async function mostrarBorrador(intent) {
@@ -435,8 +436,9 @@ export default async function handler(req, res) {
             HTTP_429:'Se ha alcanzado la cuota de interpretación. Inténtalo más tarde. No he hecho cambios.',
             TIMEOUT:'Se ha agotado el tiempo para interpretar el dictado. No he hecho cambios.'
           };
-          const reply = errors[intent.error] ??
-            'No he podido interpretar todos los encargos con seguridad. No he hecho cambios. ¿Puedes separarlos en frases?';
+          const revision = intent.error === 'INVALID_RESPONSE' && revisarDictado(contextoPrivadoMinimo(body.message),today);
+          const reply = errors[intent.error] || revision ||
+            'No he podido obtener una interpretación fiable. No he hecho cambios. Puedes volver a intentarlo en un momento.';
           return res.status(200).json({reply,actions:[],docs:[]});
         }
         const reply = resumenTurno(intent);
@@ -623,7 +625,8 @@ export default async function handler(req, res) {
         !agendaDirecta && (accionCalendario ? multiple && ambiguo : multiple || ambiguo);
       if (interpretar) {
         const intent = await interpretarMensaje();
-        if (intent.destino === 'plan_preview') return procesarPlan('plan_preview');
+        if (intent.destino === 'plan_preview' || (!multiple && !accionCalendario &&
+            (intent.error || intent.destino === 'lectura') && pideHuecosParaVarios(body.message))) return procesarPlan('plan_preview');
         if (intent.destino === 'consejo') return conversar(intent.fuentes);
         if (intent.destino === 'desglose' || (!intent.destino && (multiple || !(consultaStrava || ambito)))) return mostrarBorrador(intent);
       }

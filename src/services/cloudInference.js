@@ -60,16 +60,28 @@ export function postCloud({provider,model,key},body,signal,fetchFn = fetch) {
 }
 
 // Rechazar salidas incompletas antes de entregar una sola orden al ejecutor.
-function parseAnswer(data,gemini) {
+function parseAnswer(data,gemini,interpretacion) {
   const candidate = data?.candidates?.[0], choice = data?.choices?.[0]
   const reason = gemini ? candidate?.finishReason : choice?.finish_reason
-  if (reason && !(gemini ? ['STOP'] : ['stop','tool_calls']).includes(reason)) throw fault('INVALID_RESPONSE',true)
+  if (reason && !(gemini ? ['STOP'] : ['stop','tool_calls']).includes(reason)) {
+    throw fault('INVALID_RESPONSE',true,['length','MAX_TOKENS'].includes(reason) ? 'truncada' : 'incompleta')
+  }
   const parts = (candidate?.content?.parts ?? []).filter(part => part && !part.thought)
-  const text = conversationalText(gemini ? parts.map(part => part.text).join('') : choice?.message?.content)
+  const content = gemini ? parts.map(part => part.text).join('') : choice?.message?.content
+  const text = conversationalText(content)
   const calls = gemini ? parts.filter(part => part.functionCall).map(part => part.functionCall) :
     (choice?.message?.tool_calls ?? []).map(({function:fn}) => ({name:fn?.name,args:JSON.parse(fn?.arguments ?? '{}')}))
   if (calls.some(call => typeof call.name !== 'string' || !call.name.trim() || (call.args !== undefined &&
       (!call.args || typeof call.args !== 'object' || Array.isArray(call.args))))) throw fault('INVALID_RESPONSE',true)
+  // Algunos modelos responden con el objeto de clasificación en el texto.
+  // Solo se admite un objeto entero y pasa por el mismo validador sin permisos.
+  if (interpretacion && !calls.length && typeof content === 'string') {
+    const json = content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1')
+    if (json.startsWith('{')) {
+      const args = JSON.parse(json)
+      if (typeof args.destino === 'string') calls.push({name:'orientar_peticion',args})
+    }
+  }
   return {text,calls}
 }
 
@@ -137,25 +149,29 @@ export async function consultaRapida(instrucciones, mensaje, deps, tools) {
         if (remaining >= 400) body.max_completion_tokens = Math.min(remaining,body.max_completion_tokens)
       }
     }
+    const started = performance.now()
     try {
       const serialized = serializeWithMemory(body,deps.memory)
       if (!gemini) {
         const budget = Buffer.byteLength(serialized) + body.max_completion_tokens + 256
-        if (budget >= 8000 || (deps.reserveGroq && !await deps.reserveGroq(budget))) throw fault('HTTP_429',true)
+        if (budget >= 8000 || (deps.reserveGroq && !await deps.reserveGroq(budget))) throw fault('HTTP_429',true,'presupuesto')
       }
       const signal = AbortSignal.timeout(deps.timeoutMs ?? 25000)
       const response = await postCloud(config,serialized,signal,deps.fetch)
       if (!response.ok) throw httpFault(response.status)
-      const {text,calls} = parseAnswer(await response.json(),gemini)
+      const {text,calls} = parseAnswer(await response.json(),gemini,deps.interpretacion)
       if (tools) {
-        if ((!calls.length && !text) || (deps.acceptCalls && !deps.acceptCalls(calls))) throw fault('INVALID_RESPONSE',true)
+        if (!calls.length && !text) throw fault('INVALID_RESPONSE',true,'vacia')
+        if (deps.acceptCalls && !deps.acceptCalls(calls)) throw fault('INVALID_RESPONSE',true,'llamada')
+        deps.onAttempt?.({provider,result:'OK',durationMs:Math.round(performance.now()-started)})
         return {provider,calls,text}
       }
       if (calls.length || !text || deps.accept && !deps.accept(text)) throw fault('INVALID_RESPONSE',true)
       return {provider,text}
     } catch (error) {
-      failure = error?.[safeFault] ? error : error instanceof SyntaxError ? fault('INVALID_RESPONSE',true) :
+      failure = error?.[safeFault] ? error : error instanceof SyntaxError ? fault('INVALID_RESPONSE',true,'json') :
         error?.name === 'TimeoutError' || error?.name === 'AbortError' ? fault('TIMEOUT',true) : fault('QUICK_NETWORK',true)
+      deps.onAttempt?.({provider,result:failure.code,reason:failure.detail,durationMs:Math.round(performance.now()-started)})
       // Una incompatibilidad de la llamada estructurada o una clave rechazada
       // no impiden usar el otro proveedor. No se repite una escritura.
       if (!failure.retryable && !(deps.interpretacion && failure.code.startsWith('HTTP_4'))) throw failure

@@ -5,6 +5,9 @@ import { fragmentos, resumenTurno } from '../src/services/semanticTurn.js'
 import { database } from './helpers/tasksDatabase.js'
 
 const today = '2026-12-27'
+const dictado = 'Vale, a ver, esto no sé si está juntado en el calendario Google, pero esta noche a las 10 y cuarto voy a ver a Dune 3, entonces si no está, juntalo. Mañana tengo que darseos y para darle el regalo cumpleaños a Iván. Y el miércoles he quedado con Claudia para comer y para ir a un par de museos, al de Bellas Artes y al de Ciencias Naturales. Ahí en viveros.'
+const inverso = 'El miércoles como con Claudia y después visitamos Bellas Artes y Ciencias Naturales. También me falta concretar el regalo de Iván por la mañana. Ah, y asegúrate de lo de que dure 3 de hoy a las 10 y cuarto figure una sola vez en la agenda.'
+const concierto = 'Esta noche a las 9 menos cuarto tengo un concierto, si no está todavía añádelo. Mañana tengo que acordar la entrega de un paquete y el viernes hemos quedado para hacer una excursión y comer juntos al río.'
 const env = {
   SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
   LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'groq',
@@ -16,13 +19,13 @@ const film = partes => ({tipo:'evento',titulo:'Ver Dune 3',partes,condicion:'si_
 const gift = partes => ({tipo:'gestion',operacion:'concertar',titulo:'Quedar con Iván para darle el regalo',partes,condicion:'ninguna'})
 const outing = partes => ({tipo:'evento',titulo:'Comida con Claudia, Bellas Artes y Ciencias Naturales',partes,condicion:'ninguna'})
 const draft = encargos => ({destino:'desglose',encargos})
-const original = draft([film([1,2,3,4,5]),gift([6]),outing([7,8,9,10,11])])
+const original = draft([film([1]),gift([2]),outing([3])])
 const samples = [
   [dune,original],
-  ['El miércoles como con Claudia y vemos Bellas Artes y Ciencias Naturales en Viveros. Antes de eso, mañana, me falta quedar con Iván para su regalo. Cine hoy a las 22:15, Dune 3. Añádelo únicamente si falta.',draft([outing([1,2,3]),gift([4,5,6]),film([7,8,9,10])])],
-  ['si falta en mi agenda mete dune 3 esta noche a las diez y cuarto mañana hay que ver cómo le doy el regalo a iván el miércoles con claudia comida y luego museos de bellas artes y ciencias naturales',draft([film([1,2]),gift([3]),outing([4,5,6])])],
+  ['El miércoles como con Claudia y vemos Bellas Artes y Ciencias Naturales en Viveros. Antes de eso, mañana, me falta quedar con Iván para su regalo. Cine hoy a las 22:15, Dune 3. Añádelo únicamente si falta.',draft([outing([1]),gift([2]),film([3])])],
+  ['si falta en mi agenda mete dune 3 esta noche a las diez y cuarto mañana hay que ver cómo le doy el regalo a iván el miércoles con claudia comida y luego museos de bellas artes y ciencias naturales',original],
   ['A las 22:15 de hoy, Dune 3. Comprueba primero la agenda para que no se repita. Mañana falta concertar la entrega del regalo a Iván. Miércoles, comida con Claudia y museos de Bellas Artes y Ciencias Naturales.',
-    draft([film([1,2,3,4]),gift([5]),outing([6,7,8,9])])],
+    draft([film([1,2]),gift([3]),outing([4])])],
 ]
 
 // El proveedor agrupa fragmentos. Las fechas, las horas, el texto de origen
@@ -114,7 +117,7 @@ test('el chat interpreta el dictado de voz como conjunto sin abrir las herramien
   mock = draft([
     {tipo:'gestion',titulo:'Entregar un paquete',partes:[1],condicion:'ninguna'},
     {tipo:'tarea',titulo:'Revisar el informe',partes:[2],condicion:'ninguna'},
-    {tipo:'evento',titulo:'Comida con el equipo',partes:[3,4],condicion:'ninguna'},
+    {tipo:'evento',titulo:'Comida con el equipo',partes:[3],condicion:'ninguna'},
   ])
   const mixed = await send('Hoy tengo que entregar un paquete y mañana me toca revisar el informe. El viernes, comida con el equipo.')
   assert.deepEqual(mixed.interpretacion.encargos.map(i => i.fecha),[today,'2026-12-28','2027-01-01'])
@@ -123,17 +126,74 @@ test('el chat interpreta el dictado de voz como conjunto sin abrir las herramien
   mock = {destino:'lectura'}
   const result = await send(dune)
   assert.match(result.reply,/No he hecho cambios/)
+  assert.match(result.reply,/22:15.*Dune 3/)
+  assert.match(result.reply,/lunes.*Iván/)
+  assert.match(result.reply,/miércoles.*Claudia/)
+  assert.doesNotMatch(result.reply,/separarlos en frases/)
   assert.deepEqual(result.actions,[])
   assert.deepEqual(requests.map(r => new URL(r.url).hostname),['api.groq.com','generativelanguage.googleapis.com'])
   assert.ok(requests.every(r => !r.url.includes('plan-escaso')))
 })
 
+test('la puntuación y los errores de voz no aíslan muletillas ni la condición del cine',async () => {
+  const parts = fragmentos(dictado)
+  assert.equal(parts.length,3)
+  assert.equal(parts.join(' '),dictado)
+  assert.match(parts[0],/Dune 3.*si no está, juntalo/)
+  assert.match(parts[1],/regalo.*Iván/)
+  assert.match(parts[2],/Claudia.*Bellas Artes.*Ciencias Naturales.*viveros/)
+  const trace = []
+  const result = await interpretarTurno(dictado,today,{env,onAttempt:m => trace.push(m),
+    fetch:async url => url.includes('groq') ? answer(draft([film([1]),outing([3])])) :
+      answer(draft([film(['1']),{...gift([2]),condicion:undefined},outing([3])]),'gemini')})
+  assert.deepEqual(result.encargos.map(i => [i.fecha,i.hora]),[[today,'22:15'],['2026-12-28',null],['2026-12-30',null]])
+  assert.equal(result.encargos[0].condicion,'si_falta')
+  assert.deepEqual(trace.map(m => [m.provider,m.result,m.reason,m.fragmentos]),
+    [['groq','INVALID_RESPONSE','cobertura',3],['gemini','OK',undefined,3]])
+  assert.doesNotMatch(JSON.stringify(trace),/Iván|Claudia|Dune|fixture|regalo/i)
+})
+
+test('por la mañana es una franja. Un dictado invertido sin día ni AM/PM deja solo esos datos abiertos',async () => {
+  const parts = fragmentos(inverso)
+  assert.equal(parts.length,3)
+  const args = draft([outing([1]),gift([2]),{...film([3]),titulo:'Dure 3'}])
+  const result = await interpretarTurno(inverso,today,{env,fetch:async () => answer(args)})
+  const [salida,regalo,cine] = result.encargos
+  assert.equal(salida.fecha,'2026-12-30')
+  assert.equal(regalo.fecha,null)
+  assert.equal(regalo.franja,'mañana')
+  assert.deepEqual(regalo.faltan,['fecha'])
+  assert.equal(cine.hora,null)
+  assert.equal(cine.condicion,'si_falta')
+  assert.match(resumenTurno(result),/10:15 o 22:15.*Dure 3.*solo si falta/)
+})
+
+test('la cita y la condición del concierto no generan dos compromisos aunque el modelo las duplique',async () => {
+  const partes = fragmentos(concierto)
+  assert.equal(partes.length,3)
+  assert.match(partes[0],/concierto.*si no está/)
+  const args = draft([
+    {tipo:'evento',titulo:'Concierto esta noche a las 9 menos cuarto',partes:[1],condicion:'ninguna'},
+    {tipo:'gestion',titulo:'Añadir concierto si no está registrado',partes:[1],condicion:'si_falta',operacion:'anotar'},
+    {tipo:'gestion',titulo:'Acordar entrega de paquete',partes:[2],condicion:'ninguna'},
+    {tipo:'evento',titulo:'Excursión y comida al río',partes:[3],condicion:'ninguna'},
+  ])
+  const result = await interpretarTurno(concierto,today,{env,fetch:async () => answer(args)})
+  assert.equal(result.encargos.length,3)
+  assert.deepEqual(result.encargos.map(i => i.fecha),[today,'2026-12-28','2027-01-01'])
+  assert.equal(result.encargos[0].hora,'20:45')
+  assert.equal(result.encargos[0].condicion,'si_falta')
+  assert.equal(resumenTurno(result).match(/concierto/gi).length,1)
+  args.encargos[1].titulo = 'Añadir la cita del médico'
+  await assert.rejects(interpretarTurno(concierto,today,{env,fetch:async () => answer(args)}),/INVALID_RESPONSE/)
+})
+
 test('otras actividades se interpretan con las mismas reglas y sin completar horas o destinos',async () => {
   const message = 'Hoy a las 22:15 tengo concierto. Si no figura, añádelo. Mañana hay que acordar la entrega del paquete. El viernes, excursión y picnic junto al río.'
   const args = draft([
-    {tipo:'evento',titulo:'Concierto',partes:[1,2,3],condicion:'si_falta'},
-    {tipo:'gestion',titulo:'Acordar la entrega del paquete',partes:[4],condicion:'ninguna'},
-    {tipo:'evento',titulo:'Excursión y picnic junto al río',partes:[5,6,7],condicion:'ninguna',restricciones:['junto al río']},
+    {tipo:'evento',titulo:'Concierto',partes:[1],condicion:'si_falta'},
+    {tipo:'gestion',titulo:'Acordar la entrega del paquete',partes:[2],condicion:'ninguna'},
+    {tipo:'evento',titulo:'Excursión y picnic junto al río',partes:[3],condicion:'ninguna',restricciones:['junto al río']},
   ])
   const result = await interpretarTurno(message,today,{env,fetch:async () => answer(args)})
   assert.deepEqual(result.encargos.map(i => [i.fecha,i.hora]),[[today,'22:15'],['2026-12-28',null],['2027-01-01',null]])
@@ -141,12 +201,46 @@ test('otras actividades se interpretan con las mismas reglas y sin completar hor
   assert.doesNotMatch(resumenTurno(result),/Personal|Dune|Iván/)
 })
 
+test('el JSON en texto pasa por la misma validación y un encargo perdido activa Lite',async () => {
+  const text = 'Hoy a las 19:00 tengo teatro. Si no está, añádelo. Mañana tengo que concertar una cita para las gafas. El jueves excursión con la asociación.'
+  const plan = draft([
+    {tipo:'evento',titulo:'Teatro',partes:[1],condicion:'si_falta'},
+    {tipo:'gestion',titulo:'Concertar la cita para las gafas',partes:[2]},
+    {tipo:'evento',titulo:'Excursión con la asociación',partes:[3]},
+  ])
+  for (const omit of [true,false]) {
+    const calls = []
+    const result = await interpretarTurno(text,today,{env,fetch:async url => {
+      calls.push(url)
+      const json = JSON.stringify(omit ? draft(plan.encargos.slice(0,2)) : plan)
+      if (calls.length === 1) return Response.json({choices:[{finish_reason:'stop',message:{content:'```json\n'+json+'\n```'}}]})
+      return answer(plan,'gemini')
+    }})
+    assert.equal(calls.length,omit ? 2 : 1)
+    assert.equal(result.encargos.length,3)
+    assert.equal(result.encargos[0].hora,'19:00')
+    assert.equal(result.encargos[0].condicion,'si_falta')
+    assert.equal(result.encargos[2].fecha,'2026-12-31')
+  }
+})
+
+test('dos citas con un término común mantienen su identidad y su condición',async () => {
+  const message = 'Esta noche a las 20:00 tengo un concierto de jazz. Mañana a las 21:00 tengo otro concierto de rock. Si no está, añádelo.'
+  const args = draft([
+    {tipo:'evento',titulo:'Concierto de jazz',partes:[1],condicion:'ninguna'},
+    {tipo:'evento',titulo:'Concierto de rock',partes:[2],condicion:'si_falta'},
+  ])
+  const result = await interpretarTurno(message,today,{env,fetch:async () => answer(args)})
+  assert.deepEqual(result.encargos.map(i => [i.titulo,i.hora,i.condicion]),[
+    ['Concierto de jazz','20:00','ninguna'],['Concierto de rock','21:00','si_falta']])
+})
+
 test('una interpretación parcial, inventada o sin condición se descarta antes de usar Gemini Lite',async () => {
   for (const broken of [
     {destino:'lectura'}, {destino:'plan_preview'}, draft([]),
     draft(original.encargos.slice(0,2)),
-    draft([...original.encargos,gift([6])]),
-    draft([film([1,2,3,4,5,6]),original.encargos[2]]),
+    draft([...original.encargos,gift([2])]),
+    draft([film([1,2]),original.encargos[2]]),
     draft([{...original.encargos[0],condicion:'ninguna'},...original.encargos.slice(1)]),
     draft([{...original.encargos[0],operacion:'borrar'},...original.encargos.slice(1)]),
     draft([{...original.encargos[0],restricciones:['cena inventada']},...original.encargos.slice(1)]),
@@ -189,8 +283,8 @@ test('si se agota Groq, se usa Lite una vez y nunca se recurre al modelo de plan
 
 test('una orden breve conserva el cuarto de hora sin inventar fecha ni duración',async () => {
   const message = 'Si no está, pon la sesión de cine a las 10 y cuarto de la noche.'
-  const args = draft([{tipo:'evento',titulo:'Sesión de cine',condicion:'si_falta',partes:[1,2]}])
-  assert.equal(fragmentos(message).length,2)
+  const args = draft([{tipo:'evento',titulo:'Sesión de cine',condicion:'si_falta',partes:[1]}])
+  assert.deepEqual(fragmentos(message),[message])
   const result = await interpretarTurno(message,today,{env,fetch:async () => answer(args)})
   assert.equal(result.encargos[0].hora,'22:15')
   assert.equal(result.encargos[0].fecha,null)
