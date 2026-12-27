@@ -47,7 +47,7 @@ export function pideRedistribucion(message) {
 }
 
 // Decide only whether to prepare a read-only preview. Explicit API modes bypass this check.
-export function pidePlanificacion(message) {
+export function pidePlanificacion(message, {soloExplicita = false} = {}) {
   if (typeof message !== 'string' || pideAccionCalendario(message)) return false
   const request = normalizarPeticion(message)
   if (pideRedistribucion(message)) return true
@@ -64,6 +64,9 @@ export function pidePlanificacion(message) {
     const {entries,expected} = inventory(request)
     if (entries.length >= 3 || (expected && request.includes(':'))) return true
   }
+  // Cuando hay varias fechas y el usuario no ha pedido repartir tareas de
+  // forma explícita, dejar que el intérprete distinga citas y trabajo flexible.
+  if (soloExplicita) return false
   // Other dictations need distinct work items and timing evidence.
   const clauses = request.split(/[,;.!?\n]+|\s+(?:y|tambien|despues|luego)\s+/)
   const jobs = clauses.filter(c => /\b(?:estudiar|repasar|preparar|terminar|comprar|entregar|hacer|ir a|escribir|dibujar|revisar|practicar|leer)\b/.test(c) ||

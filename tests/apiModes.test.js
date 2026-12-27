@@ -1,16 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
-import { fileURLToPath } from 'node:url'
 import { database } from './helpers/tasksDatabase.js'
 
 test('el handler autenticado permite previsualizar, confirmar dos veces y transcribir desde Vercel', async t => {
-  // The production client imports dotenv/config. Point it at the empty template.
-  const settings = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+  const settings = {
     SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
     VERCEL:'1',LLM_PRIMARY_PROVIDER:' " GEMINI " \r',LLM_FALLBACK_PROVIDER:'errata',
     GEMINI_MODEL:" 'models/gemini-3.8-flash' ",GEMINI_LITE_MODEL:'',GEMINI_API_KEY:' "gemini-fixture" ',
-    GOOGLE_CLIENT_SECRET:'fixture',STT_PROVIDER:" 'GROQ' \r",GROQ_API_KEY:' "groq-fixture" ',
+    GOOGLE_CLIENT_SECRET:'fixture',GROQ_API_KEY:' "groq-fixture" ',
     GROQ_MODEL:'',GROQ_STT_MODEL:" 'whisper-test' \r"}
   for (const [k,v] of Object.entries(settings)) {
     const old = process.env[k]
@@ -221,6 +219,8 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
     await t.test(label+' conserva seis encargos independientes',t => checkVoice(t,message))
   }
   async function checkSemanticPlan(t,message,titles,readOnly) {
+    process.env.GEMINI_LITE_MODEL = 'lite'
+    t.after(() => {process.env.GEMINI_LITE_MODEL = settings.GEMINI_LITE_MODEL})
     const original = globalThis.fetch
     let turns = 0
     t.mock.method(globalThis,'fetch',async (url,init) => {
@@ -368,6 +368,22 @@ test('el handler autenticado permite previsualizar, confirmar dos veces y transc
   assert.equal(posts.at(-1).listId,'lista')
   assert.deepEqual((await post({mode:'transcribe',audioBase64:'YQ==',mimeType:'audio/webm'})).payload,
     {transcript:'Repasar',provider:'groq'})
+  await t.test('un dictado vacío o rechazado por cuota devuelve un error útil sin enviar el audio a otro proveedor', async t => {
+    const requests = []
+    t.mock.method(globalThis,'fetch',async url => {
+      requests.push(url)
+      return requests.length === 1 ? Response.json({text:'  '}) : Response.json({error:'detalle privado'},{status:429})
+    })
+    const body = {mode:'transcribe',audioBase64:'YQ=='}
+    const empty = await post(body)
+    assert.equal(empty.code,422)
+    assert.match(empty.payload.error,/reconocer el dictado/)
+    const limited = await post(body)
+    assert.equal(limited.code,429)
+    assert.match(limited.payload.error,/cuota de voz/)
+    assert.doesNotMatch(limited.payload.error,/privado/)
+    assert.deepEqual(requests,Array(2).fill('https://api.groq.com/openai/v1/audio/transcriptions'))
+  })
   await t.test('plan_preview usa Groq si falta el modelo de Gemini y Groq está completo', async t => {
     t.mock.method(supabase,'rpc',async name => {
       assert.equal(name,'reserve_groq_tokens')

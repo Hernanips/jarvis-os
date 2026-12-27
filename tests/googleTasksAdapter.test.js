@@ -91,10 +91,11 @@ test('el workflow reconcilia una baja de pendientes y aplica una sola alta aun c
   const local = {id:randomUUID(),user_id:userId,google_task_id:'old',titulo:'Historia',lista:'L',
     estado:'pending',minutos_estimados:30,updated_at:'1'}
   const db = database([local]), writes = []
+  const text = JSON.stringify({dudas_criticas:[],newItems:[
+    {id:'tema',title:'Repasar',quantity:1,estimated_minutes_per_unit:20,estimated:true}]})
   const deps = adapter({supabaseClient:db, llm:{
-    env:{LLM_PRIMARY_PROVIDER:'local',LOCAL_LLM_MODEL:'simulado'},
-    llamarOllamaLocal:async () => ({text:JSON.stringify({dudas_criticas:[],newItems:[
-      {id:'tema',title:'Repasar',quantity:1,estimated_minutes_per_unit:20,estimated:true}]})}),
+    env:{GEMINI_MODEL:'simulado',GEMINI_API_KEY:'fixture'},
+    fetch:async () => response({candidates:[{content:{parts:[{text}]}}]}),
   }, fetch:async (url, init) => {
     const {pathname} = new URL(url)
     if (init.method === 'POST') {

@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {fileURLToPath} from 'node:url'
 import {database} from './helpers/tasksDatabase.js'
 
 const userId = 'c658637d-a093-4731-9ced-ab188196a891'
@@ -19,7 +18,7 @@ const task = (id,title) => ({id,title,status:'needsAction'})
 const gemini = part => Response.json({candidates:[{content:{parts:[part]}}]})
 
 test('continuidad y filtros de la PWA entre invocaciones independientes',async t => {
-  const env = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+  const env = {
     VERCEL:'1',SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
     LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'',GEMINI_LITE_MODEL:'lite',GEMINI_API_KEY:'fixture'}
   for (const [key,value] of Object.entries(env)) {

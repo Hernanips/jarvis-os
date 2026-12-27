@@ -1,11 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { fileURLToPath } from 'node:url'
 import { database } from './helpers/tasksDatabase.js'
 
 test('el chat rápido busca Sketchbook en los títulos y valida las cuatro tareas antes de borrar', async t => {
-  const settings = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+  const settings = {
     SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
     VERCEL:'1',LLM_PRIMARY_PROVIDER:'gemini',GEMINI_LITE_MODEL:'lite',GEMINI_API_KEY:'fake-gemini'}
   for (const [name,value] of Object.entries(settings)) {

@@ -154,9 +154,12 @@ test('previsualizar con ambos adaptadores coloca el repaso al terminar el examen
     assert.match(url,/users\/@me\/lists/)
     return ok({items:[]})
   }}
-  const tasks = crearGoogleTasksAdapter({...options,llm:{env:{LLM_PRIMARY_PROVIDER:'local',LOCAL_LLM_MODEL:'mock'},
-    llamarOllamaLocal:async () => ({text:JSON.stringify({dudas_criticas:[],newItems:[
-      {title:'Repasar',quantity:1,estimated_minutes_per_unit:30,estimated:false,due_date:'2026-12-10'}]})})}})
+  const text = JSON.stringify({dudas_criticas:[],newItems:[
+    {title:'Repasar',quantity:1,estimated_minutes_per_unit:30,estimated:false,due_date:'2026-12-10'}]})
+  const tasks = crearGoogleTasksAdapter({...options,llm:{
+    env:{GEMINI_MODEL:'mock',GEMINI_API_KEY:'fixture'},
+    fetch:async () => ok({candidates:[{content:{parts:[{text}]}}]})
+  }})
   const calendar = crearGoogleCalendarAdapter(options)
   const [busyBlocks,tareasGoogleActuales] = await Promise.all([calendar.leerBloquesOcupados(range), tasks.leerTareasGoogle()])
   const {diff} = await prepararPropuestaPlan({userId,mensaje:'Repasar hoy',deps:tasks,

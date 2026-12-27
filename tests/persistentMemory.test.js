@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {fileURLToPath} from 'node:url'
 import {compactMemory, durableFacts, readTurnMemory, saveTurnMemory} from '../src/services/persistentMemory.js'
 import {extraerPlanificacion, minimizarContextoPlanificacion} from '../src/services/llmProvider.js'
 import {planTasks} from '../src/services/planner.js'
@@ -67,7 +66,7 @@ function database(rows = []) {
 }
 
 test('memoria persistente en peticiones independientes del chat',async t => {
-  const env = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+  const env = {
     VERCEL:'1',SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
     LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'groq',GEMINI_LITE_MODEL:'lite',GEMINI_API_KEY:'fake-gemini',
     GROQ_MODEL:'openai/gpt-oss-120b',GROQ_API_KEY:'fake-groq'}

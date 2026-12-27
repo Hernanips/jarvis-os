@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {fileURLToPath} from 'node:url'
 import {database} from './helpers/tasksDatabase.js'
 import {taskInstructions} from '../src/services/taskActions.js'
 
@@ -19,7 +18,7 @@ test('una conjunción dentro del título no desencadena varias operaciones',() =
 })
 
 test('órdenes combinadas en el chat con Google y Supabase simulados',async t => {
-  const env = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+  const env = {
     VERCEL:'1', SUPABASE_URL:'https://fixture.invalid', SUPABASE_KEY:'test', SUPABASE_SERVICE_ROLE_KEY:'test',
     LLM_PRIMARY_PROVIDER:'gemini',GEMINI_LITE_MODEL:'test',GEMINI_API_KEY:'test'}
   for (const [k,v] of Object.entries(env)) {

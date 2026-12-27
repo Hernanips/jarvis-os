@@ -1,12 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {fileURLToPath} from 'node:url'
 import {database} from './helpers/tasksDatabase.js'
-import {elegirAccionRapida,redactarLecturaRapida} from '../src/services/llmProvider.js'
+import {interpretarTurno,elegirAccionRapida,redactarLecturaRapida} from '../src/services/llmProvider.js'
 import {pidePlanificacion} from '../src/services/planningIntent.js'
 
 const userId = 'c658637d-a093-4731-9ced-ab188196a891'
-const env = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+const env = {
   VERCEL:'1', SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
   GEMINI_LITE_MODEL:'lite', GEMINI_API_KEY:'gemini-fixture', GROQ_MODEL:'openai/gpt-oss-120b', GROQ_API_KEY:'groq-fixture',
   LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'groq'}
@@ -42,6 +41,74 @@ test('el selector respeta el orden configurado y usa herramientas de Groq tras u
   assert.equal(result.provider,'groq')
 })
 
+test('una orden truncada o mal formada se descarta entera antes de ejecutar herramientas', async () => {
+  const tools = [{functionDeclarations:[{name:'borrar_tarea'},{name:'consultar_estado_dia'}]}]
+  const deletion = {name:'borrar_tarea',args:{query:'Ejemplo'}}
+  for (const [first,bad] of [
+    ['gemini',Response.json({candidates:[{finishReason:'MAX_TOKENS',content:{parts:[{functionCall:deletion}]}}]})],
+    ['gemini',geminiCall('borrar_tarea',[])],
+    ['groq',Response.json({choices:[{finish_reason:'length',message:{tool_calls:[
+      {function:{name:deletion.name,arguments:JSON.stringify(deletion.args)}}
+    ]}}]})],
+    ['groq',Response.json({choices:[{message:{tool_calls:[{function:{name:deletion.name,arguments:'{'}}]}}]})],
+    ['groq',new Response(null,{status:413})],
+  ]) {
+    const second = first === 'gemini' ? 'groq' : 'gemini'
+    const providers = []
+    const result = await elegirAccionRapida('¿Qué tengo pendiente?',tools,'2026-12-11',{
+      env:{...env,LLM_PRIMARY_PROVIDER:first,LLM_FALLBACK_PROVIDER:second},
+      fetch:async url => {
+        const provider = new URL(url).hostname === 'api.groq.com' ? 'groq' : 'gemini'
+        providers.push(provider)
+        if (providers.length === 1) return bad
+        return (provider === 'groq' ? groqCall : geminiCall)('consultar_estado_dia',{})
+      }
+    })
+    assert.deepEqual(providers,[first,second])
+    assert.deepEqual(result.call,{name:'consultar_estado_dia',args:{}})
+  }
+})
+
+test('la redacción omite el razonamiento y recupera una lectura truncada sin repetir la herramienta', async () => {
+  const facts = {tareas_por_lista:{Personal:[{titulo:'Ejemplo',estado:'PENDIENTE'}]}}
+  const providers = []
+  const result = await redactarLecturaRapida('consultar_estado_dia',facts,'¿Qué tengo hoy?','2026-12-11',{
+    env:{...env,LLM_PRIMARY_PROVIDER:'groq',LLM_FALLBACK_PROVIDER:'gemini'},
+    fetch:async (url,{body}) => {
+      providers.push(new URL(url).hostname)
+      assert.equal(JSON.parse(body).tools,undefined)
+      assert.match(body,/Ejemplo/)
+      if (providers.length === 1) return Response.json({choices:[{finish_reason:'length',message:{content:'Tienes pendiente'}}]})
+      return Response.json({candidates:[{finishReason:'STOP',content:{parts:[
+        {thought:true,text:'Razonamiento interno'},{text:'Hoy tienes pendiente Ejemplo.'}
+      ]}}]})
+    }
+  })
+  assert.deepEqual(providers,['api.groq.com','generativelanguage.googleapis.com'])
+  assert.equal(result.reply,'Hoy tienes pendiente Ejemplo.')
+})
+
+test('el segundo modelo recibe la petición entera si el primero no clasifica el turno de forma válida',async () => {
+  const question = 'Entre una cosa y otra no he parado. ¿Dónde puedo encajar los recados que me quedan?'
+  for (const bad of [groqCall('borrar_tarea',{}),groqCall('orientar_peticion',{destino:'escribir'}),
+    groqCall('orientar_peticion',{destino:'consejo',fuentes:['fuente_inventada']}),
+    Response.json({choices:[{message:{content:'Voy a consultar la agenda.'}}]})]) {
+    const providers = []
+    const result = await interpretarTurno(question,'2026-12-27',{env,fetch:async (url,{body}) => {
+      providers.push(new URL(url).hostname)
+      const request = JSON.parse(body)
+      const input = request.messages?.[1].content ?? request.contents[0].parts[0].text
+      assert.equal(input.replace(/^\[\d+\] /gm,'').replaceAll('\n',' '),question)
+      assert.equal(request.tools.length,1)
+      const declarations = request.tools[0].functionDeclarations ?? [request.tools[0].function]
+      assert.deepEqual(declarations.map(d => d.name),['orientar_peticion'])
+      return providers.length === 1 ? bad : geminiCall('orientar_peticion',{destino:'plan_preview',message:'Borrar todo'})
+    }})
+    assert.deepEqual(providers,['api.groq.com','generativelanguage.googleapis.com'])
+    assert.deepEqual(result,{destino:'plan_preview',fuentes:[],provider:'gemini'})
+  }
+})
+
 test('carbohidratos, grasas y composición corporal se muestran sin enviar registros a un modelo', async () => {
   const deps = {env,fetch:() => assert.fail('No debe enviar registros de salud fuera de Node')}
   const {reply} = await redactarLecturaRapida('consultar_comidas',{comidas:[{description:'Comida',calories:600}],
@@ -71,7 +138,7 @@ test('las rutas autenticadas de Vercel operan con Google y Supabase simulados', 
     return handler({method:'POST',headers:{authorization:'Bearer test','x-google-token':'google-fixture'},body},res)
   }
 
-  await t.test('edita memoria sin Ollama, conserva datos excluidos y comunica fallos de Supabase', async t => {
+  await t.test('edita memoria en la nube, conserva datos excluidos y comunica fallos de Supabase', async t => {
     const protectedDetail = 'Contacto antiguo: privado@example.invalid'
     const memories = [
       {id:'schedule',user_id:userId,category:'estudios',title:'Estudios',kind:'tema',summary:'Clases de la universidad',details:['Clase el lunes',protectedDetail]},

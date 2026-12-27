@@ -439,7 +439,7 @@ for (const reason of [429,413,'oversize','shared-budget']) {
 }
 
 test('STT Groq envía un fichero multipart y devuelve el proveedor real', async () => {
-  const result = await transcribirAudio('YWJj','audio/webm;codecs=opus',{env:{...env,STT_PROVIDER:'groq',GROQ_STT_MODEL:'whisper-large-v3-turbo'},
+  const result = await transcribirAudio('YWJj','audio/webm;codecs=opus',{env:{...env,GROQ_STT_MODEL:'whisper-large-v3-turbo'},
     fetch:async (url,init) => {
       assert.equal(url,'https://api.groq.com/openai/v1/audio/transcriptions')
       assert.equal(init.body.get('model'),'whisper-large-v3-turbo')
@@ -449,17 +449,17 @@ test('STT Groq envía un fichero multipart y devuelve el proveedor real', async 
   assert.deepEqual(result,{transcript:'Hola',provider:'groq'})
 })
 
-test('STT con cuota agotada solo usa Whisper si se configuró el respaldo', async () => {
-  const settings = {...env,STT_PROVIDER:'groq',GROQ_STT_MODEL:'test'}
-  let localCalls = 0
-  const deps = {env:settings,fetch:async () => response({},429),transcribirAudioLocal:async () => {
-    localCalls++
-    return {provider:'local',transcript:'hola'}
-  }}
-  await assert.rejects(transcribirAudio('YQ==','audio/mp4',deps),/429/)
-  assert.equal(localCalls,0)
-  assert.equal((await transcribirAudio('YQ==','audio/mp4',{...deps,env:{...settings,WHISPER_URL:'https://fixture.invalid'}})).provider,'local')
-  assert.equal(localCalls,1)
+test('si Groq falla, el audio no se reenvía a otro servicio', async () => {
+  for (const status of [429,503,0]) {
+    const calls = []
+    const deps = {env:{...env,GROQ_STT_MODEL:'test'},fetch:async url => {
+      calls.push(url)
+      if (!status) throw new Error('Sin red')
+      return response({},status)
+    }}
+    await assert.rejects(transcribirAudio('YQ==','audio/mp4',deps),status ? new RegExp(String(status)) : /STT_NETWORK/)
+    assert.deepEqual(calls,['https://api.groq.com/openai/v1/audio/transcriptions'])
+  }
 })
 
 test('las acciones rápidas usan el modelo ligero y una herramienta habilitada', async () => {

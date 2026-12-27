@@ -10,7 +10,9 @@ const weekday = date => dayName.format(Date.parse(date))
 const relative = ['hoy','mañana','pasado mañana']
 
 export function timeContext(today) {
-  return 'Madrid. '+relative.map((name,i) => {
+  // La fecha ya se ha calculado en el huso configurado. No aporta información
+  // sobre la ubicación física del usuario o de sus citas.
+  return 'Fechas de referencia. '+relative.map((name,i) => {
     const date = addDays(today,i)
     return name+' '+weekday(date)+' '+date
   }).join(', ')+'.'

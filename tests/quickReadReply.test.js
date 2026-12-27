@@ -1,9 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {fileURLToPath} from 'node:url'
 
 test('¿Qué tengo pendiente hoy? devuelve prosa en /api aun con fallos y notas largas de Runna', async t => {
-  const settings = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+  const settings = {
     SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
     VERCEL:'1',LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'groq',GEMINI_LITE_MODEL:'lite',
     GEMINI_API_KEY:'fake-gemini',GROQ_MODEL:'test',GROQ_API_KEY:'fake-groq'}

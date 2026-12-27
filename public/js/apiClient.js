@@ -1,8 +1,5 @@
 export function fetchApi(init) {
-  const loopback = ['localhost', '127.0.0.1'].includes(location.hostname);
-  const endpoint = loopback && window.jarvisLocalApi ? window.jarvisLocalApi : '/api';
-  // A URL object also bypasses the string-only fetch interceptor in older HTML.
-  return window.fetch(new URL(endpoint, location.origin), init);
+  return window.fetch(new URL('/api', location.origin), init);
 }
 
 export function formatearErrorApi(error, status) {
@@ -15,7 +12,7 @@ export function formatearErrorApi(error, status) {
   };
   const attempts = Array.isArray(error?.attempts) ? error.attempts : [];
   const lines = attempts.filter(a => typeof a?.provider === 'string' && typeof a.code === 'string').map(a => {
-    const name = {gemini:'Gemini',groq:'Groq',local:'Modelo local'}[a.provider] || 'Proveedor';
+    const name = {gemini:'Gemini',groq:'Groq'}[a.provider] || 'Proveedor';
     const reason = Object.hasOwn(causas,a.code) ? causas[a.code] : a.code.replace(/^HTTP_/, 'HTTP ');
     const detail = typeof a.detail === 'string' && !a.detail.includes('[object Object]') ? ' — ' + a.detail : '';
     return name + ': ' + reason + detail;

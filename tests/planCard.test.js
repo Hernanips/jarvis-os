@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
 import { mostrarPropuesta, mostrarSiEsPropuesta } from '../public/js/planCard.js';
 import { reconciliarDesdeGoogle } from '../src/services/tasksSync.js';
 import { planTasks } from '../src/services/planner.js';
@@ -181,21 +180,21 @@ test('una respuesta de aplicación incierta permite reintentar la misma propuest
 test('la PWA mantiene fetch nativo y /api en Production y Preview incluso con Tailscale en localStorage', async t => {
   const { fetchApi } = await import('../public/js/apiClient.js');
   const html = readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
-  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  assert.doesNotMatch(html,/jarvisLocalApi|jarvis_local_api_port|window\.fetch\s*=/);
   for (const origin of ['https://jarvis.vercel.app','https://jarvis-git-v2-abc.vercel.app','https://jarvis.example.org','http://localhost:8080']) {
     const requests = [];
     const native = (url,init) => requests.push(String(url));
-    const window = {fetch:native};
+    const window = {fetch:native,jarvisLocalApi:'https://stale.ts.net/api'};
     const location = new URL(origin);
     globalThis.window = window;
     globalThis.location = location;
     t.after(() => {delete globalThis.window; delete globalThis.location;});
-    const localStorage = {getItem:key => key === 'jarvis_local_api_port' ? '11435' : 'https://stale.ts.net/api'};
-    runInNewContext(script,{window,URL,location,localStorage});
+    globalThis.localStorage = {getItem:() => 'https://stale.ts.net/api'};
+    t.after(() => {delete globalThis.localStorage;});
     assert.equal(window.fetch,native);
     window.fetch('/api');
     for (const mode of ['plan_preview','plan_apply','transcribe']) fetchApi({body:mode});
-    const expected = origin.startsWith('http:') ? 'http://localhost:11435/api' : origin + '/api';
+    const expected = origin + '/api';
     assert.deepEqual(requests,['/api',expected,expected,expected]);
   }
 });

@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {fileURLToPath} from 'node:url'
 import {detectarConsultaStrava,resumirConsultaStrava} from '../src/services/stravaInsights.js'
 
 const ride = {
@@ -51,7 +50,7 @@ test('distingue valoración, listado y semana de Strava de una consulta de tarea
 })
 
 test('Strava obtiene métricas y responde al usuario identificado con un resumen en Node', async t => {
-  const env = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+  const env = {
     SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
     VERCEL:'1',LLM_PRIMARY_PROVIDER:'gemini',GEMINI_LITE_MODEL:'lite',GEMINI_API_KEY:'fake-gemini'}
   for (const [key,value] of Object.entries(env)) {

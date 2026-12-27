@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {fileURLToPath} from 'node:url'
 import {detectarConsultaStrava} from '../src/services/stravaInsights.js'
 import {esPreguntaAbierta,fuentesConversacion} from '../src/services/conversation.js'
 import {consistentDates, madridToday, timeContext} from '../src/services/turnContext.js'
@@ -57,7 +56,7 @@ test('distingue decisiones y dudas generales de las lecturas deportivas', () => 
 
 test('las preguntas abiertas se redactan sin selector de acciones ni historial en el prompt',async t => {
   t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-12T12:00:00+01:00')})
-  const env = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+  const env = {
     VERCEL:'1',SUPABASE_URL:'https://fixture.invalid',SUPABASE_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
     LLM_PRIMARY_PROVIDER:'gemini',LLM_FALLBACK_PROVIDER:'groq',GEMINI_LITE_MODEL:'lite',GEMINI_API_KEY:'fake-gemini',
     GROQ_MODEL:'openai/gpt-oss-120b',GROQ_API_KEY:'fake-groq'}
@@ -214,6 +213,7 @@ test('las preguntas abiertas se redactan sin selector de acciones ni historial e
     const data = await send('¿Cómo ves mi preparación para las próximas carreras teniendo en cuenta mis objetivos y mi rutina?')
     assert.ok(data.reply.startsWith(backup))
     assert.match(data.reply,/En los últimos 14 días registraste en Strava/)
+    assert.doesNotMatch(JSON.stringify(models),/Madrid/i,'el huso horario no identifica la ciudad de la carrera')
     assert.equal(stored.at(-1).content,backup)
     assert.doesNotMatch(JSON.stringify(models),/Strava|Rodaje privado|1 sesión de bici|Vueltote/i)
   })

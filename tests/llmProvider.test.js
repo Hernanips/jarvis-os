@@ -543,14 +543,14 @@ test('la extracción de Gemini limita el razonamiento según el modelo y acepta 
   }
 })
 
-test('el modo local delega la extracción y conserva las dudas críticas', async () => {
+test('sin proveedor explícito se usa el modelo disponible y se conservan las dudas críticas', async () => {
   const questions = ['¿Cuántos ejercicios quedan?']
   const result = await extraerPlanificacion(mensaje, context, {
-    env:{LLM_PRIMARY_PROVIDER:'local', LOCAL_LLM_MODEL:'mock-local'},
-    llamarOllamaLocal: async (params, options) => {
-      assert.equal(options.think, false)
-      assert.ok(!JSON.stringify(params).includes(secret))
-      return {text:JSON.stringify({newItems:[], dudas_criticas:questions})}
+    env:{GEMINI_MODEL:'modelo',GEMINI_API_KEY:'fixture'},
+    fetch:async (url,options) => {
+      assert.equal(new URL(url).hostname,'generativelanguage.googleapis.com')
+      assert.ok(!options.body.includes(secret))
+      return answer('gemini',{newItems:[], dudas_criticas:questions})
     },
   })
   assert.deepEqual(planTasks(result).questions, questions)

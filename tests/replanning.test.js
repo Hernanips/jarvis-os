@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { fileURLToPath } from 'node:url'
 import { database } from './helpers/tasksDatabase.js'
 import { informesProgreso, resolverProgreso } from '../src/services/taskProgress.js'
 import { pidePlanificacion } from '../src/services/planningIntent.js'
@@ -25,7 +24,7 @@ const inventory = [
 }))
 
 test('chat y propuesta sobre el inventario real de UPV del domingo 13', async t => {
-  const env = {DOTENV_CONFIG_PATH:fileURLToPath(new URL('../.env.example',import.meta.url)),
+  const env = {
     VERCEL:'1',SUPABASE_URL:'https://fixture.invalid',SUPABASE_SERVICE_ROLE_KEY:'fixture',SUPABASE_KEY:'fixture',
     GOOGLE_CLIENT_SECRET:'fixture',LLM_PRIMARY_PROVIDER:'groq',PLAN_EXTRACTION_PROVIDER:'groq',
     LLM_FALLBACK_PROVIDER:'',GROQ_MODEL:'openai/gpt-oss-120b',GROQ_API_KEY:'fixture',GEMINI_MODEL:''}
